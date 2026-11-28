@@ -60,14 +60,60 @@ MUX_AWAIT_YESNO_RE='^[[:space:]]*(❯[[:space:]]*)?[0-9]+\.[[:space:]]+(Yes|No)(
 # Shared by the Claude status line and the send-boundary presence check.
 mux_session_tag(){ printf '⟨cc:%s⟩' "${1:0:8}"; }
 
+# --- herdr server --------------------------------------------------------------
+# A named herdr server (`herdr --session <name>`, as factory-machine's seat
+# starts) has its own socket and its own pane ids: its first pane is w1:p1, the
+# same id as the default server's. herdr tells a pane's CLI its server through
+# HERDR_SOCKET_PATH. Registration records a socket other than the default in
+# <sid>.herdr-socket; mux_init selects it, so every herdr call for that session
+# reaches the server that owns its pane, whatever socket the driver inherited.
+# No socket file means the default server.
+mux_default_socket(){ printf '%s/herdr/herdr.sock' "${XDG_CONFIG_HOME:-$HOME/.config}"; }
+
+# Export HERDR_SOCKET_PATH for <sid>'s server, or unset it for the default one,
+# and set MUX_SERVER_TAG, which keys the reverse owner file by server. Returns 1
+# on an unusable socket record: the caller must not fall back to the default
+# server, whose w1:p1 is another session's pane.
+mux_select_server(){ # $1 sid
+  local v=""
+  MUX_SERVER_TAG=""
+  [ -s "$STATE/$1.herdr-socket" ] && v=$(head -n1 "$STATE/$1.herdr-socket" 2>/dev/null)
+  if [ -z "$v" ]; then unset HERDR_SOCKET_PATH; return 0; fi
+  case "$v" in /*) ;; *) return 1 ;; esac
+  export HERDR_SOCKET_PATH="$v"
+  MUX_SERVER_TAG=$(mux_server_tag "$v")
+}
+
+# The owner-file key of a server socket: empty for the default server (no
+# socket, or the default one), the path's cksum otherwise.
+mux_server_tag(){ # $1 socket path
+  case "$1" in ""|"$(mux_default_socket)") return 0 ;; esac
+  printf '%s' "$1" | cksum | cut -d' ' -f1
+}
+
+# The server socket this pane's own environment names, as registration records
+# it: empty for the default server or an unusable value.
+mux_env_socket(){
+  local v="${HERDR_SOCKET_PATH:-}"
+  case "$v" in /*) ;; *) return 0 ;; esac
+  case "$v" in *$'\n'*) return 0 ;; esac
+  [ "$v" = "$(mux_default_socket)" ] && return 0
+  printf '%s' "$v"
+}
+
 # --- registration side (runs in CC's env, from the hooks) --------------------
 # Reverse pane->owner mapping file for a (mux, pane-id) pair. The pane id is
 # sanitized (':' and '%' -> '_') so it is a safe flat filename. This is the
 # tmux-side source of truth: the last rendered session wins. For herdr, the
 # reverse file is combined with the current label and ctx freshness; registration
-# replaces an obsolete owner only after validating that evidence.
-mux_owner_file(){ # $1 = mux, $2 = paneid
-  printf '%s/.paneowner-%s-%s' "$STATE" "$1" "$(printf '%s' "$2" | tr ':%' '__')"
+# replaces an obsolete owner only after validating that evidence. A pane of a
+# named herdr server has its own file, keyed by $3 when given, else by
+# MUX_SERVER_TAG (set by mux_init). A caller that reads its own pane's file
+# passes mux_server_tag of mux_env_socket.
+mux_owner_file(){ # $1 = mux, $2 = paneid, $3 = server tag (optional)
+  local tag="" st="${3-${MUX_SERVER_TAG:-}}"
+  [ "$1" = herdr ] && [ -n "$st" ] && tag="s$st-"
+  printf '%s/.paneowner-%s-%s%s' "$STATE" "$1" "$tag" "$(printf '%s' "$2" | tr ':%' '__')"
 }
 
 mux_register(){ # $1 = sid
@@ -75,6 +121,8 @@ mux_register(){ # $1 = sid
   [ -n "$sid" ] || return 0
   case "$sid" in *[!A-Za-z0-9._-]*|.|..) return 0 ;; esac
   if [ "${HERDR_ENV:-}" = "1" ] && [ -n "${HERDR_PANE_ID:-}" ]; then
+    # The socket first: the validation below selects the server through it.
+    _mux_register_socket "$sid"
     _mux_register_herdr "$sid"
   fi
   # The TAB owning this pane, for the label badges (cache-warm-watch.sh). herdr
@@ -89,6 +137,19 @@ mux_register(){ # $1 = sid
     o=$(mux_owner_file tmux "$TMUX_PANE")
     printf '%s\n' "$sid" > "$o.tmp" 2>/dev/null && mv "$o.tmp" "$o" 2>/dev/null
   fi
+}
+
+# Record this pane's server socket when it is not the default one; drop a stale
+# record when the session is back on the default server. Written only on change.
+_mux_register_socket(){ # $1 sid
+  local f="$STATE/$1.herdr-socket" v cur=""
+  v=$(mux_env_socket)
+  [ -f "$f" ] && cur=$(head -n1 "$f" 2>/dev/null)
+  [ "$v" = "$cur" ] && [ -n "$v" ] && return 0
+  if [ -z "$v" ]; then rm -f "$f" 2>/dev/null; return 0; fi
+  printf '%s\n' "$v" > "$f.tmp.$$" 2>/dev/null && mv "$f.tmp.$$" "$f" 2>/dev/null
+  rm -f "$f.tmp.$$" 2>/dev/null
+  return 0
 }
 
 # Most statusline renders only read this stamp and the cached binding. Slow
@@ -157,11 +218,14 @@ _mux_claim_herdr(){ # $1 sid; uses the resolved MUX/PANE
 # Returns 0 when a registration exists, 1 when none (caller should exit).
 mux_init(){ # $1 = sid
   local sid="$1" v
-  MUX=""; PANE=""; TAB=""; MUX_SESSION="$sid"
+  MUX=""; PANE=""; TAB=""; MUX_SESSION="$sid"; MUX_SERVER_TAG=""
   [ -s "$STATE/$sid.herdr-tab" ] && TAB=$(cat "$STATE/$sid.herdr-tab" 2>/dev/null)
   if [ -s "$STATE/$sid.herdr-pane" ]; then
     v=$(cat "$STATE/$sid.herdr-pane" 2>/dev/null)
-    if [ -n "$v" ]; then MUX="herdr"; PANE="$v"; return 0; fi
+    if [ -n "$v" ]; then
+      mux_select_server "$sid" || return 1
+      MUX="herdr"; PANE="$v"; return 0
+    fi
   fi
   if [ -s "$STATE/$sid.tmux-pane" ]; then
     v=$(cat "$STATE/$sid.tmux-pane" 2>/dev/null)

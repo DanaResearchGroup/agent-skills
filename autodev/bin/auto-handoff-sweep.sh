@@ -727,10 +727,23 @@ _limit_wait_screen_check_locked(){ # $1 sid; caller holds the resume lock
 # sweep stops re-checking (and re-flagging) a pane that is gone. Its context
 # reading stays; a session that comes back registers its pane again from its
 # status line.
-REAP_KINDS="compact-request handoff-request reload-pending reload-attempt unreachable unreachable-screen covered covered-alert limit-wait stuck deferred spared busy-since paged busy-deferrals fallback-request herdr-pane tmux-pane herdr-tab"
+REAP_KINDS="compact-request handoff-request reload-pending reload-attempt unreachable unreachable-screen covered covered-alert limit-wait stuck deferred spared busy-since paged busy-deferrals fallback-request herdr-pane herdr-socket tmux-pane herdr-tab"
 # Per-session files the sweep itself (re)writes: never evidence of the session.
 SWEEP_WRITES="covered covered-alert busy-since stuck"
 PANES_JSON=""
+# A binding on a named herdr server (a seat), judged by that server's own
+# listing (mux_init selects it): 0 live, 1 proved absent, 2 unknown.
+named_server_pane(){ # $1 sid
+  local listing timeout_cmd
+  mux_init "$1" && [ "$MUX" = herdr ] || return 2
+  timeout_cmd=$(command -v timeout 2>/dev/null) || return 2
+  listing=$("$timeout_cmd" -k 5 "$(positive_integer_or_default "${AUTODEV_HERDR_TIMEOUT:-10}" 10)" \
+    "$MUX_HERDR" pane list 2>/dev/null) || return 2
+  printf '%s\n' "$listing" | jq -e '.result.panes | type == "array"' >/dev/null 2>&1 || return 2
+  printf '%s\n' "$listing" | jq -e --arg p "$PANE" 'any(.result.panes[]; .pane_id == $p)' >/dev/null 2>&1 &&
+    return 0
+  return 1
+}
 panes_json(){ # the listing published this run, or nothing
   [ -n "$PANES_JSON" ] && { printf '%s' "$PANES_JSON"; return 0; }
   [ "${PANES_PUBLISHED:-0}" = 1 ] || return 1
@@ -749,7 +762,13 @@ session_live(){
        'any(.result.panes[]?; (.agent_session.value? // "") == $s)' >/dev/null 2>&1; then
     return 0
   fi
-  if [ -s "$STATE/$sid.herdr-pane" ]; then
+  if [ -s "$STATE/$sid.herdr-pane" ] && [ -s "$STATE/$sid.herdr-socket" ]; then
+    # A named herdr server (a seat): this run's listing is the default
+    # server's, so ask the session's own server.
+    bound=1
+    named_server_pane "$sid"
+    case $? in 0) return 0 ;; 2) unknown=1 ;; esac
+  elif [ -s "$STATE/$sid.herdr-pane" ]; then
     bound=1
     pane=$(head -n1 "$STATE/$sid.herdr-pane" 2>/dev/null)
     if [ "$have_list" = 0 ]; then

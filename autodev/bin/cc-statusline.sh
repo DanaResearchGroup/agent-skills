@@ -11,7 +11,9 @@ mkdir -p "$STATE" 2>/dev/null
 # Multiplexer abstraction (herdr | tmux) for pane registration.
 _HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 _MUXLIB="$_HERE/mux-lib.sh"
+# shellcheck source=mux-lib.sh
 [ -f "$_MUXLIB" ] && . "$_MUXLIB"
+# shellcheck source=limit-lib.sh
 [ -f "$_HERE/limit-lib.sh" ] && . "$_HERE/limit-lib.sh"
 command -v autodev_limit_wait_active >/dev/null 2>&1 ||
   autodev_limit_wait_active(){ [ -f "$1/$2.limit-wait" ]; }
@@ -133,7 +135,8 @@ spar_badge=""
 _sp_dir=$(printf '%s' "$input" | jq -r '.workspace.current_dir // .cwd // empty')
 _sp_slug=""
 if [ -n "$_sp_dir" ]; then
-  _GS="$HOME/.claude/skills/bin/skill-slug"
+  # The skills checkout of THIS seat: its config folder, not the default one.
+  _GS="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/bin/skill-slug"
   [ -x "$_GS" ] && _sp_slug=$( (cd "$_sp_dir" 2>/dev/null && eval "$("$_GS" 2>/dev/null)" 2>/dev/null; printf '%s' "${SLUG:-}") )
   [ -z "$_sp_slug" ] && _sp_slug=$(cd "$_sp_dir" 2>/dev/null && basename "$(git rev-parse --show-toplevel 2>/dev/null || pwd)" | tr -cd 'a-zA-Z0-9._-')
 fi

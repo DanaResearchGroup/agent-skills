@@ -1,0 +1,77 @@
+{
+  "statusLine": {
+    "type": "command",
+    "command": "@SEAT_DIR@/skills/autodev/bin/cc-statusline.sh"
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cmd=$(jq -r '.tool_input.command // \"\"'); if printf '%s' \"$cmd\" | grep -Eq 'git[[:space:]]+(add|stage)([[:space:]]|$).*docs/superpowers'; then printf '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"Blocked: docs/superpowers must never be git-tracked or committed (global rule). Drop it from the git add; to untrack an already-staged copy use: git rm --cached <path>.\"}}'; fi",
+            "statusMessage": "checking docs/superpowers guard"
+          }
+        ]
+      },
+      {
+        "matcher": "Edit|Write|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "@SEAT_DIR@/skills/contract/hooks/contract-gate.sh"
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "@SEAT_DIR@/skills/autodev/bin/cc-handoff-gate.sh"
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "@SEAT_DIR@/skills/contract/hooks/contract-inject.sh"
+          }
+        ]
+      },
+      {
+        "matcher": "compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "@SEAT_DIR@/skills/autodev/bin/cc-sessionstart-compact.sh"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "@SEAT_DIR@/skills/autodev/bin/cc-stop-hook.sh"
+          }
+        ]
+      }
+    ],
+    "StopFailure": [
+      {
+        "matcher": "rate_limit|billing_error",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "@SEAT_DIR@/skills/autodev/bin/cc-stopfailure-hook.sh"
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,6 +1,6 @@
 ---
 name: factory-machine
-description: Ask which machine this is (HL, LMF or OL) and what it may do — open a browser, reach the vault, Slack or herdr — and where an artifact for the owner goes, from the owner's machine.env and planes files. Use whenever a skill would otherwise test the host name, open a browser, write a file the owner must see, or map a path between a peer and HL.
+description: Ask which machine this is (HL, LMF or OL) and what it may do — open a browser, reach the vault, Slack or herdr — and where an artifact for the owner goes, from the owner's machine.env and planes files; and start a named Claude Code seat (its own config folder, account and herdr session) with `seat`. Use whenever a skill would otherwise test the host name, open a browser, write a file the owner must see, or map a path between a peer and HL, or when one machine must run several Claude Code accounts side by side.
 ---
 
 Skills run on three machines. **HL** has a display and is the hub; **LMF** and **OL** are peers
@@ -22,17 +22,17 @@ FM=~/.claude/skills/factory-machine/bin/factory-machine
 
 ## Subcommands
 
-| Command | Answer |
-| --- | --- |
-| `get KEY` | the value; a key outside the contract, or one not set here, is exit 2 |
-| `show` | every value, `KEY=value`, one per line |
-| `may-open-browser` | 0 only when `MACHINE=HL` and `HAS_DISPLAY=1` |
-| `artifact-dir PLANE [KIND]` | where a file for the owner goes (below) |
-| `hl-path PATH` | peer only: a path under `EXCHANGE_ROOT`, as HL sees the same file |
-| `exchange-dir PEER` | HL only: `$EXCHANGE_ROOT/PEER`; `PEER` must be in `PEERS` |
-| `has vault\|slack\|herdr\|display` | 0 when the flag is 1 |
-| `planes [--zone any\|hl-only]` | plane slugs from the planes file |
-| `plane SLUG` | the slug's row; a slug not in the file is refused (deny by default) |
+| Command                            | Answer                                                                |
+| ---------------------------------- | --------------------------------------------------------------------- |
+| `get KEY`                          | the value; a key outside the contract, or one not set here, is exit 2 |
+| `show`                             | every value, `KEY=value`, one per line                                |
+| `may-open-browser`                 | 0 only when `MACHINE=HL` and `HAS_DISPLAY=1`                          |
+| `artifact-dir PLANE [KIND]`        | where a file for the owner goes (below)                               |
+| `hl-path PATH`                     | peer only: a path under `EXCHANGE_ROOT`, as HL sees the same file     |
+| `exchange-dir PEER`                | HL only: `$EXCHANGE_ROOT/PEER`; `PEER` must be in `PEERS`             |
+| `has vault\|slack\|herdr\|display` | 0 when the flag is 1                                                  |
+| `planes [--zone any\|hl-only]`     | plane slugs from the planes file                                      |
+| `plane SLUG`                       | the slug's row; a slug not in the file is refused (deny by default)   |
 
 `artifact-dir` refuses a plane the planes file does not list. On HL it prints the show-me folder,
 `${SHOW_ME_DIR:-~/Dropbox/remote-work/show-me}`, whatever the kind. On a peer it prints
@@ -66,3 +66,39 @@ install is its one writer.
 A use that only records the host, such as a message's sender, goes in
 `bin/lint-host-name.allow` with a one-line reason. Known uses that branch on the host and are not
 fixed yet are in `bin/lint-host-name.baseline`.
+
+## Seats
+
+A seat is one Claude Code config folder, signed in to one account, run in one herdr session of
+the same name. `bin/seat` lets one machine run several seats side by side.
+
+```bash
+SEAT=~/.claude/skills/factory-machine/bin/seat
+"$SEAT" demo-a          # first use creates the folder; then starts or attaches the session
+"$SEAT" --init demo-a   # create the folder only
+"$SEAT" --list          # name, account email domain, login, session state
+```
+
+- **The folder.** `$SEAT_ROOT/<name>`, default `~/.claude-seats/<name>`. It gets `settings.json`
+  rendered from `seat/settings.template.json`, every hook and status-line path under the folder
+  itself, and a `skills` link to the skills checkout (`SEAT_SKILLS`, default the checkout `seat`
+  lives in). Nothing is copied from another config folder: no login, credentials or keys. An
+  existing `settings.json` is kept. `seat` refuses a skills checkout that lacks a script the
+  hooks call, and a broken `skills` link: remove the link, and the next run links again.
+- **The session.** herdr gives each pane the environment of the herdr server, and a workspace's
+  `--env` reaches only its first pane. So `seat` starts the server itself, with
+  `CLAUDE_CONFIG_DIR` set to the folder and the caller's `CLAUDE*`, `ANTHROPIC*` and `HERDR*`
+  variables removed. A session started by hand lacks that: stop it with
+  `herdr session stop <name>` and run `seat` again. `seat` runs herdr, so run it outside any
+  sandbox. A run whose first workspace could not be made leaves the session running; run `seat`
+  again, and it makes the workspace.
+- **The handoff timer reaches a seat.** A seat's session is a separate herdr server, with its own
+  socket and its own pane ids (its first pane is `w1:p1`, like the default server's). The autodev
+  status line records the pane's `HERDR_SOCKET_PATH` with its pane binding
+  (`~/agents/state/<sid>.herdr-socket`), and the watchers and the sweep select that server.
+- **Sign-in is the owner's act.** Attach, start `claude`, run `/login`. `--list` prints only the
+  domain of the signed-in email, never the email, a key or a token.
+- **The template has no `env` block**, so no `ANTHROPIC_BASE_URL`: a peer has no local proxy.
+- **Shared state stays shared.** The autodev hooks resolve the config folder from
+  `CLAUDE_CONFIG_DIR` (default `~/.claude`). Their state under `~/agents` is keyed by session id,
+  so seats share it without collision.

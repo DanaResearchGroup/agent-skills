@@ -118,7 +118,11 @@ pane_owner_sid(){
   command -v mux_owner_file >/dev/null 2>&1 || return 1
   local o v
   if [ "${HERDR_ENV:-}" = "1" ] && [ -n "${HERDR_PANE_ID:-}" ]; then
-    o=$(mux_owner_file herdr "$HERDR_PANE_ID"); v=$(cat "$o" 2>/dev/null)
+    # A named herdr server (a seat) keys its owner files by its own tag. The
+    # pane id comes from this env, so its server does too, as registration
+    # records it; the default server keeps the untagged file.
+    o=$(mux_owner_file herdr "$HERDR_PANE_ID" "$(mux_server_tag "$(mux_env_socket)")")
+    v=$(cat "$o" 2>/dev/null)
     [ -n "$v" ] && { printf '%s' "$v"; return 0; }
   fi
   if [ -n "${TMUX_PANE:-}" ]; then
