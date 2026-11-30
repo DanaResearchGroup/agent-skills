@@ -102,6 +102,21 @@ abort_cycle(){ # $1 = what failed
   exit 0
 }
 
+# Record a /compact whose wait ran out (see late_compact_verdict, request-lib.sh):
+# its send time, the abort time, and the handoff the reload would name. Atomic,
+# so a reader never sees half a file.
+record_late_compact(){ # $1 = epoch the /compact was sent
+  local tmp="$STATE/$sid.late-compact.tmp.$$" hf=""
+  hf=$(head -n1 "$AUTODEV_HOME/handoffs/.latest.$sid" 2>/dev/null)
+  if printf 'sent=%s\naborted=%s\nhandoff=%s\n' "$1" "$(date +%s)" "$hf" > "$tmp" 2>/dev/null &&
+     mv -f "$tmp" "$STATE/$sid.late-compact" 2>/dev/null; then
+    log "LATE-COMPACT pending: reload waits for a compaction stamp newer than $1"
+  else
+    rm -f "$tmp" 2>/dev/null
+    log "ERROR could not record late-compact state"
+  fi
+}
+
 # --- global kill switch ---
 if [ -f "$STATE/disable-auto-compact" ]; then exit 0; fi
 
@@ -158,9 +173,32 @@ if [ -f "$reload_marker" ]; then
   fi
 fi
 
+# --- late compaction (request-lib.sh late_compact_verdict) ---
+# A /compact that finished after this watcher's wait gets its reload here or
+# from the sweep. This pre-lock verdict only picks a path; the send path and the
+# drop path both judge again under the cycle lock before they act.
+late_state="$STATE/$sid.late-compact"
+late_retry=0
+if [ -f "$late_state" ] && command -v late_compact_verdict >/dev/null 2>&1; then
+  late_v=$(late_compact_verdict "$STATE" "$AUTODEV_HOME/handoffs" "$sid")
+  case "$late_v" in
+    send\ *) late_retry=1 ;;
+    drop\ *)
+      if autodev_lock_publish "$STATE/$sid.cycle.lock" "$$"; then
+        late_v=$(late_compact_verdict "$STATE" "$AUTODEV_HOME/handoffs" "$sid")
+        case "$late_v" in
+          drop\ *) rm -f "$late_state" 2>/dev/null; log "LATE-COMPACT dropped: ${late_v#drop }" ;;
+          send\ *) late_retry=1 ;;
+        esac
+        autodev_lock_release_owned "$STATE/$sid.cycle.lock" "$$" || true
+      fi
+      ;;
+  esac
+fi
+
 # --- read context % written by the statusline ---
 ctxf="$STATE/$sid.ctx"
-if [ "$reload_retry" = 1 ]; then
+if [ "$reload_retry" = 1 ] || [ "$late_retry" = 1 ]; then
   pct="unknown"
   [ -f "$ctxf" ] && pct=$(sed -n 's/^pct=\([0-9.]*\).*/\1/p' "$ctxf")
   [ -n "$pct" ] || pct="unknown"
@@ -220,6 +258,8 @@ reason=""
 compact_only=0
 if [ "$reload_retry" = 1 ]; then
   reason="pending reload"
+elif [ "$late_retry" = 1 ]; then
+  reason="late compaction"
 elif request_valid "$STATE" "$AUTODEV_HOME/handoffs" "$sid" handoff-request; then
   reason=requested
 elif remove_stale_request "$STATE" "$AUTODEV_HOME/handoffs" "$sid" handoff-request; then
@@ -247,7 +287,7 @@ fi
 
 # --- cooldown gate ---
 cdf="$STATE/$sid.cooldown"
-if [ "$reload_retry" != 1 ] && [ -f "$cdf" ]; then
+if [ "$reload_retry" != 1 ] && [ "$late_retry" != 1 ] && [ -f "$cdf" ]; then
   last=$(cat "$cdf" 2>/dev/null || echo 0); now=$(date +%s)
   if [ $(( now - last )) -lt "$COOLDOWN" ]; then
     log "SKIP cooldown active (pct=$pct)"; exit 0
@@ -781,6 +821,40 @@ if [ "$reload_retry" = 1 ]; then
   exit 0
 fi
 
+# A compaction that landed after an earlier cycle aborted its wait. Judge again
+# under the cycle lock: another watcher or the sweep's watcher may have sent the
+# reload, or the session may have moved on, since the pre-lock verdict. Same
+# reload text and the same pane guards as a cycle; a refusal keeps the state for
+# the next tick, a landed reload ends it the way a completed cycle does.
+if [ "$late_retry" = 1 ]; then
+  late_v=$(late_compact_verdict "$STATE" "$AUTODEV_HOME/handoffs" "$sid")
+  case "$late_v" in
+    send\ *) ;;
+    drop\ *) rm -f "$late_state" 2>/dev/null; log "LATE-COMPACT dropped: ${late_v#drop }"; exit 0 ;;
+    *) exit 0 ;;   # state already gone: the reload was sent by another process
+  esac
+  if [ "$DRY" = 1 ]; then log "DRY would send LATE-COMPACT reload"; exit 0; fi
+  if mux_awaiting_human; then
+    cover_note "${MUX_REFUSAL_REASON:-dialog}"
+    log "DEFER LATE-COMPACT reload: pane shows a prompt for the human; state kept"
+    exit 0
+  fi
+  if pane_busy; then
+    log "DEFER LATE-COMPACT reload: ${MUX_BUSY_REASON:-busy} pane; state kept"
+    exit 0
+  fi
+  prepare_reload_line
+  if [ -n "$SESSION_NAME" ]; then
+    send "/rename $SESSION_NAME"
+    sleep 2; wait_pane_idle 30
+  fi
+  send "$pending_reload_line"   # a refusal or failure exits here, state kept
+  rm -f "$late_state" "$STATE/$sid.abort-count" "$STATE/$sid.stuck" 2>/dev/null
+  date +%s > "$cdf"
+  log "LATE-COMPACT reload sent (compacted ${late_v#send }s after abort)"
+  exit 0
+fi
+
 sleep "$SETTLE"
 
 # --- Pre-send gate: never answer the human's open question. Checked before the
@@ -823,6 +897,12 @@ rm -f "$STATE/$sid.busy-deferrals" 2>/dev/null
 rm -f "$STATE/$sid.deferred" 2>/dev/null   # committed to the cycle: no longer merely deferring
 autodev_ctx_over "$STATE" "$sid" gt
 log "TRIGGER ($reason) pct=$pct thr=${ctx_line:-?}${ctx_tok:+ tok=$ctx_tok} pane=$pane dry=$DRY"
+# This cycle sends its own /compact and reload. A late compaction still pending
+# from an earlier abort would otherwise reload a second time on this one's stamp.
+if [ -f "$late_state" ]; then
+  rm -f "$late_state" 2>/dev/null
+  log "LATE-COMPACT dropped: superseded by a new cycle"
+fi
 # Consume an explicit request NOW that we're committed to the cycle — before any
 # send. A post-send abort (/handoff or /compact may already have landed) must NOT
 # leave the marker to re-fire on the reloaded, already-compacted session; a fresh
@@ -916,7 +996,12 @@ if [ "$DRY" = 0 ]; then
     fi
     sleep "$POLL"
   done
-  if [ "$ok" != 1 ]; then abort_cycle "/compact did not complete within ${WAIT_COMPACT}s"; fi
+  if [ "$ok" != 1 ]; then
+    # The compaction may still land. Leave what its reload needs, so the sweep
+    # or the next watcher can send it once the stamp moves past t1.
+    record_late_compact "$t1"
+    abort_cycle "/compact did not complete within ${WAIT_COMPACT}s"
+  fi
   log "compaction completed"
   # A compact-request filed before this compaction landed asked for exactly what
   # just happened. The usual source is the handoff skill running

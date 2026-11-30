@@ -727,7 +727,7 @@ _limit_wait_screen_check_locked(){ # $1 sid; caller holds the resume lock
 # sweep stops re-checking (and re-flagging) a pane that is gone. Its context
 # reading stays; a session that comes back registers its pane again from its
 # status line.
-REAP_KINDS="compact-request handoff-request reload-pending reload-attempt unreachable unreachable-screen covered covered-alert limit-wait stuck deferred spared busy-since paged busy-deferrals fallback-request herdr-pane tmux-pane herdr-tab"
+REAP_KINDS="compact-request handoff-request reload-pending reload-attempt late-compact unreachable unreachable-screen covered covered-alert limit-wait stuck deferred spared busy-since paged busy-deferrals fallback-request herdr-pane tmux-pane herdr-tab"
 # Per-session files the sweep itself (re)writes: never evidence of the session.
 SWEEP_WRITES="covered covered-alert busy-since stuck"
 PANES_JSON=""
@@ -945,6 +945,32 @@ for pf in "$STATE"/*.herdr-pane "$STATE"/*.tmux-pane; do
     fi
   fi
 
+  # A /compact that landed after its watcher stopped waiting (request-lib.sh
+  # late_compact_verdict). Ready to send: re-arm the watcher past the cooldown
+  # and abort gates; it judges again and sends under the cycle lock. Dropped: the
+  # sweep removes the state itself, under the same lock, so a session whose pane
+  # is gone still loses it. Waiting: nothing to do yet.
+  late_pending=0
+  late_state="$STATE/$sid.late-compact"
+  if [ -f "$late_state" ] && command -v late_compact_verdict >/dev/null 2>&1; then
+    late_v=$(late_compact_verdict "$STATE" "$AUTODEV_HOME/handoffs" "$sid")
+    case "$late_v" in
+      send\ *) late_pending=1 ;;
+      drop\ *)
+        if cycle_lock_take "$lock"; then
+          late_v=$(late_compact_verdict "$STATE" "$AUTODEV_HOME/handoffs" "$sid")
+          case "$late_v" in
+            drop\ *) rm -f "$late_state" 2>/dev/null; log "$sid" "LATE-COMPACT dropped: ${late_v#drop }" ;;
+            send\ *) late_pending=1 ;;
+          esac
+          cycle_lock_release "$lock" || log "$sid" "ERROR could not release cycle lock after late-compact cleanup"
+        else
+          log "$sid" "SKIP late-compact cleanup: cycle lock $(cycle_lock_block_reason "$lock")"
+        fi
+        ;;
+    esac
+  fi
+
   # A cycle genuinely in flight must not be piled onto. Reload cleanup above
   # took and released its own lock before this check.
   if autodev_lock_path_present "$lock"; then
@@ -965,7 +991,7 @@ for pf in "$STATE"/*.herdr-pane "$STATE"/*.tmux-pane; do
     fi
   fi
   if fresh "$STATE/$sid.cooldown" "$COOLDOWN" && [ "$dry_preview" = 0 ] &&
-     [ "$reload_pending" = 0 ] && [ ! -f "$reload_attempt" ]; then
+     [ "$reload_pending" = 0 ] && [ "$late_pending" = 0 ] && [ ! -f "$reload_attempt" ]; then
     continue
   fi
 
@@ -976,7 +1002,7 @@ for pf in "$STATE"/*.herdr-pane "$STATE"/*.tmux-pane; do
   [ -f "$STATE/$sid.abort-count" ] && aborts=$(cat "$STATE/$sid.abort-count" 2>/dev/null || echo 0)
   case "$aborts" in ''|*[!0-9]*) aborts=0 ;; esac
   if [ "$aborts" -ge "$MAX_ABORTS" ] && [ "$reload_pending" = 0 ] &&
-     [ ! -f "$reload_attempt" ]; then
+     [ "$late_pending" = 0 ] && [ ! -f "$reload_attempt" ]; then
     if [ ! -f "$STATE/$sid.stuck" ]; then
       printf 'aborted %s consecutive auto-handoff cycles\n' "$aborts" > "$STATE/$sid.stuck"
       log "$sid" "STUCK after $aborts consecutive aborted cycles — no longer auto-retrying (status line flags it)"
@@ -990,6 +1016,8 @@ for pf in "$STATE"/*.herdr-pane "$STATE"/*.tmux-pane; do
     reason="staged tmux input"
   elif [ "$reload_pending" = 1 ]; then
     reason="pending reload"
+  elif [ "$late_pending" = 1 ]; then
+    reason="late compaction"
   elif [ -f "$STATE/$sid.handoff-request" ]; then
     reason="pending handoff-request"
     rm -f "$STATE/$sid.busy-since" 2>/dev/null
