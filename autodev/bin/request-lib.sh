@@ -70,3 +70,53 @@ reload_marker_retire_reason() { # $1 = state, $2 = handoffs, $3 = sid, $4 = mark
   fi
   return 1
 }
+
+# A late compaction (I-693). The watcher waits WAIT_COMPACT for <sid>.compacted
+# to move past its /compact; a slow compaction still lands after that wait has
+# aborted the cycle, and then nothing sends the reload line. At abort the watcher
+# records <sid>.late-compact (sent=, aborted=, handoff=). Whoever next holds the
+# session's cycle lock asks this verdict and acts on it, once:
+#   send <n>         the compaction landed after this /compact, <n>s after abort
+#   wait             no compaction yet, and the state is inside its bound
+#   drop <reason>    never send this reload; remove the state and log the reason
+# It needs no compact-request: everything the reload names is in the state file.
+# Prints nothing and returns 1 when there is no state. Callers act only under
+# the cycle lock, and judge again there.
+LATE_COMPACT_MAX_AGE=7200   # 2 h after /compact a reload says nothing useful
+late_compact_verdict() { # $1 = state dir, $2 = handoffs dir, $3 = sid
+  local state=$1 handoffs=$2 sid=$3 f sent aborted rec ptr cv idle now
+  f="$state/$sid.late-compact"
+  [ -f "$f" ] || return 1
+  sent=$(sed -n 's/^sent=//p' "$f" 2>/dev/null | head -n1)
+  aborted=$(sed -n 's/^aborted=//p' "$f" 2>/dev/null | head -n1)
+  rec=$(sed -n 's/^handoff=//p' "$f" 2>/dev/null | head -n1)
+  case "$sent$aborted" in ''|*[!0-9]*) printf 'drop malformed state file\n'; return 0 ;; esac
+  now=$(date +%s)
+  if [ $(( now - sent )) -gt "$LATE_COMPACT_MAX_AGE" ]; then
+    printf 'drop no reload within %ss of /compact (state expired)\n' "$LATE_COMPACT_MAX_AGE"; return 0
+  fi
+  cv=$(cat "$state/$sid.compacted" 2>/dev/null); case "$cv" in ''|*[!0-9]*) cv=0 ;; esac
+  [ "$cv" -gt "$sent" ] || { printf 'wait\n'; return 0; }
+  ptr=$(head -n1 "$handoffs/.latest.$sid" 2>/dev/null)
+  if [ -z "$ptr" ] || [ -z "$rec" ]; then
+    printf 'drop no handoff pointer (.latest.%s) for the reload to name\n' "$sid"; return 0
+  fi
+  if [ "$ptr" != "$rec" ]; then
+    printf 'drop the pointer names a different handoff than at abort\n'; return 0
+  fi
+  if [ ! -f "$ptr" ]; then
+    printf 'drop the handoff the pointer names is missing\n'; return 0
+  fi
+  # A handoff (re)written after the /compact is not the one this compaction
+  # consumed: a fixed-name handoff keeps the same path when the session rewrites it.
+  if [ "$(date -r "$ptr" +%s 2>/dev/null || echo 0)" -gt "$sent" ]; then
+    printf 'drop the handoff was written after /compact\n'; return 0
+  fi
+  # A /compact fires no Stop hook, so a turn that ended after the compaction
+  # means something else woke the session; it has moved on.
+  idle=$(cat "$state/$sid.idle" 2>/dev/null); case "$idle" in ''|*[!0-9]*) idle=0 ;; esac
+  if [ "$idle" -gt "$cv" ]; then
+    printf 'drop a turn completed after the compaction (session moved on)\n'; return 0
+  fi
+  printf 'send %s\n' "$(( cv - aborted ))"
+}
