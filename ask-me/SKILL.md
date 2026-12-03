@@ -7,6 +7,10 @@ A decision written into prose is not a decision put to the user. It sits inside 
 
 Division of labour: [`framing-decisions`](../framing-decisions/SKILL.md) builds one question — solve it as the field's own expert, audit that the option set can hold that answer, send it explained. **This skill decides what to ask and in what order.** Invoke it for every question; nothing about composing a single one is restated here.
 
+**Seat questions first.** Invoked by name in a PM manager seat or a Persona seat, run
+[PM control plane and Persona seat](#pm-control-plane-and-persona-seat) before §1: its open
+questions are listed and asked before anything else.
+
 ## 1. Harvest
 
 Sweep everything since the user's last decision-bearing turn — your messages *and* the artifacts you wrote in them (plan, handoff, PR body, spec, commit message). Four classes, in ascending order of how easily they are missed:
@@ -30,11 +34,22 @@ Drop anything that fails one of these — asking it spends the user's attention 
 
 By fan-out, not by the order you happened to write them down. First the decision whose answer would re-derive the others — ontological, premise-fragile, or a parent whose contents the rest allocate. Ask it, wait, then re-derive the remaining list against the answer; some of it will have dissolved.
 
-## PM control plane
+## PM control plane and Persona seat
 
 Run this section ONLY when the user explicitly invoked `/ask-me` or explicitly asked to be asked the PM's questions. Never run it when the model invoked ask-me automatically (e.g. before ending a message).
 
-If the cwd is inside a PM control plane (`$PM_ROOT`, else the nearest ancestor holding `.pm/config.json`), also clear its deferred user questions, whatever the block state: run `bin/user-questions --list` from that PM root (`cd <pm-root> && bin/user-questions --list`, never from a subdirectory), then ask them by the procedure in the `review-gates` skill (it batches at most 4 per `AskUserQuestion`). Do not restate that procedure here.
+**Open questions file, first.** A question menu (`AskUserQuestion`) left 30 minutes with no
+answer is withdrawn by the session lane and written to the seat's open-questions file:
+`<pm-root>/.pm/open-questions.md` in a PM plane, `<seat root>/messages/open-questions.md` in
+a Persona seat (cwd under `~/Persona/<name>/`). Before anything else, list it:
+`~/.claude/skills/session-lane/bin/open-questions --list` (it finds the seat's file from the
+cwd; `--file <path>` names it). Ask each entry through `framing-decisions`, with the options
+it records. A recommendation in it is the seat's own: it may be the recommended option, it is
+never an answer. Remove each entry as soon as it is asked, whatever the answer:
+`open-questions --remove <id>`. Without the tool, read the file and delete the asked entry's
+block, from `<!-- open-question <id> -->` through `<!-- /open-question <id> -->`.
+
+Then, if the cwd is inside a PM control plane (`$PM_ROOT`, else the nearest ancestor holding `.pm/config.json`), also clear its deferred user questions, whatever the block state: run `bin/user-questions --list` from that PM root (`cd <pm-root> && bin/user-questions --list`, never from a subdirectory), then ask them by the procedure in the `review-gates` skill (it batches at most 4 per `AskUserQuestion`). Do not restate that procedure here.
 
 ## 4. Run, then report
 
