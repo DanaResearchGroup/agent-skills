@@ -66,7 +66,7 @@ alert_why(){ # $1 output, $2 exit code
 alert_send_slack(){ # $1 text; sets alert_out, returns the helper's exit code
   # The poster finds the channel itself (its env, else Claude Code's settings
   # file), so a timer that lacks Claude Code's env still reaches Slack.
-  local cmd=${AUTODEV_SLACK_CMD:-$HOME/.claude/bin/cc-slack-post.py} rc
+  local cmd=${AUTODEV_SLACK_CMD:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/bin/cc-slack-post.py} rc
   local -a runner=(); command -v timeout >/dev/null 2>&1 && runner=(timeout "${AUTODEV_ALERT_TIMEOUT:-30}")
   alert_out=$(CC_SLACK_CALLER=autodev-sweep "${runner[@]}" "$cmd" "$1" 2>&1 </dev/null); rc=$?
   return "$rc"
@@ -75,7 +75,7 @@ alert_send_slack(){ # $1 text; sets alert_out, returns the helper's exit code
 # alert_no_channel_notice <sid>: the poster's once-a-day "slack: no channel"
 # line for this caller, into the handoff log and onto stderr.
 alert_no_channel_notice(){
-  local cmd=${AUTODEV_SLACK_CMD:-$HOME/.claude/bin/cc-slack-post.py} line
+  local cmd=${AUTODEV_SLACK_CMD:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/bin/cc-slack-post.py} line
   # The same limit as the sends: a stalled notice must not hold back the lane line.
   local -a runner=(); command -v timeout >/dev/null 2>&1 && runner=(timeout "${AUTODEV_ALERT_TIMEOUT:-30}")
   line=$("${runner[@]}" "$cmd" --no-channel-notice autodev-sweep 2>/dev/null </dev/null | head -n1) || true

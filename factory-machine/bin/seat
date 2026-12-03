@@ -1,0 +1,191 @@
+#!/usr/bin/env bash
+# seat — run a named Claude Code seat: one config folder, one account, one herdr
+# session, on a machine that runs several seats side by side.
+#
+#   seat <name>          create the seat folder on first use, then start (or
+#                        attach to) the herdr session <name>
+#   seat --init <name>   create the seat folder only, and print its path
+#   seat --list          every seat: name, account email DOMAIN, login, session
+#
+# A seat folder is $SEAT_ROOT/<name> (default ~/.claude-seats/<name>). It holds:
+#   settings.json  rendered from ../seat/settings.template.json, every hook and
+#                  status-line path under the seat folder itself
+#   skills         a link to the skills checkout (SEAT_SKILLS, default: the
+#                  checkout this script lives in)
+# Nothing else is copied: no login data, credentials or keys from any other
+# folder. The owner signs in once per seat, inside its session (`/login`).
+#
+# Environment for the session. herdr gives a pane the environment of the herdr
+# SERVER, and `workspace create --env` reaches only that workspace's first pane
+# (probed, herdr 0.7.3). So seat starts the named session's server itself, with
+# CLAUDE_CONFIG_DIR set and the caller's CLAUDE*, ANTHROPIC* and HERDR* variables
+# removed: a seat started from inside an agent session must not inherit that
+# session's id, pane or API key. A session started by hand (`herdr --session
+# <name>`) has none of this; stop it (`herdr session stop <name>`) and re-run seat.
+#
+# Exit: 0 ok; 1 a runtime failure (herdr unreachable, template broken); 2 usage.
+set -u
+
+die(){ printf 'seat: %s\n' "$1" >&2; exit "${2:-1}"; }
+usage(){
+  printf '%s\n' 'usage: seat <name>          create the seat on first use; start or attach its herdr session' \
+    '       seat --init <name>   create the seat folder only; print its path' \
+    '       seat --list          name, account domain, login and session of every seat' >&2
+  exit 2
+}
+
+HERE=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
+REPO=$(cd -P "$HERE/../.." && pwd)
+TEMPLATE="$REPO/factory-machine/seat/settings.template.json"
+ROOT=${SEAT_ROOT:-$HOME/.claude-seats}
+SKILLS=${SEAT_SKILLS:-$REPO}
+HERDR=${SEAT_HERDR:-herdr}
+WAIT=${SEAT_WAIT:-10}
+
+# Paths are written into hook commands unquoted, so only a plain charset passes.
+safe_path(){ # $1 label, $2 path
+  case "$2" in /*) ;; *) die "$1 must be an absolute path: $2" 2 ;; esac
+  case "$2" in *[!A-Za-z0-9._/-]*) die "$1 may hold only letters, digits and . _ / -: $2" 2 ;; esac
+}
+check_name(){
+  case "$1" in
+    ""|default|.*|*[!a-z0-9._-]*) die "a seat name is lower-case letters, digits and . _ -, not 'default': $1" 2 ;;
+  esac
+  [ "${#1}" -le 32 ] || die "a seat name is at most 32 characters: $1" 2
+}
+
+# herdr session list -> yes | no | unknown (herdr unreachable)
+session_running(){ # $1 name
+  local out
+  out=$("$HERDR" session list --json 2>/dev/null) || { echo unknown; return; }
+  printf '%s' "$out" | jq -r --arg n "$1" '
+    [.sessions[]? | select(.name == $n)] | if (.[0].running // false) then "yes" else "no" end' \
+    2>/dev/null || echo unknown
+}
+
+render(){ # $1 seat dir -> settings JSON on stdout
+  jq --arg d "$1" 'walk(if type == "string" then gsub("@SEAT_DIR@"; $d) else . end)' "$TEMPLATE"
+}
+
+# Create the folder on first use. Runs under the seat lock; an existing
+# settings.json or skills link is kept, never overwritten.
+init_seat(){ # $1 dir
+  local dir=$1 tmp
+  if [ ! -f "$dir/settings.json" ]; then
+    [ -f "$TEMPLATE" ] || die "template missing: $TEMPLATE"
+    tmp="$dir/.settings.json.tmp.$$"
+    render "$dir" > "$tmp" || { rm -f "$tmp"; die "could not render $TEMPLATE"; }
+    if grep -q '@SEAT_DIR@' "$tmp"; then rm -f "$tmp"; die "template left a placeholder unrendered"; fi
+    mv "$tmp" "$dir/settings.json" || die "could not write $dir/settings.json"
+  fi
+  if [ -L "$dir/skills" ] && [ ! -e "$dir/skills" ]; then
+    die "the skills link $dir/skills is broken: it points to $(readlink "$dir/skills"); remove it, and seat links SEAT_SKILLS again"
+  fi
+  if [ ! -e "$dir/skills" ]; then
+    check_skills SEAT_SKILLS "$SKILLS"
+    ln -s "$SKILLS" "$dir/skills" || die "could not link $dir/skills"
+  fi
+  check_skills "the skills link $dir/skills" "$dir/skills"
+}
+
+# A skills checkout must hold every script the rendered hooks call; a missing
+# one makes that hook fail in every session of the seat.
+check_skills(){ # $1 label, $2 checkout
+  local rel missing=""
+  [ -d "$2" ] || die "$1 is not a directory: $2"
+  while IFS= read -r rel; do
+    [ -x "$2/$rel" ] || missing="$missing $rel"
+  done < <(grep -o '@SEAT_DIR@/skills/[A-Za-z0-9._/-]*' "$TEMPLATE" | sed 's|^@SEAT_DIR@/skills/||' | sort -u)
+  [ -z "$missing" ] || die "$1 lacks scripts the hooks call:$missing"
+}
+
+# The caller's environment minus what must not reach a seat's panes.
+clean_env_args(){
+  local v
+  CLEAN=()
+  while IFS= read -r v; do
+    case "$v" in CLAUDE*|ANTHROPIC*|HERDR*) CLEAN+=(-u "$v") ;; esac
+  done < <(compgen -e)
+}
+
+start_session(){ # $1 name, $2 dir
+  local name=$1 dir=$2 state i n
+  state=$(session_running "$name")
+  [ "$state" = unknown ] && die "cannot reach herdr (is it installed, and outside a sandbox?)"
+  if [ "$state" = no ]; then
+    clean_env_args
+    # 9>&-: the server must not inherit the seat lock, or it holds it for life.
+    env "${CLEAN[@]}" CLAUDE_CONFIG_DIR="$dir" \
+      setsid -f "$HERDR" --session "$name" server </dev/null >/dev/null 2>&1 9>&- ||
+      die "could not start herdr session $name"
+    for (( i = 0; i < WAIT * 4; i++ )); do
+      [ "$(session_running "$name")" = yes ] && break
+      sleep 0.25
+    done
+    # Inside a sandbox `session list` still answers, but the server cannot bind.
+    [ "$(session_running "$name")" = yes ] ||
+      die "herdr session $name did not come up within ${WAIT}s (a sandbox blocks the herdr server; run seat outside it)"
+  fi
+  # A restored session brings its own workspaces; only an empty one gets a
+  # first. Checked on a running session too, so a rerun after a failed create
+  # finishes the setup.
+  n=$("$HERDR" --session "$name" workspace list 2>/dev/null | jq -r '.result.workspaces | length' 2>/dev/null)
+  case "$n" in ''|*[!0-9]*) die "could not list the workspaces of herdr session $name" ;; esac
+  if [ "$n" = 0 ]; then
+    "$HERDR" --session "$name" workspace create --cwd "$HOME" --label "$name" \
+      --env "CLAUDE_CONFIG_DIR=$dir" --no-focus >/dev/null ||
+      die "herdr session $name is running, but its first workspace could not be created; run seat $name again"
+  fi
+}
+
+list_seats(){
+  local herdr_json d name dom login sess
+  herdr_json=$("$HERDR" session list --json 2>/dev/null) || herdr_json=""
+  printf '%-20s %-28s %-11s %s\n' NAME DOMAIN LOGIN SESSION
+  for d in "$ROOT"/*/; do
+    [ -f "$d/settings.json" ] || continue
+    name=$(basename "$d")
+    # The email is split inside jq: its local part never enters a shell variable.
+    dom=$(jq -r '.oauthAccount.emailAddress // "" | tostring | split("@")
+                 | if length == 2 then .[1] else "" end' "$d/.claude.json" 2>/dev/null |
+          head -n1 | tr -cd 'A-Za-z0-9.-' | cut -c1-64)
+    if [ -n "$dom" ]; then login=signed-in; else dom=-; login=signed-out; fi
+    if [ -z "$herdr_json" ]; then sess=unknown
+    else
+      sess=$(printf '%s' "$herdr_json" | jq -r --arg n "$name" '
+        [.sessions[]? | select(.name == $n)]
+        | if length == 0 then "none" elif .[0].running then "running" else "stopped" end' 2>/dev/null)
+      sess=${sess:-unknown}
+    fi
+    printf '%-20s %-28s %-11s %s\n' "$name" "$dom" "$login" "$sess"
+  done
+}
+
+command -v jq >/dev/null 2>&1 || die "jq is required"
+safe_path SEAT_ROOT "$ROOT"
+mode=start
+case "${1:-}" in
+  --list) [ "$#" = 1 ] || usage; list_seats; exit 0 ;;
+  --init) mode=init; shift ;;
+  -h|--help|"") usage ;;
+  -*) usage ;;
+esac
+[ "$#" = 1 ] || usage
+name=$1
+check_name "$name"
+safe_path SEAT_SKILLS "$SKILLS"
+dir="$ROOT/$name"
+
+mkdir -p "$dir" || die "could not create $dir"
+chmod 700 "$dir" 2>/dev/null
+# One lock per seat over init and session start. Every check below is made
+# after the lock is held, so two concurrent `seat <name>` runs start one server.
+exec 9>"$dir/.seat.lock" || die "could not open $dir/.seat.lock"
+flock 9 || die "could not lock $dir"
+init_seat "$dir"
+if [ "$mode" = init ]; then printf '%s\n' "$dir"; exit 0; fi
+start_session "$name" "$dir"
+exec 9>&-
+if [ -t 0 ] && [ -t 1 ]; then exec "$HERDR" session attach "$name"; fi
+printf 'seat %s: session running (CLAUDE_CONFIG_DIR=%s); attach with: herdr session attach %s\n' \
+  "$name" "$dir" "$name"
