@@ -29,6 +29,9 @@ for f in "$STATE"/*.herdr-pane "$STATE"/*.tmux-pane; do
     *.herdr-pane) MUX=herdr; sid="${base%.herdr-pane}" ;;
     *.tmux-pane)  MUX=tmux;  sid="${base%.tmux-pane}" ;;
   esac
+  # A seat's pane lives on its own named herdr server; an unusable socket
+  # record is kept, never judged against the default server.
+  if [ "$MUX" = herdr ] && ! mux_select_server "$sid"; then kept=$((kept+1)); continue; fi
   PANE="$(cat "$f" 2>/dev/null)"
   [ -n "$PANE" ] || { echo "PRUNE (empty)      $base"; [ "$APPLY" = 1 ] && rm -f "$f"; removed=$((removed+1)); continue; }
 

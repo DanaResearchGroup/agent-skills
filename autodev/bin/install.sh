@@ -9,7 +9,7 @@
 # any other hooks you already have (superpowers, etc.).
 #
 # Usage:
-#   bash install.sh                 # Claude Code: ~/.claude/settings.json
+#   bash install.sh                 # Claude Code: $CLAUDE_CONFIG_DIR/settings.json (default ~/.claude)
 #   bash install.sh --codex         # Codex: ~/.codex/hooks.json
 #   CLAUDE_SETTINGS=/path bash install.sh
 #   CODEX_HOOKS=/path bash install.sh --codex
@@ -53,7 +53,7 @@ if [ "$RUNTIME" = codex ]; then
   ' "$SETTINGS" > "$SETTINGS.tmp"
   mv "$SETTINGS.tmp" "$SETTINGS"
 else
-  SETTINGS="${CLAUDE_SETTINGS:-$HOME/.claude/settings.json}"
+  SETTINGS="${CLAUDE_SETTINGS:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json}"
   SL="$HERE/cc-statusline.sh"
   STOP="$HERE/cc-stop-hook.sh"
   SC="$HERE/cc-sessionstart-compact.sh"

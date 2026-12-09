@@ -39,7 +39,7 @@ sandbox_new() {
   export CLAUDE_CONFIG_DIR="$SB/no-claude-config"
   # Tests drive the watcher directly; never let a stray env id leak in.
   unset CLAUDE_CODE_SESSION_ID CODEX_SESSION_ID CODEX_THREAD_ID \
-    HERDR_ENV HERDR_PANE_ID HERDR_TAB_ID TMUX_PANE
+    HERDR_ENV HERDR_PANE_ID HERDR_TAB_ID HERDR_SOCKET_PATH TMUX_PANE
 }
 
 sandbox_rm() { [ -n "${SB:-}" ] && rm -rf "$SB"; }
