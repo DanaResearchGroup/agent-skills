@@ -62,6 +62,7 @@ autodev/
     test-abort-recovery.sh     # aborts are counted, retried, then surfaced as STUCK
     test-install-sweeper.sh    # the generated systemd unit (incl. the KillMode=process guard)
     test-herdr-panes-snapshot.sh # the sweep's validated, private herdr pane snapshot
+    test-flag-facts.sh         # a failed herdr read sets and clears no flag; every clear logs; a dead session's ownership-refused flag clears
     test-seat-server.sh        # a seat's named herdr server: its socket rides with the binding, so the timer reaches its own w1:p1
     test-cache-warmth.sh       # the cache badge: countdown in the tab, deadline in the status line
     test-fleet-digest.sh       # forced gh-missing / unreadable-root failures: section isolation, not just happy path

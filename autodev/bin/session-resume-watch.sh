@@ -197,7 +197,10 @@ mux_pane_live || exit 0
 # herdr/tmux recycle pane ids; a live pane may now host a different session.
 # Refuse before we even read its banner, so we never resume/inject into someone
 # else's conversation. Self-heal by dropping our stale pane binding.
-owner=$(mux_pane_owner)
+owner=$(mux_pane_owner) || {
+  # A failed herdr read is unknown: no flag, no drive (I-903).
+  [ "$?" = 2 ] && [ "$MUX" = herdr ] && exit 0
+}
 if [ -n "$owner" ] && [ "$owner" != "$sid" ]; then
   if [ "$MUX" = herdr ]; then
     mux_mark_unreachable "$sid" "pane $pane ownership refused (owner: $owner)"

@@ -265,16 +265,20 @@ _mux_ctx_fresher(){ # $1 possible live owner, $2 our session
 # A reverse owner yields to our current label when its ctx is missing or not
 # newer than ours. A fresher other ctx still proves live ownership and refuses.
 # Unknown herdr ownership prints nothing; driving requires positive ownership.
+# Returns 2 when the herdr read failed: what it printed then rests on local
+# files alone, and mux_session_reachable treats it as unknown.
 mux_pane_owner(){
-  local o registered="" hint="" ours="${MUX_SESSION:-}"
+  local o registered="" hint="" ours="${MUX_SESSION:-}" out="" rc=0
   o=$(mux_owner_file "$MUX" "$PANE")
   [ -s "$o" ] && registered=$(cat "$o" 2>/dev/null)
   if [ "$MUX" != herdr ]; then
     [ -n "$registered" ] && printf '%s\n' "$registered"
     return 0
   fi
-  hint=$("$MUX_HERDR" pane get "$PANE" 2>/dev/null \
-    | jq -r '(.result.pane // .result).agent_session.value // empty' 2>/dev/null)
+  # A failed herdr read is unknown, not "no label": return 2 after printing.
+  out=$("$MUX_HERDR" pane get "$PANE" 2>/dev/null) && [ -n "$out" ] || rc=2
+  hint=$(printf '%s\n' "$out" \
+    | jq -r '(.result.pane // .result).agent_session.value // empty' 2>/dev/null) || rc=2
   # Treat labels/reverse files as ids, never as paths supplied by the backend.
   case "$hint" in *[!A-Za-z0-9._-]*|.|..) hint="" ;; esac
   case "$registered" in *[!A-Za-z0-9._-]*|.|..) registered="" ;; esac
@@ -288,6 +292,7 @@ mux_pane_owner(){
        { [ "$registered" = "$ours" ] && [ -f "$STATE/$ours.ctx" ]; }; }; then
     printf '%s\n' "$ours"
   fi
+  return "$rc"
 }
 
 # One flag per unreachable episode. Screen refusals log once per failed guard
@@ -305,6 +310,20 @@ mux_mark_unreachable(){ # $1 sid, $2 reason
       >> "$AUTODEV_HOME/logs/auto-handoff.log"
   fi
   return 1
+}
+
+# mux_clear_unreachable <sid> <reason>: remove <sid>.unreachable and log one
+# CLEAR line with the reason. Every clear goes through here (I-903): a flag that
+# vanished without a line left no trace of why. Logs only when this call removed
+# the flag, so two racing clears write one line. 0 = removed.
+mux_clear_unreachable(){ # $1 sid, $2 reason
+  local sid=$1 reason=$2
+  case "$sid" in ""|*[!A-Za-z0-9._-]*|.|..) return 1 ;; esac
+  rm "$STATE/$sid.unreachable" 2>/dev/null || return 1
+  mkdir -p "$AUTODEV_HOME/logs" 2>/dev/null
+  printf '%s [%s] CLEAR unreachable: %s\n' "$(date +'%Y.%m.%d %H.%M.%S')" "$sid" "$reason" \
+    >> "$AUTODEV_HOME/logs/auto-handoff.log"
+  return 0
 }
 
 # --- the unreachable episode, read by auto-handoff-sweep.sh's stuck-seat alert --
@@ -353,25 +372,50 @@ mux_resolve_herdr(){
     mv "$STATE/$MUX_SESSION.herdr-pane.tmp.$$" "$STATE/$MUX_SESSION.herdr-pane"
 }
 
+# _mux_pane_gone_proved: 0 when herdr answers a pane list and $PANE is not in
+# it. 1 when the list call failed, its reply is no pane list, or the pane is
+# listed (then the failed `pane get` was a failed read, not a gone pane).
+_mux_pane_gone_proved(){
+  local listing
+  listing=$("$MUX_HERDR" pane list 2>/dev/null) || return 1
+  printf '%s\n' "$listing" | jq -e '.result.panes | type == "array"' >/dev/null 2>&1 || return 1
+  ! printf '%s\n' "$listing" | jq -e --arg p "$PANE" 'any(.result.panes[]; .pane_id == $p)' >/dev/null 2>&1
+}
+
 # Positive reachability gate for herdr; tmux retains its prior unknown-owner
 # behavior. Re-run at the send boundary as well as before taking cycle locks.
 # On a refusal, MUX_UNREACHABLE_KIND says why: nopane (none registered, or gone)
-# or owner (live, but not proved ours).
+# or owner (live, but not proved ours), or unknown (a herdr call or read failed).
+# Unknown is not gone (I-903): it neither sets nor clears <sid>.unreachable.
+# During a herdr API outage every `pane get` failed, and each was flagged
+# "not live" here; a failed read now leaves the flag as it stands.
 # shellcheck disable=SC2034  # MUX_UNREACHABLE_KIND is read by auto-handoff-sweep.sh
 mux_session_reachable(){ # $1 sid
-  local sid=$1 owner
+  local sid=$1 owner orc=0
   MUX_OWNER=""; MUX_UNREACHABLE_KIND=nopane
   mux_init "$sid" || {
     mux_mark_unreachable "$sid" 'no pane registered'
     return 1
   }
   if ! mux_pane_live; then
-    if [ "$MUX" != herdr ] || ! mux_resolve_herdr; then
+    if [ "$MUX" != herdr ]; then
       mux_mark_unreachable "$sid" "registered pane $PANE is not live; no unique session match"
       return 1
     fi
+    if ! mux_resolve_herdr; then
+      if _mux_pane_gone_proved; then
+        mux_mark_unreachable "$sid" "registered pane $PANE is not live; no unique session match"
+      else
+        MUX_UNREACHABLE_KIND=unknown
+      fi
+      return 1
+    fi
   fi
-  owner=$(mux_pane_owner)
+  owner=$(mux_pane_owner) || orc=$?
+  if [ "$MUX" = herdr ] && [ "$orc" = 2 ]; then
+    MUX_UNREACHABLE_KIND=unknown
+    return 1
+  fi
   MUX_OWNER=$owner; MUX_UNREACHABLE_KIND=owner
   if { [ -n "$owner" ] && [ "$owner" != "$sid" ]; } ||
      { [ "$MUX" = herdr ] && [ "$owner" != "$sid" ]; }; then
@@ -382,7 +426,7 @@ mux_session_reachable(){ # $1 sid
   # screen check can confirm recovery; registration must not read the screen.
   if [ "$MUX" != herdr ] || [ "$(cat "$STATE/$sid.runtime" 2>/dev/null)" != claude ] ||
      ! grep -q '^screen presence unproved:' "$STATE/$sid.unreachable" 2>/dev/null; then
-    rm -f "$STATE/$sid.unreachable" 2>/dev/null
+    mux_clear_unreachable "$sid" "pane $PANE is live and ours" || true
   fi
   MUX_UNREACHABLE_KIND=""
   return 0
@@ -446,7 +490,7 @@ _mux_refuse_unowned(){
       return 1
     fi
     if grep -q '^screen presence unproved:' "$STATE/$MUX_SESSION.unreachable" 2>/dev/null; then
-      rm -f "$STATE/$MUX_SESSION.unreachable" 2>/dev/null
+      mux_clear_unreachable "$MUX_SESSION" "pane $PANE shows $tag at its live bottom before send" || true
     fi
     # A dialog may have opened while we waited, including on an own-prompt
     # send whose original permission to bypass that check is now stale.
@@ -481,7 +525,7 @@ mux_presence_flag_recheck(){
   printf '%s\n' "$MUX_PRESENCE_SCREEN" | python3 "$banner" --composer-clear >/dev/null 2>&1 || return 1
   mux_awaiting_human && return 1
   [ "$(stat -c '%Y %s' "$f" 2>/dev/null; cat "$f" 2>/dev/null)" = "$before" ] || return 1
-  rm -f "$f" 2>/dev/null || return 1
+  mux_clear_unreachable "$sid" "pane $PANE shows a clear, live composer" || return 1
   command -v autodev_needs_owner_clear >/dev/null 2>&1 && autodev_needs_owner_clear "$STATE" "$sid"
   return 0
 }

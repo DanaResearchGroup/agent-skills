@@ -20,6 +20,13 @@ The implementation follows this order:
    `pane list`, then verify its live ownership. Keep that binding across later
    renders carrying a stale environment id. An unlabelled attachment or no
    attachment remains unreachable, rather than guessing from a working directory.
+   A failed herdr call or read is unknown, not gone: it neither records nor removes
+   `<sid>.unreachable`. A pane is gone only when `pane list` answers without it.
+   Every removal of the flag logs one `CLEAR unreachable: <reason>` line
+   (`mux_clear_unreachable`). The sweep clears the ownership-refused flag of a dead
+   session (no ctx and no heartbeat for `DEAD_SESSION_HOURS`, and herdr answered
+   in this sweep) with the reason `session dead, pane reused`, and archives its
+   pane binding so the next sweep does not raise the flag again.
 3. Immediately before each herdr send for a `claude` runtime, require the
    session's status-line tag in a five-line `recent-unwrapped` text read.
    Labels and timestamps cannot establish screen presence. Record
