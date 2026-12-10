@@ -178,7 +178,7 @@ _mux_register_herdr(){ # $1 sid
   # the resolved binding, trying the env only when that binding cannot be used.
   if ! mux_session_reachable "$sid" && [ "$PANE" != "$HERDR_PANE_ID" ]; then
     MUX=herdr; MUX_SESSION=$sid; PANE=$HERDR_PANE_ID
-    if mux_pane_live && [ "$(mux_pane_owner)" = "$sid" ]; then
+    if mux_pane_live && mux_pane_owned_by "$sid"; then
       printf '%s\n' "$PANE" > "$f.tmp.$$" 2>/dev/null && mv "$f.tmp.$$" "$f" 2>/dev/null
     fi
   fi
@@ -206,7 +206,7 @@ _mux_claim_herdr(){ # $1 sid; uses the resolved MUX/PANE
     command -v flock >/dev/null 2>&1 || return 1
     exec 9>"$o.lock" || return 1
     flock -n 9 || return 1
-    [ "$(mux_pane_owner)" = "$sid" ] || return 1
+    mux_pane_owned_by "$sid" || return 1
     printf '%s\n' "$sid" > "$o.tmp.$$" 2>/dev/null &&
       mv "$o.tmp.$$" "$o" 2>/dev/null
   )
@@ -266,7 +266,9 @@ _mux_ctx_fresher(){ # $1 possible live owner, $2 our session
 # newer than ours. A fresher other ctx still proves live ownership and refuses.
 # Unknown herdr ownership prints nothing; driving requires positive ownership.
 # Returns 2 when the herdr read failed: what it printed then rests on local
-# files alone, and mux_session_reachable treats it as unknown.
+# files alone, and every caller that can clear, set or drive treats it as
+# unknown (I-903). `[ "$(mux_pane_owner)" = ... ]` drops that return code; test
+# ownership with mux_pane_owned_by instead.
 mux_pane_owner(){
   local o registered="" hint="" ours="${MUX_SESSION:-}" out="" rc=0
   o=$(mux_owner_file "$MUX" "$PANE")
@@ -293,6 +295,15 @@ mux_pane_owner(){
     printf '%s\n' "$ours"
   fi
   return "$rc"
+}
+
+# mux_pane_owned_by <sid>: 0 when the pane is proved <sid>'s now. 2 when the
+# owner read failed: unknown, so the caller neither clears nor sets a flag and
+# does not drive. 1 otherwise.
+mux_pane_owned_by(){ # $1 sid
+  local o
+  o=$(mux_pane_owner) || return 2
+  [ -n "$1" ] && [ "$o" = "$1" ]
 }
 
 # One flag per unreachable episode. Screen refusals log once per failed guard
@@ -364,7 +375,7 @@ mux_resolve_herdr(){
     [.result.panes[]? | select(.agent_session.value == $sid) | .pane_id]
     | select(length == 1) | .[0] | select(type == "string" and length > 0)' 2>/dev/null) || return 1
   PANE=$found
-  if ! mux_pane_live || [ "$(mux_pane_owner)" != "$MUX_SESSION" ]; then
+  if ! mux_pane_live || ! mux_pane_owned_by "$MUX_SESSION"; then
     PANE=$old
     return 1
   fi
@@ -449,14 +460,26 @@ mux_screen_present_once(){
          grep -oE '⟨cc:[A-Za-z0-9._-]{1,8}⟩' | tail -n 1)" = "$tag" ]
 }
 
+# _mux_send_owned: 0 when the pane is live and proved ours. A pane gone or held
+# by another session refuses and flags; a failed owner read is unknown and
+# refuses without touching the flag (I-903).
+_mux_send_owned(){
+  local rc=1
+  mux_pane_live && { mux_pane_owned_by "$MUX_SESSION"; rc=$?; }
+  case "$rc" in
+    0) return 0 ;;
+    2) MUX_REFUSAL_REASON='owner-unknown'
+       printf 'mux: refused: the owner of pane %s could not be read\n' "$PANE" >&2 ;;
+    *) MUX_REFUSAL_REASON=ownership
+       mux_mark_unreachable "$MUX_SESSION" "pane $PANE lost live ownership before send" ;;
+  esac
+  return 1
+}
+
 _mux_refuse_unowned(){
   local screen tag attempt snapshot present=0
   [ "$MUX" = herdr ] && [ -n "${MUX_SESSION:-}" ] || return 0
-  if ! mux_pane_live || [ "$(mux_pane_owner)" != "$MUX_SESSION" ]; then
-    MUX_REFUSAL_REASON=ownership
-    mux_mark_unreachable "$MUX_SESSION" "pane $PANE lost live ownership before send"
-    return 1
-  fi
+  _mux_send_owned || return 1
   if [ "$(cat "$STATE/$MUX_SESSION.runtime" 2>/dev/null)" = claude ]; then
     tag=$(mux_session_tag "$MUX_SESSION")   # named in the refusal below
     # Compaction can leave the bottom region blank during a redraw. Keep this
@@ -464,11 +487,7 @@ _mux_refuse_unowned(){
     for attempt in 1 2 3 4 5; do
       if [ "$attempt" -gt 1 ]; then
         sleep "${AUTODEV_POLL:-1}"
-        if ! mux_pane_live || [ "$(mux_pane_owner)" != "$MUX_SESSION" ]; then
-          MUX_REFUSAL_REASON=ownership
-          mux_mark_unreachable "$MUX_SESSION" "pane $PANE lost live ownership before send"
-          return 1
-        fi
+        _mux_send_owned || return 1
       fi
       if mux_screen_present_once; then
         present=1
@@ -519,7 +538,7 @@ mux_presence_flag_recheck(){
   before=$(stat -c '%Y %s' "$f" 2>/dev/null; cat "$f" 2>/dev/null)
   [ "$(cat "$STATE/$sid.runtime" 2>/dev/null)" = claude ] || return 1
   mux_init "$sid" && [ "$MUX" = herdr ] || return 1
-  mux_pane_live && [ "$(mux_pane_owner)" = "$sid" ] || return 1
+  mux_pane_live && mux_pane_owned_by "$sid" || return 1
   mux_screen_present_once || return 1
   [ -f "$banner" ] || return 1
   printf '%s\n' "$MUX_PRESENCE_SCREEN" | python3 "$banner" --composer-clear >/dev/null 2>&1 || return 1

@@ -40,7 +40,8 @@ for f in "$STATE"/*.herdr-pane "$STATE"/*.tmux-pane; do
     [ "$APPLY" = 1 ] && rm -f "$f"; removed=$((removed+1)); continue
   fi
   MUX_SESSION="$sid"
-  owner="$(mux_pane_owner)"
+  # A failed owner read is unknown: keep the binding.
+  owner="$(mux_pane_owner)" || { kept=$((kept+1)); continue; }
   if [ -n "$owner" ] && [ "$owner" != "$sid" ]; then
     echo "PRUNE (reused)     $base -> $PANE now owned by $owner"
     [ "$APPLY" = 1 ] && rm -f "$f"; removed=$((removed+1)); continue

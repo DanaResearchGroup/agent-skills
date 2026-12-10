@@ -102,7 +102,7 @@ logonly_save(){
 # ($1 says what was not done) and exit. Read-only: no flag is set.
 logonly_owned(){
   local owner
-  owner=$(mux_pane_owner)
+  owner=$(mux_pane_owner) || owner=""   # a failed read proves nothing
   if [ "$owner" != "$sid" ] && { [ "$MUX" = herdr ] || [ -n "$owner" ]; }; then
     logonly_log "LOG-ONLY SKIP pane=$pane not proved ours (owner: ${owner:-unproved}); $1"
     exit 0
