@@ -128,7 +128,9 @@ mux_tab_rename(){
   printf '%s\n' "$1" >> "$SB/renames.log"
 }
 mux_pane_live(){ case " ${MUX_LIVE_PANES:-} " in *" $PANE "*) return 0;; *) return 1;; esac; }
-mux_pane_owner(){ local o; o=$(mux_owner_file "$MUX" "$PANE"); [ -s "$o" ] && cat "$o"; }
+# Like the real one: 0 unless the herdr read failed (2), which the stub never does.
+mux_pane_owner(){ local o; o=$(mux_owner_file "$MUX" "$PANE"); [ -s "$o" ] && cat "$o"; return 0; }
+mux_pane_owned_by(){ local o; o=$(mux_pane_owner) || return 2; [ -n "$1" ] && [ "$o" = "$1" ]; }
 mux_mark_unreachable(){ return 1; }
 mux_session_reachable(){
   mux_init "$1" && mux_pane_live || return 1

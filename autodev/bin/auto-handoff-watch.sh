@@ -271,8 +271,11 @@ fi
 # A live pane is NOT proof it is still ours: herdr/tmux recycle pane ids, so the
 # pane our stale registration points at may now host a DIFFERENT, live session.
 # Injecting here would land /handoff+/compact in someone else's conversation.
-# Refuse, and self-heal by dropping our stale pane binding.
-owner=$(mux_pane_owner)
+# Refuse, and self-heal by dropping our stale pane binding. A failed owner read
+# is unknown: no drop, no drive (I-903).
+if ! owner=$(mux_pane_owner); then
+  log "SKIP pane $pane owner could not be read (pct=$pct)"; exit 0
+fi
 if [ -n "$owner" ] && [ "$owner" != "$sid" ]; then
   if [ "$MUX" = herdr ]; then
     # A genuine owner change can retire retry state, but only under the cycle
@@ -281,7 +284,7 @@ if [ -n "$owner" ] && [ "$owner" != "$sid" ]; then
     if autodev_lock_publish "$reused_lock" "$$"; then
       # Registration may have recovered onto another pane while we waited.
       mux_init "$sid" || true
-      owner_now=$(mux_pane_owner)
+      owner_now=$(mux_pane_owner) || owner_now=""
       if [ -n "$owner_now" ] && [ "$owner_now" != "$sid" ]; then
         if [ -f "$reload_marker" ] || [ -f "$reload_attempt" ]; then
           rm -f "$reload_marker" "$reload_attempt" 2>/dev/null

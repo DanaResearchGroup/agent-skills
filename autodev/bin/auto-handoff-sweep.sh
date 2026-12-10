@@ -523,7 +523,8 @@ alert_stuck_now(){
   if ! mux_pane_live; then
     al_kind=nopane
   else
-    owner=$(mux_pane_owner)
+    # A failed owner read is unknown: no alert now, and the episode goes on.
+    owner=$(mux_pane_owner) || return 1
     if [ "$owner" != "$1" ] && { [ -n "$owner" ] || [ "$MUX" = herdr ]; }; then
       al_kind=owner
     fi
@@ -682,8 +683,8 @@ alert_deliver(){
 # evidence at each sweep pass, not only at the next send (mux-lib.sh's
 # mux_presence_flag_recheck, the same tests the send boundary runs).
 clear_presence_flag(){
+  # mux_presence_flag_recheck logs the CLEAR line itself (mux_clear_unreachable).
   mux_presence_flag_recheck "$1" || return 0
-  log "$1" "CLEAR unreachable: pane $PANE shows a clear, live composer"
   FLAGS_CLEARED_HERE=$(( FLAGS_CLEARED_HERE + 1 ))
 }
 
@@ -708,7 +709,7 @@ _limit_wait_screen_check_locked(){ # $1 sid; caller holds the resume lock
   local sid=$1 f="$STATE/$1.limit-wait" screen
   [ -f "$f" ] || return 0
   mux_init "$sid" && mux_pane_live || return 0
-  [ "$MUX" != herdr ] || [ "$(mux_pane_owner)" = "$sid" ] || return 0
+  [ "$MUX" != herdr ] || mux_pane_owned_by "$sid" || return 0
   mux_read_screen 200 screen || return 0
   printf '%s\n' "$screen" | python3 "$_HERE/limit-banner.py" --composer-clear >/dev/null 2>&1 || return 0
   printf '%s\n' "$screen" | python3 "$_HERE/limit-banner.py" --live-only >/dev/null 2>&1
@@ -825,6 +826,82 @@ reap_dead_sessions(){
   done
   return 0
 }
+# --- ownership-refused flags of dead sessions (I-903) ------------------------
+# "pane <id> ownership refused (owner: ...)" says a live pane now holds another
+# session. REAP never takes such a session: its pane is live. When the flagged
+# session is dead by all three signs (no ctx, or one older than
+# DEAD_SESSION_HOURS; no heartbeat in that time; herdr answered in this sweep),
+# the flag clears with one CLEAR line whose reason is "session dead, pane
+# reused". Its pane binding names a pane that is another session's now, so it
+# moves to the state archive with the flag: kept, the next sweep would set the
+# same flag again. A session that comes back registers its pane again from its
+# status line. A failed herdr call clears nothing.
+quiet_since_dead_age(){ # $1 file: 0 when absent or not written for DEAD_SESSION_HOURS
+  [ ! -e "$1" ] && [ ! -L "$1" ] && return 0
+  [ -f "$1" ] || return 1
+  [ $(( now - $(mtime "$1") )) -ge "$DEAD_SESSION_AGE" ]
+}
+session_quiet(){ quiet_since_dead_age "$STATE/$1.ctx" && quiet_since_dead_age "$STATE/$1.heartbeat"; }
+# herdr_answered_for <sid>: this sweep's listing was published, or, for a
+# session on a named herdr server, that server answered its own pane list.
+herdr_answered_for(){
+  if [ -s "$STATE/$1.herdr-socket" ]; then
+    named_server_pane "$1"; [ "$?" != 2 ]; return
+  fi
+  [ "${PANES_PUBLISHED:-0}" = 1 ]
+}
+clear_dead_owner_flags(){
+  local f sid text held day dir k moved failed
+  day=$(date +%Y-%m-%d); dir="$AUTODEV_HOME/state-archive/$day"
+  for f in "$STATE"/*.unreachable; do
+    sid=${f##*/}; sid=${sid%.unreachable}
+    case "$sid" in ""|*[!A-Za-z0-9._-]*) continue ;; esac
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    text=$(head -n 1 "$f" 2>/dev/null) || continue
+    case "$text" in 'pane '*' ownership refused (owner: '*')') ;; *) continue ;; esac
+    session_quiet "$sid" || continue
+    herdr_answered_for "$sid" || continue
+    # A cycle in flight is a sign of life the three signs do not cover.
+    autodev_lock_path_present "$STATE/$sid.cycle.lock" && continue
+    mkdir -p "$dir" 2>/dev/null || { log "$sid" "CLEAR-SKIP cannot create $dir"; return 0; }
+    # Take the flag out of place, then re-check: a session that wrote its ctx or
+    # heartbeat meanwhile, or a flag rewritten meanwhile, keeps its flag.
+    held="$STATE/.$sid.unreachable.clearing.$$"
+    mv -f "$f" "$held" 2>/dev/null || continue
+    if ! session_quiet "$sid" || [ "$(head -n 1 "$held" 2>/dev/null)" != "$text" ]; then
+      # Put it back unless a newer flag took its place.
+      ln "$held" "$f" 2>/dev/null; rm -f "$held" 2>/dev/null
+      continue
+    fi
+    # The flag goes into the archive first, then each binding. A failed move
+    # puts back what moved: the flag and its binding stay in place, and nothing
+    # counts as cleared. An archive that rejects the flag rejects every flag,
+    # so the sweep stops there, with one line.
+    if ! mv -f "$held" "$dir/$sid.unreachable" 2>/dev/null; then
+      ln "$held" "$f" 2>/dev/null; rm -f "$held" 2>/dev/null
+      log "$sid" "CLEAR-SKIP cannot archive the flag into $dir; flag and binding kept"
+      return 0
+    fi
+    moved=""; failed=""
+    for k in herdr-pane herdr-socket; do
+      [ -e "$STATE/$sid.$k" ] || continue
+      mv -f "$STATE/$sid.$k" "$dir/" 2>/dev/null || { failed=$k; break; }
+      moved="$moved $k"
+    done
+    if [ -n "$failed" ]; then
+      # Each goes back unless a newer one took its place.
+      for k in $moved; do
+        ln "$dir/$sid.$k" "$STATE/$sid.$k" 2>/dev/null && rm -f "$dir/$sid.$k" 2>/dev/null
+      done
+      ln "$dir/$sid.unreachable" "$f" 2>/dev/null && rm -f "$dir/$sid.unreachable" 2>/dev/null
+      log "$sid" "CLEAR-SKIP cannot archive $sid.$failed into $dir; flag and binding kept"
+      continue
+    fi
+    log "$sid" "CLEAR unreachable: session dead, pane reused ($text; no ctx or heartbeat for ${DEAD_SESSION_HOURS}h)"
+  done
+  return 0
+}
+
 # sweep_summary: one line per run, in the log and on stdout: flags set and
 # cleared since the previous run, flags present, and compact/handoff requests
 # pending over 10 minutes on live sessions ("?" without a fresh listing).
@@ -1090,11 +1167,15 @@ for pf in "$STATE"/*.herdr-pane "$STATE"/*.tmux-pane; do
     [ "$thr" = 1 ] && rm -f "$STATE/$sid.busy-since" 2>/dev/null
     continue
   fi
-  owner=$(mux_pane_owner)
+  # A failed owner read is unknown: no drop, no drive.
+  if ! owner=$(mux_pane_owner); then
+    [ "$thr" = 1 ] && rm -f "$STATE/$sid.busy-since" 2>/dev/null
+    continue
+  fi
   if [ -n "$owner" ] && [ "$owner" != "$sid" ]; then
     if [ "$reload_pending" = 1 ] || [ -f "$reload_attempt" ]; then
       if cycle_lock_take "$lock"; then
-        owner_now=$(mux_pane_owner)
+        owner_now=$(mux_pane_owner) || owner_now=""
         if [ -n "$owner_now" ] && [ "$owner_now" != "$sid" ] &&
            { [ "$reload_pending" = 1 ] || [ -f "$reload_attempt" ]; }; then
           rm -f "$reload_marker" "$reload_attempt" 2>/dev/null
@@ -1166,6 +1247,7 @@ for pf in "$STATE"/*.herdr-pane "$STATE"/*.tmux-pane; do
 done
 
 alert_deliver
+clear_dead_owner_flags
 reap_dead_sessions
 sweep_summary
 
