@@ -35,8 +35,8 @@ case "${1:-} ${2:-}" in
   "pane get")
       focused=""
       [ -f "$H/focused" ] && focused=",\"focused\":$(cat "$H/focused")"
-      printf '{"result":{"pane":{"pane_id":"%s","agent_status":"idle","agent_session":{"value":"sess-a"},"scroll":{"offset_from_bottom":%s}%s}}}\n' \
-        "$3" "$(cat "$H/offset")" "$focused" ;;
+      printf '{"result":{"pane":{"pane_id":"%s","agent_status":"%s","agent_session":{"value":"sess-a"},"scroll":{"offset_from_bottom":%s}%s}}}\n' \
+        "$3" "$(cat "$H/status" 2>/dev/null || echo idle)" "$(cat "$H/offset")" "$focused" ;;
   "pane read") [ -f "$H/screen.txt" ] || exit 1; cat "$H/screen.txt" ;;
   "pane run") printf 'RUN %s\n' "$4" >> "$SB/typed.log" ;;
   "pane send-text") printf 'TEXT %s\n' "$4" >> "$SB/typed.log" ;;
@@ -114,7 +114,10 @@ AUTODEV_SETTLE=0 AUTODEV_PRECHECK=1 bash "$BIN/auto-handoff-watch.sh" "$SID" >/d
 assert_eq "watcher: nothing typed over the owner's text" "$(typed)" ""
 assert_contains "watcher: logs the composer deferral" \
   "$(cat "$AUTODEV_HOME/logs/auto-handoff.log")" "DEFER composer-busy (refused [/handoff])"
-assert_file "watcher: the deferral is recorded for the sweep" "$STATE/$SID.deferred"
+# .deferred arms the sweeper's 30-min stuck page; the person is at this seat.
+: > "$STATE/$SID.deferred"
+AUTODEV_SETTLE=0 AUTODEV_PRECHECK=1 bash "$BIN/auto-handoff-watch.sh" "$SID" >/dev/null 2>&1
+assert_no_file "watcher: a composer deferral does not arm the stuck page" "$STATE/$SID.deferred"
 assert_no_file "watcher: no covered-pane record (nothing pages)" "$STATE/$SID.covered"
 assert_no_file "watcher: no unreachable flag" "$STATE/$SID.unreachable"
 sandbox_rm
@@ -147,21 +150,29 @@ out=$(send herdr mux_send_line /handoff)
 assert_eq "claude: a mode key during the wait refuses" "${out%% *}" 3
 assert_eq "claude: mode key, nothing typed" "$(typed)" ""
 sandbox_rm
+# The person types and submits a message inside the wait: the composer is
+# empty again at the second read, but a turn now runs. That Enter was a key.
+setup claude; screen composer-clear-a
+printf '#!/usr/bin/env bash\necho working > "$SB/herdr/status"\n' > "$SB/on-sleep"; chmod +x "$SB/on-sleep"
+out=$(send herdr mux_send_line /handoff)
+assert_eq "claude: a turn started during the wait refuses" "${out%% *}" 3
+assert_contains "claude: that is a composer refusal" "$out" composer-busy
+assert_eq "claude: turn started, nothing typed" "$(typed)" ""
+sandbox_rm
 
-echo "== G3: the quiet wait is 10 s on a focused pane, 3 s otherwise =="
+echo "== G3: every pane waits 30 s between the two reads =="
 for f in true false missing; do
   setup claude; screen composer-clear-a
   [ "$f" = missing ] || printf '%s\n' "$f" > "$SB/herdr/focused"
   send herdr mux_send_line /handoff >/dev/null
-  want=3; [ "$f" = false ] || want=10
-  assert_eq "focused=$f: one wait of ${want} s" "$(cat "$SB/mux-sleeps")" "$want"
+  assert_eq "focused=$f: one wait of 30 s" "$(cat "$SB/mux-sleeps")" 30
   sandbox_rm
 done
 setup claude; screen composer-clear-a; printf 'true\n' > "$SB/herdr/focused"
 out=$(send tmux mux_send_line /handoff)
-assert_eq "tmux: focus unknown, the send lands" "${out%% *}" 0
-assert_eq "tmux: 3 s before the text, 1 s settle + 3 s before Enter" \
-  "$(paste -sd' ' "$SB/mux-sleeps")" "3 1 3"
+assert_eq "tmux: the send lands" "${out%% *}" 0
+assert_eq "tmux: 30 s before the text, 1 s settle + 30 s before Enter" \
+  "$(paste -sd' ' "$SB/mux-sleeps")" "30 1 30"
 assert_eq "tmux: the text, then Enter" "$(typed)" "$(printf 'TEXT /handoff\nKEY Enter')"
 sandbox_rm
 
@@ -219,6 +230,73 @@ out=$( ( . "$BIN/mux-lib.sh"; MUX=tmux PANE=%7 MUX_SESSION=$SID
          mux_send_key Enter 2>/dev/null; printf '%s %s' "$a" "$?" ) )
 assert_eq "staged text plus the person's refuses Enter" "$out" "0 3"
 sandbox_rm
+
+echo "== G6: a send deferred for 10 min leaves the seat one lane notice =="
+# The clock is $SB/now (MUX_CLOCK); session-send is faked by AUTODEV_LANE_CMD,
+# which logs each call to lane.log and answers QUEUED (75).
+g6_setup() {
+  setup claude; screen composer-typed
+  printf '#!/usr/bin/env bash\ncat "$SB/now"\n' > "$SB/clock"
+  printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >> "$SB/lane.log"\nexit 75\n' > "$SB/fake-lane"
+  chmod +x "$SB/clock" "$SB/fake-lane"
+  : > "$SB/lane.log"
+  export MUX_CLOCK="$SB/clock" AUTODEV_LANE_CMD="$SB/fake-lane" MUX_SENDER=auto-handoff-watch
+}
+tick() { # $1 = epoch; one watcher tick that tries to type /handoff
+  printf '%s\n' "$1" > "$SB/now"
+  send herdr mux_send_line /handoff
+}
+notices() { grep -c . "$SB/lane.log"; }
+g6_setup
+for t in 1000 1180 1360 1540; do tick "$t" >/dev/null; done
+assert_eq "9 min of refusals: no notice" "$(notices)" 0
+out=$(tick 1600)
+assert_eq "the tick at 10 min still refuses" "${out%% *}" 3
+assert_eq "10 min of refusals: exactly one notice" "$(notices)" 1
+for t in 1780 1960 2140; do tick "$t" >/dev/null; done
+assert_eq "later refusals of the same send: still one notice" "$(notices)" 1
+note=$(cat "$SB/lane.log")
+assert_contains "the notice goes to the seat's own pane" "$note" "--to w1:pX"
+assert_contains "it names the tool" "$note" "--from autodev-auto-handoff-watch"
+assert_contains "it names the command" "$note" "[/handoff]"
+assert_contains "it names the refusal reason" "$note" "composer-busy (text)"
+assert_eq "nothing was typed into the pane" "$(typed)" ""
+# The send goes through, then defers again: the count starts at 0.
+assert_file "the count is kept per pane and tool" "$STATE/composer-defer/w1_pX.sess-a.auto-handoff-watch"
+screen composer-clear-a
+out=$(tick 2200)
+assert_eq "the clear composer takes the send" "${out%% *}" 0
+assert_no_file "a send that goes through clears the count" \
+  "$STATE/composer-defer/w1_pX.sess-a.auto-handoff-watch"
+screen composer-typed
+for t in 2300 2480 2660 2840; do tick "$t" >/dev/null; done
+assert_eq "after a send, 9 min of refusals: no new notice" "$(notices)" 1
+tick 2900 >/dev/null
+assert_eq "after a send, 10 min of refusals: one new notice" "$(notices)" 2
+sandbox_rm
+# A tool that stopped trying for longer than a tick gap was not refused on
+# each tick: its count starts again.
+g6_setup
+tick 1000 >/dev/null; tick 1500 >/dev/null; tick 1700 >/dev/null
+assert_eq "a gap over 7 min restarts the count" "$(notices)" 0
+sandbox_rm
+# Two tools waiting on the same seat each get their own count and notice.
+g6_setup
+for t in 1000 1300 1600; do tick "$t" >/dev/null; MUX_SENDER=pm-nudge-sweep tick "$t" >/dev/null; done
+assert_eq "two tools, one notice each" "$(notices)" 2
+sandbox_rm
+# A dialog refusal is not counted: the covered-pane alert owns that case.
+g6_setup; screen permission-bash
+for t in 1000 1300 1600; do tick "$t" >/dev/null; done
+assert_eq "dialog refusals leave no notice" "$(notices)" 0
+sandbox_rm
+# Under tmux there is no lane inbox: no session-send call, and no pane send.
+g6_setup
+for t in 1000 1300 1600; do printf '%s\n' "$t" > "$SB/now"; send tmux mux_send_line /handoff >/dev/null; done
+assert_eq "tmux: no session-send call" "$(notices)" 0
+assert_eq "tmux: nothing typed" "$(typed)" ""
+sandbox_rm
+unset MUX_CLOCK MUX_SENDER
 
 echo "== V3: with the composer check removed, G1 and G4 fail =="
 # Prove the gates catch the defect: patch the guard out of a sandbox copy and

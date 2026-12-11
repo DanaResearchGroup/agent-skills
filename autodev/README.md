@@ -533,6 +533,17 @@ its panes sit in `.../scm-pm2`, and the ticket label on `wH:p28` is what makes `
   `mux_send_key --own-prompt` is the one bypass, for a dialog the caller's own command just opened
   (Codex's `/compact` confirmation).
   Fixtures: `test/fixtures/panes/`; tests: `test/test-awaiting-human.sh`.
+- **A pane where a person is typing is never typed into** (I-970). Right before the keystroke the
+  same three senders read the composer twice, 30 s apart, on every pane. Both reads must show the
+  harness's empty composer (`limit-banner.py --composer-clear`), unchanged. Text, an unknown
+  placeholder or layout, an unreadable screen, a scrolled pane, or a turn that started during the
+  wait refuses with `MUX_REFUSAL_REASON=composer-busy`. Callers log `DEFER composer-busy` and retry
+  on their next tick. Under tmux the check runs again between the text and Enter. Nothing pages: a
+  send that one tool has deferred this way for 10 min leaves the seat one line in its lane inbox
+  through `session-send`, naming the tool, the command and the reason. A send that goes through
+  resets the count. The 30 s wait runs under each caller's lock (the watcher's cycle lock, the
+  resume lock, the PM-nudger's cycle lock); every other taker of those locks skips and retries, none
+  blocks on them. Tests: `test/test-composer-guard.sh`.
 - `/compact` cannot be triggered by the model or a hook — only the user or the external
   watcher (via herdr or tmux). The host does not reliably auto-continue after `/compact`; the watcher's explicit
   continue-send (and the `SessionStart(compact)` hook) is what resumes.

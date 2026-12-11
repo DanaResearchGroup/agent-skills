@@ -659,7 +659,14 @@ defer_awaiting(){ # $1 = where
     fi
   fi
   refile_consumed_request
-  : > "$STATE/$sid.deferred" 2>/dev/null   # the sweeper pages on a long-pending, only-deferred request
+  if [ "$guard" = composer-busy ]; then
+    # The person is typing in this seat: nothing pages (I-970). mux-lib leaves
+    # the seat one lane notice after 10 min of these; the sweeper's stuck page
+    # (an only-deferred request) is for a seat nobody is at.
+    rm -f "$STATE/$sid.deferred" 2>/dev/null
+  else
+    : > "$STATE/$sid.deferred" 2>/dev/null   # the sweeper pages on a long-pending, only-deferred request
+  fi
   if [ "$guard" = dialog ]; then
     log "DEFER awaiting-human ($1): pane shows an open question/permission prompt pct=$pct — retry next sweep"
   else

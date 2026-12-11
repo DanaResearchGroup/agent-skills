@@ -824,15 +824,15 @@ _mux_refuse_if_awaiting(){
 # unsent text, and the half-written message went out with it. So before any
 # keystroke the composer at the live bottom of the pane must be the harness's
 # empty composer (limit-banner.py --composer-clear), and it must read the same
-# twice, MUX_QUIET_S apart, or MUX_QUIET_FOCUSED_S when herdr reports the pane
-# focused (or cannot say): a change between the reads is a key the person just
-# pressed. Text in the composer, a placeholder the detector does not know, a
-# screen it cannot read, and a scrolled pane all refuse with reason
-# composer-busy. Callers defer that like a dialog and retry on their next tick.
-# MUX_SLEEP is the clock seam the tests fake; MUX_COMPOSER_WAIT keeps the last
-# wait chosen.
-MUX_QUIET_S=3
-MUX_QUIET_FOCUSED_S=10
+# twice, MUX_QUIET_S apart, on every pane (focused or not, herdr or tmux): a
+# change between the reads is a key the person just pressed. Text in the
+# composer, a placeholder the detector does not know, a screen it cannot read,
+# and a scrolled pane all refuse with reason composer-busy. Callers defer that
+# like a dialog and retry on their next tick; a send deferred that way for
+# MUX_DEFER_NOTICE_S leaves the seat one lane notice (below). MUX_SLEEP and
+# MUX_CLOCK are the clock seams the tests fake; MUX_COMPOSER_WAIT keeps the last
+# wait.
+MUX_QUIET_S=30
 # After our own staged text, let the harness draw it before the first read, so
 # a slow redraw is not taken for the person's key.
 MUX_STAGE_SETTLE_S=1
@@ -857,21 +857,6 @@ _mux_pane_at_bottom(){
   esac
 }
 
-# 0 = herdr reports the pane focused, 1 = not focused, 2 = it cannot say.
-_mux_pane_focused(){
-  local info
-  [ "$MUX" = herdr ] || return 2
-  info=$("$MUX_HERDR" pane get "$PANE" 2>/dev/null) || return 2
-  printf '%s\n' "$info" | python3 -c '
-import json, sys
-try:
-    focused = json.load(sys.stdin)["result"]["pane"]["focused"]
-except (json.JSONDecodeError, KeyError, TypeError):
-    sys.exit(2)
-sys.exit(2 if type(focused) is not bool else 0 if focused else 1)
-' >/dev/null 2>&1
-}
-
 # One read of the composer: 0 when it is empty (or holds exactly $1), with the
 # composer region left in MUX_COMPOSER_REGION; MUX_COMPOSER_WHY says why not.
 _mux_composer_read(){ # [$1 = expected text]
@@ -891,29 +876,131 @@ _mux_composer_read(){ # [$1 = expected text]
 
 # The whole composer guard. Run last, just before the keystroke: two reads with
 # the quiet wait between, and the dialog/ownership guard again after the wait,
-# since what it proved before the wait is stale by then.
-_mux_refuse_composer_busy(){ # [$1 = expected text: our own staged literal]
-  local first rc=0
+# since what it proved before the wait is stale by then. A composer-busy
+# refusal counts toward the long-wait notice; $2 names the send for it.
+_mux_refuse_composer_busy(){ # $1 = expected text (our own staged literal) or "", $2 = what is sent
+  local first
   MUX_COMPOSER_WAIT=""
   [ -z "${1:-}" ] || "$MUX_SLEEP" "$MUX_STAGE_SETTLE_S"
   if _mux_composer_read "${1:-}"; then
     first=$MUX_COMPOSER_REGION
-    _mux_pane_focused || rc=$?
-    if [ "$rc" = 1 ] || [ "$MUX" = tmux ]; then
-      MUX_COMPOSER_WAIT=$MUX_QUIET_S          # unfocused, or tmux: focus unknown
-    else
-      MUX_COMPOSER_WAIT=$MUX_QUIET_FOCUSED_S  # focused, or herdr cannot say
-    fi
+    MUX_COMPOSER_WAIT=$MUX_QUIET_S
     "$MUX_SLEEP" "$MUX_COMPOSER_WAIT"
     _mux_refuse_if_awaiting || return 1
-    if _mux_composer_read "${1:-}"; then
+    # The caller's idle check is 30 s old now. A message the person typed and
+    # submitted inside the wait can leave the composer empty in both reads
+    # while its turn runs; that Enter was a key in the wait.
+    if mux_working; then
+      MUX_COMPOSER_WHY=turn-started
+    elif _mux_composer_read "${1:-}"; then
       [ "$MUX_COMPOSER_REGION" = "$first" ] && return 0
       MUX_COMPOSER_WHY=changed
     fi
   fi
   MUX_REFUSAL_REASON=composer-busy
   printf 'mux: refused: pane %s composer is not clear and quiet (%s)\n' "$PANE" "$MUX_COMPOSER_WHY" >&2
+  _mux_defer_note "${2:-${1:-}}"
   return 1
+}
+
+# --- long wait: one lane notice per deferred send (I-970) ---------------------
+# A send the composer guard keeps refusing is a tool waiting on a person who is
+# typing. After MUX_DEFER_NOTICE_S of refusals the seat gets ONE line in its
+# lane inbox through session-send (never a raw pane send), naming the tool, what
+# it waits to type and the refusal reason. Nothing pages. The count is per pane
+# and per sending tool (MUX_SENDER, default the script name), kept in
+# $STATE/composer-defer/<pane>[.<session>].<sender> as two lines:
+#   <first refusal epoch> <last refusal epoch> <notified 0|1>
+#   <what the tool waits to type>
+# A send that goes through removes the file, so the next deferral starts at 0.
+# A refusal more than MUX_DEFER_GAP_S after the previous one starts at 0 too:
+# the tool stopped trying in between (the timers tick every 3 min), so it was
+# not refused on each tick. Only composer-busy counts: a dialog has its own
+# covered-pane alert, and an ownership refusal must never message the session
+# that now owns the pane.
+MUX_DEFER_NOTICE_S=600
+MUX_DEFER_GAP_S=420
+
+_mux_now(){ if [ -n "${MUX_CLOCK:-}" ]; then "$MUX_CLOCK"; else date +%s; fi; }
+_mux_sender(){ local s=${MUX_SENDER:-${0##*/}}; printf '%s' "${s%.sh}"; }
+# The session is in the name when the caller knows it: herdr recycles pane ids,
+# and a new session in the pane must not inherit the old one's count.
+_mux_defer_file(){
+  [ -n "${STATE:-}" ] && [ -n "${PANE:-}" ] || return 1
+  printf '%s/composer-defer/%s.%s' "$STATE" \
+    "$(printf '%s%s' "$PANE" "${MUX_SESSION:+.$MUX_SESSION}" | tr -c 'A-Za-z0-9._-' '_')" \
+    "$(_mux_sender | tr -c 'A-Za-z0-9._-' '_')"
+}
+
+# A send went through: the next deferral of this tool on this pane starts at 0.
+_mux_defer_clear(){
+  local f
+  f=$(_mux_defer_file) || return 0
+  rm -f "$f" 2>/dev/null
+  return 0
+}
+
+# Count one composer-busy refusal of $1; send the notice once it is due.
+_mux_defer_note(){ # $1 = what the tool waits to type
+  local f now first="" last="" notified="" what
+  f=$(_mux_defer_file) || return 0
+  now=$(_mux_now) || return 0
+  case "$now" in ''|*[!0-9]*) return 0 ;; esac
+  what=$(printf '%s' "${1:-?}" | tr -d '[:cntrl:]' | cut -c1-200)
+  [ -f "$f" ] && read -r first last notified < "$f" 2>/dev/null
+  case "$first:$last:$notified" in
+    *[!0-9:]*|:*|*::*|*:) first=$now notified=0 ;;   # no record, or a malformed one
+    *) if [ "$now" -lt "$last" ] || [ $(( now - last )) -gt "$MUX_DEFER_GAP_S" ]; then
+         first=$now notified=0
+       fi ;;
+  esac
+  if [ "$notified" = 0 ] && [ $(( now - first )) -ge "$MUX_DEFER_NOTICE_S" ]; then
+    # Record before sending: a notice whose record cannot be kept would repeat
+    # on every tick.
+    _mux_defer_write "$f" "$first" "$now" 1 "$what" || return 0
+    _mux_defer_notice "$what" $(( (now - first) / 60 )) "$first"
+  else
+    _mux_defer_write "$f" "$first" "$now" "$notified" "$what" || return 0
+  fi
+}
+
+_mux_defer_write(){ # $1 file, $2 first, $3 last, $4 notified, $5 what
+  if mkdir -p "${1%/*}" 2>/dev/null &&
+     printf '%s %s %s\n%s\n' "$2" "$3" "$4" "$5" > "$1.tmp.$$" 2>/dev/null &&
+     mv -f "$1.tmp.$$" "$1" 2>/dev/null; then
+    return 0
+  fi
+  rm -f "$1.tmp.$$" 2>/dev/null
+  printf 'mux: cannot record the deferral in %s; no long-wait notice\n' "$1" >&2
+  return 1
+}
+
+_mux_defer_notice(){ # $1 what, $2 minutes waited, $3 first refusal epoch
+  local cmd=${AUTODEV_LANE_CMD:-} sender mid out rc text
+  sender=$(_mux_sender)
+  if [ "$MUX" != herdr ]; then
+    printf 'mux: %s has waited %s min on pane %s; a tmux pane has no lane inbox, no notice\n' \
+      "$sender" "$2" "$PANE" >&2
+    return 0
+  fi
+  [ -n "$cmd" ] || cmd=$(command -v session-send 2>/dev/null) || cmd="$HOME/.local/bin/session-send"
+  # One id per deferred send: sending it again resumes the same message.
+  mid="m-$(printf '%s:%s:%s' "$PANE" "$sender" "$3" | sha256sum | cut -c1-12)"
+  text="autodev: $sender has waited $2 min to type [$1] into this seat; every try was refused:"
+  text="$text ${MUX_REFUSAL_REASON:-composer-busy} (${MUX_COMPOSER_WHY:-unknown}). It types only"
+  text="$text when the input line is empty and no key arrived for ${MUX_QUIET_S} s."
+  local -a runner=()
+  command -v timeout >/dev/null 2>&1 && runner=(timeout 30)
+  out=$("${runner[@]}" "$cmd" --to "$PANE" --from "autodev-$sender" --id "$mid" --wait 1 \
+    "$text" 2>&1 </dev/null); rc=$?
+  [ "$rc" = 75 ] && rc=0
+  if [ "$rc" = 0 ]; then
+    printf 'mux: long-wait notice %s sent to the lane of pane %s (%s)\n' "$mid" "$PANE" "$sender" >&2
+  else
+    printf 'mux: long-wait notice %s for pane %s failed rc=%s: %s\n' "$mid" "$PANE" "$rc" \
+      "$(printf '%s' "$out" | head -n 1)" >&2
+  fi
+  return 0
 }
 
 # Send one literal line followed by Enter (the /handoff, /compact, continue text).
@@ -931,16 +1018,17 @@ mux_send_line(){ # $1 = text
   MUX_STAGED_PANE=""
   _mux_refuse_staged_attempt && return "$MUX_REFUSED"
   _mux_refuse_if_awaiting || return "$MUX_REFUSED"
-  _mux_refuse_composer_busy || return "$MUX_REFUSED"
+  _mux_refuse_composer_busy "" "$1" || return "$MUX_REFUSED"
   case "$MUX" in
     tmux)  MUX_LINE_STAGED=1
            tmux send-keys -t "$PANE" -l "$1" || return 1
            _mux_refuse_if_awaiting || return "$MUX_REFUSED"
-           _mux_refuse_composer_busy "$1" || return "$MUX_REFUSED"
-           tmux send-keys -t "$PANE" Enter ;;
-    herdr) "$MUX_HERDR" pane run "$PANE" "$1" >/dev/null 2>&1 ;;
+           _mux_refuse_composer_busy "$1" "$1" || return "$MUX_REFUSED"
+           tmux send-keys -t "$PANE" Enter || return 1 ;;
+    herdr) "$MUX_HERDR" pane run "$PANE" "$1" >/dev/null 2>&1 || return 1 ;;
     *) return 1 ;;
   esac
+  _mux_defer_clear
 }
 
 # Type literal text into the input line WITHOUT Enter (pm-nudge --stage-only).
@@ -952,7 +1040,7 @@ mux_stage_text(){ # $1 = text
   MUX_STAGED_PANE=""
   _mux_refuse_staged_attempt && return "$MUX_REFUSED"
   _mux_refuse_if_awaiting || return "$MUX_REFUSED"
-  _mux_refuse_composer_busy || return "$MUX_REFUSED"
+  _mux_refuse_composer_busy "" "$1" || return "$MUX_REFUSED"
   case "$MUX" in
     tmux)  tmux send-keys -t "$PANE" -l "$1" || return 1 ;;
     herdr) "$MUX_HERDR" pane send-text "$PANE" "$1" >/dev/null 2>&1 || return 1 ;;
@@ -977,11 +1065,12 @@ mux_send_key(){ # [--own-prompt] $1 = key
     *) [ -n "${MUX_STAGED_PANE:-}" ] && [ "$MUX_STAGED_PANE" = "$PANE" ] && expect=$MUX_STAGED_TEXT
        MUX_STAGED_PANE=""
        _mux_refuse_if_awaiting || return "$MUX_REFUSED"
-       _mux_refuse_composer_busy "$expect" || return "$MUX_REFUSED" ;;
+       _mux_refuse_composer_busy "$expect" "${expect:-$1}" || return "$MUX_REFUSED" ;;
   esac
   case "$MUX" in
-    tmux)  tmux send-keys -t "$PANE" "$1" ;;
-    herdr) "$MUX_HERDR" pane send-keys "$PANE" "$1" >/dev/null 2>&1 ;;
+    tmux)  tmux send-keys -t "$PANE" "$1" || return 1 ;;
+    herdr) "$MUX_HERDR" pane send-keys "$PANE" "$1" >/dev/null 2>&1 || return 1 ;;
     *) return 1 ;;
   esac
+  _mux_defer_clear
 }
