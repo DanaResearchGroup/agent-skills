@@ -171,8 +171,10 @@ done
 setup claude; screen composer-clear-a; printf 'true\n' > "$SB/herdr/focused"
 out=$(send tmux mux_send_line /handoff)
 assert_eq "tmux: the send lands" "${out%% *}" 0
-assert_eq "tmux: 30 s before the text, 1 s settle + 30 s before Enter" \
-  "$(paste -sd' ' "$SB/mux-sleeps")" "30 1 30"
+# One quiet window covers the text and Enter: between them is one read after
+# the settle, not a second 30 s wait (I-970 r2).
+assert_eq "tmux: 30 s before the text, then only the 1 s settle before Enter" \
+  "$(paste -sd' ' "$SB/mux-sleeps")" "30 1"
 assert_eq "tmux: the text, then Enter" "$(typed)" "$(printf 'TEXT /handoff\nKEY Enter')"
 sandbox_rm
 
@@ -206,14 +208,14 @@ assert_contains "tmux: refusal names the composer" "$out" composer-busy
 assert_contains "tmux: the text is recorded as staged" "$out" staged=1
 assert_eq "tmux: no Enter sent" "$(typed)" "TEXT /handoff"
 sandbox_rm
-# And during the quiet wait after the settle.
+# A key during the quiet window, before the text: nothing is staged at all.
 setup claude; screen composer-clear-a
-printf '#!/usr/bin/env bash\n[ "$(wc -l < "$SB/mux-sleeps")" = 3 ] && printf "x" >> "$SB/tmux-input.txt"\nexit 0\n' > "$SB/on-sleep"
+printf '#!/usr/bin/env bash\n[ "$(wc -l < "$SB/mux-sleeps")" = 1 ] && printf "x" >> "$SB/tmux-input.txt"\nexit 0\n' > "$SB/on-sleep"
 chmod +x "$SB/on-sleep"
 out=$(send tmux mux_send_line /handoff)
-assert_eq "tmux: a key in the last wait refuses Enter" "${out%% *}" 3
-assert_contains "tmux: still staged" "$out" staged=1
-assert_eq "tmux: still no Enter" "$(typed)" "TEXT /handoff"
+assert_eq "tmux: a key in the quiet window refuses the text" "${out%% *}" 3
+assert_contains "tmux: nothing staged" "$out" staged=0
+assert_eq "tmux: nothing typed" "$(typed)" ""
 sandbox_rm
 
 echo "== stage then Enter (the PM nudge): the composer must hold exactly our text =="
@@ -222,6 +224,19 @@ out=$( ( . "$BIN/mux-lib.sh"; MUX=tmux PANE=%7 MUX_SESSION=$SID
          mux_stage_text "wrap it up" 2>/dev/null; a=$?
          mux_send_key Enter 2>/dev/null; printf '%s %s' "$a" "$?" ) )
 assert_eq "our own staged text is not the person's: Enter goes" "$out" "0 0"
+assert_eq "stage then Enter at once: one quiet window, then the settle" \
+  "$(paste -sd' ' "$SB/mux-sleeps")" "30 1"
+sandbox_rm
+# An Enter long after its stage is not part of the pair: the full guard runs,
+# with our text expected in the composer.
+setup claude; screen composer-clear-a
+printf '#!/usr/bin/env bash\ncat "$SB/now"\n' > "$SB/clock"; chmod +x "$SB/clock"; echo 1000 > "$SB/now"
+out=$( ( . "$BIN/mux-lib.sh"; MUX=tmux PANE=%7 MUX_SESSION=$SID MUX_CLOCK="$SB/clock"
+         mux_stage_text "wrap it up" 2>/dev/null; a=$?
+         echo 1100 > "$SB/now"
+         mux_send_key Enter 2>/dev/null; printf '%s %s' "$a" "$?" ) )
+assert_eq "a late Enter after our stage still goes" "$out" "0 0"
+assert_eq "a late Enter waits a full quiet window" "$(paste -sd' ' "$SB/mux-sleeps")" "30 30"
 sandbox_rm
 setup claude; screen composer-clear-a
 out=$( ( . "$BIN/mux-lib.sh"; MUX=tmux PANE=%7 MUX_SESSION=$SID

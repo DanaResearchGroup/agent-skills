@@ -838,6 +838,9 @@ MUX_QUIET_S=30
 MUX_STAGE_SETTLE_S=1
 : "${MUX_SLEEP:=sleep}"
 MUX_STAGED_PANE=""   # set by mux_stage_text; read once by the next mux_send_key
+# An Enter more than this after its stage is not "at once": it gets the full
+# two-read guard, with the staged text expected in the composer.
+MUX_PAIR_GAP_S=10
 MUX_BANNER_PY="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/limit-banner.py"
 
 # claude | codex from the session's runtime; any when the caller has no session
@@ -877,12 +880,11 @@ _mux_composer_read(){ # [$1 = expected text]
 # The whole composer guard. Run last, just before the keystroke: two reads with
 # the quiet wait between, and the dialog/ownership guard again after the wait,
 # since what it proved before the wait is stale by then. A composer-busy
-# refusal counts toward the long-wait notice; $2 names the send for it.
-_mux_refuse_composer_busy(){ # $1 = expected text (our own staged literal) or "", $2 = what is sent
+# refusal counts toward the long-wait notice; $1 names the send for it.
+_mux_refuse_composer_busy(){ # $1 = what is sent, [$2 = our staged text, expected in the composer]
   local first
   MUX_COMPOSER_WAIT=""
-  [ -z "${1:-}" ] || "$MUX_SLEEP" "$MUX_STAGE_SETTLE_S"
-  if _mux_composer_read "${1:-}"; then
+  if _mux_composer_read "${2:-}"; then
     first=$MUX_COMPOSER_REGION
     MUX_COMPOSER_WAIT=$MUX_QUIET_S
     "$MUX_SLEEP" "$MUX_COMPOSER_WAIT"
@@ -892,14 +894,32 @@ _mux_refuse_composer_busy(){ # $1 = expected text (our own staged literal) or ""
     # while its turn runs; that Enter was a key in the wait.
     if mux_working; then
       MUX_COMPOSER_WHY=turn-started
-    elif _mux_composer_read "${1:-}"; then
+    elif _mux_composer_read "${2:-}"; then
       [ "$MUX_COMPOSER_REGION" = "$first" ] && return 0
       MUX_COMPOSER_WHY=changed
     fi
   fi
+  _mux_composer_refused "${1:-}"
+}
+
+# The check between the two sends of one line (the tmux literal then Enter, or
+# mux_stage_text then the Enter that follows it at once). The quiet window
+# before the first send covers the pair, so this is one read, no second wait:
+# after a short settle for the harness to draw our text, the composer must hold
+# exactly our text. Any key the person pressed since our send shows in it. One
+# send of a line so costs one quiet window, not two: a caller with a time budget
+# (the PM nudge's service unit) counts MUX_QUIET_S + MUX_STAGE_SETTLE_S per send.
+_mux_refuse_composer_changed(){ # $1 = our staged text, $2 = what is sent
+  MUX_COMPOSER_WAIT=""
+  "$MUX_SLEEP" "$MUX_STAGE_SETTLE_S"
+  _mux_composer_read "$1" && return 0
+  _mux_composer_refused "${2:-$1}"
+}
+
+_mux_composer_refused(){ # $1 = what is sent
   MUX_REFUSAL_REASON=composer-busy
   printf 'mux: refused: pane %s composer is not clear and quiet (%s)\n' "$PANE" "$MUX_COMPOSER_WHY" >&2
-  _mux_defer_note "${2:-${1:-}}"
+  _mux_defer_note "${1:-}"
   return 1
 }
 
@@ -976,28 +996,36 @@ _mux_defer_write(){ # $1 file, $2 first, $3 last, $4 notified, $5 what
 }
 
 _mux_defer_notice(){ # $1 what, $2 minutes waited, $3 first refusal epoch
-  local cmd=${AUTODEV_LANE_CMD:-} sender mid out rc text
+  local text
+  text="autodev: $(_mux_sender) has waited $2 min to type [$1] into this seat; every try was refused:"
+  text="$text ${MUX_REFUSAL_REASON:-composer-busy} (${MUX_COMPOSER_WHY:-unknown}). It types only"
+  text="$text when the input line is empty and no key arrived for ${MUX_QUIET_S} s."
+  mux_lane_notice "$3" "$text"
+}
+
+# One line to the seat's lane inbox through session-send, never a raw pane
+# send; nothing pages. $1 seeds the message id, so a retry with the same seed
+# resumes the same message instead of sending a second one. A tmux pane has no
+# lane inbox: the line goes to stderr (the caller's log) only.
+mux_lane_notice(){ # $1 = id seed, $2 = text
+  local cmd=${AUTODEV_LANE_CMD:-} sender mid out rc text=$2
   sender=$(_mux_sender)
   if [ "$MUX" != herdr ]; then
-    printf 'mux: %s has waited %s min on pane %s; a tmux pane has no lane inbox, no notice\n' \
-      "$sender" "$2" "$PANE" >&2
+    printf 'mux: %s on pane %s: a tmux pane has no lane inbox, no notice: %s\n' \
+      "$sender" "$PANE" "$text" >&2
     return 0
   fi
   [ -n "$cmd" ] || cmd=$(command -v session-send 2>/dev/null) || cmd="$HOME/.local/bin/session-send"
-  # One id per deferred send: sending it again resumes the same message.
-  mid="m-$(printf '%s:%s:%s' "$PANE" "$sender" "$3" | sha256sum | cut -c1-12)"
-  text="autodev: $sender has waited $2 min to type [$1] into this seat; every try was refused:"
-  text="$text ${MUX_REFUSAL_REASON:-composer-busy} (${MUX_COMPOSER_WHY:-unknown}). It types only"
-  text="$text when the input line is empty and no key arrived for ${MUX_QUIET_S} s."
+  mid="m-$(printf '%s:%s:%s' "$PANE" "$sender" "$1" | sha256sum | cut -c1-12)"
   local -a runner=()
   command -v timeout >/dev/null 2>&1 && runner=(timeout 30)
   out=$("${runner[@]}" "$cmd" --to "$PANE" --from "autodev-$sender" --id "$mid" --wait 1 \
     "$text" 2>&1 </dev/null); rc=$?
   [ "$rc" = 75 ] && rc=0
   if [ "$rc" = 0 ]; then
-    printf 'mux: long-wait notice %s sent to the lane of pane %s (%s)\n' "$mid" "$PANE" "$sender" >&2
+    printf 'mux: lane notice %s sent to the lane of pane %s (%s)\n' "$mid" "$PANE" "$sender" >&2
   else
-    printf 'mux: long-wait notice %s for pane %s failed rc=%s: %s\n' "$mid" "$PANE" "$rc" \
+    printf 'mux: lane notice %s for pane %s failed rc=%s: %s\n' "$mid" "$PANE" "$rc" \
       "$(printf '%s' "$out" | head -n 1)" >&2
   fi
   return 0
@@ -1007,8 +1035,9 @@ _mux_defer_notice(){ # $1 what, $2 minutes waited, $3 first refusal epoch
 # tmux needs two commands for that operation, so re-check after staging the
 # literal text and immediately before Enter: a dialog can open, or the person
 # can start typing, between the two commands. In that race, leave the text
-# staged and refuse the decisive key; the composer must then hold exactly our
-# literal, unchanged across the quiet wait.
+# staged and refuse the decisive key. The quiet window before the literal covers
+# both sends; between them the composer must hold exactly our literal
+# (_mux_refuse_composer_changed: one read, no second wait).
 mux_send_line(){ # $1 = text
   # tmux stages the literal before the final guard. Callers persisting a retry
   # must be able to distinguish a refusal before staging from one that may have
@@ -1018,12 +1047,12 @@ mux_send_line(){ # $1 = text
   MUX_STAGED_PANE=""
   _mux_refuse_staged_attempt && return "$MUX_REFUSED"
   _mux_refuse_if_awaiting || return "$MUX_REFUSED"
-  _mux_refuse_composer_busy "" "$1" || return "$MUX_REFUSED"
+  _mux_refuse_composer_busy "$1" || return "$MUX_REFUSED"
   case "$MUX" in
     tmux)  MUX_LINE_STAGED=1
            tmux send-keys -t "$PANE" -l "$1" || return 1
            _mux_refuse_if_awaiting || return "$MUX_REFUSED"
-           _mux_refuse_composer_busy "$1" "$1" || return "$MUX_REFUSED"
+           _mux_refuse_composer_changed "$1" "$1" || return "$MUX_REFUSED"
            tmux send-keys -t "$PANE" Enter || return 1 ;;
     herdr) "$MUX_HERDR" pane run "$PANE" "$1" >/dev/null 2>&1 || return 1 ;;
     *) return 1 ;;
@@ -1033,20 +1062,20 @@ mux_send_line(){ # $1 = text
 
 # Type literal text into the input line WITHOUT Enter (pm-nudge --stage-only).
 # Guarded too: in a select menu the typed characters are keystrokes, and a digit
-# picks an option. A successful stage is remembered (MUX_STAGED_TEXT/PANE), so
-# the Enter that follows it expects that text, and only it, in the composer.
+# picks an option. A successful stage is remembered (MUX_STAGED_TEXT/PANE/AT),
+# so the Enter that follows it expects that text, and only it, in the composer.
 mux_stage_text(){ # $1 = text
   MUX_REFUSAL_REASON=""
   MUX_STAGED_PANE=""
   _mux_refuse_staged_attempt && return "$MUX_REFUSED"
   _mux_refuse_if_awaiting || return "$MUX_REFUSED"
-  _mux_refuse_composer_busy "" "$1" || return "$MUX_REFUSED"
+  _mux_refuse_composer_busy "$1" || return "$MUX_REFUSED"
   case "$MUX" in
     tmux)  tmux send-keys -t "$PANE" -l "$1" || return 1 ;;
     herdr) "$MUX_HERDR" pane send-text "$PANE" "$1" >/dev/null 2>&1 || return 1 ;;
     *) return 1 ;;
   esac
-  MUX_STAGED_PANE=$PANE MUX_STAGED_TEXT=$1
+  MUX_STAGED_PANE=$PANE MUX_STAGED_TEXT=$1 MUX_STAGED_AT=$(_mux_now)
 }
 
 # Send a single named key (e.g. Escape) with no literal text.
@@ -1055,7 +1084,7 @@ mux_stage_text(){ # $1 = text
 #                 same cycle (Codex's /compact confirmation), where no human
 #                 question can be open.
 mux_send_key(){ # [--own-prompt] $1 = key
-  local expect=""
+  local expect="" now
   MUX_REFUSAL_REASON=""
   _mux_refuse_staged_attempt && return "$MUX_REFUSED"
   case "${1:-}" in
@@ -1065,7 +1094,14 @@ mux_send_key(){ # [--own-prompt] $1 = key
     *) [ -n "${MUX_STAGED_PANE:-}" ] && [ "$MUX_STAGED_PANE" = "$PANE" ] && expect=$MUX_STAGED_TEXT
        MUX_STAGED_PANE=""
        _mux_refuse_if_awaiting || return "$MUX_REFUSED"
-       _mux_refuse_composer_busy "$expect" "${expect:-$1}" || return "$MUX_REFUSED" ;;
+       now=$(_mux_now)
+       if [ -n "$expect" ] && [ $(( now - ${MUX_STAGED_AT:-0} )) -le "$MUX_PAIR_GAP_S" ] 2>/dev/null; then
+         _mux_refuse_composer_changed "$expect" "$expect" || return "$MUX_REFUSED"
+       elif [ -n "$expect" ]; then
+         _mux_refuse_composer_busy "$expect" "$expect" || return "$MUX_REFUSED"
+       else
+         _mux_refuse_composer_busy "$1" || return "$MUX_REFUSED"
+       fi ;;
   esac
   case "$MUX" in
     tmux)  tmux send-keys -t "$PANE" "$1" || return 1 ;;

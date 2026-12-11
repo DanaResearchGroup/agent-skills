@@ -79,6 +79,16 @@ _HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # here because this is the last point before the characters reach a live pane.
 : "${PM_NUDGE_MAX_CHARS:=240}"
 : "${PM_NUDGE_COMPOSE_TIMEOUT:=30}"
+# The run's time budget. The service unit kills the run at TimeoutStartSec=180
+# (pm-nudge-install.sh), and a kill between the staged text and its Enter would
+# leave the nudge staged in the PM's composer. One send costs the composer call
+# (up to its timeout), the send guard's quiet window and settle (mux-lib.sh,
+# 30 s + 1 s), and slack for herdr's own calls. A workspace's send starts only
+# while a whole send still fits in the budget; the rest are logged DEFER budget,
+# record no cooldown, and are nudged by the next run. Keep the budget under
+# TimeoutStartSec with room for the classification before the first send.
+: "${PM_NUDGE_BUDGET:=150}"
+: "${PM_NUDGE_SEND_SLACK:=15}"
 # fleet-digest.json is a nice-to-have extra fact source that does not exist on
 # every machine, so it is read opportunistically and never gates anything.
 : "${PM_NUDGE_DIGEST:=$STATE/fleet-digest.json}"
@@ -166,6 +176,19 @@ if ! mkdir "$LOCK" 2>/dev/null; then
 fi
 printf '%s\n' "$$" > "$LOCK/pid"
 trap 'rm -rf "$LOCK" 2>/dev/null' EXIT INT TERM
+
+# The budget runs on mux-lib's clock (MUX_CLOCK is the test seam).
+T0=$(_mux_now)
+STAGE_COST=$(( ${MUX_QUIET_S:-30} + ${MUX_STAGE_SETTLE_S:-1} + PM_NUDGE_SEND_SLACK ))
+SEND_COST=$(( PM_NUDGE_COMPOSE_TIMEOUT + STAGE_COST ))
+# 0 when $1 seconds still fit in the run's budget; else logs DEFER budget for
+# workspace $2 at step $3.
+budget_fits(){
+  local left=$(( PM_NUDGE_BUDGET - ($(_mux_now) - T0) ))
+  [ "$left" -ge "$1" ] && return 0
+  log "$2" "DEFER budget: ${left}s left of the run's ${PM_NUDGE_BUDGET}s, $3 needs ${1}s; nothing staged, left for the next run"
+  return 1
+}
 
 now=$(date +%s)
 mtime(){ date -r "$1" +%s 2>/dev/null || echo 0; }
@@ -436,6 +459,7 @@ while IFS= read -r rec; do
     continue
   fi
   log "$ws" "ELIGIBLE $reason [mode=$MODE]"
+  budget_fits "$SEND_COST" "$ws" "one send" || continue
 
   # -- re-confirm against live herdr, not the cycle-opening snapshot ----------
   live=$(pane_status_now "$pm_pane")
@@ -482,6 +506,8 @@ while IFS= read -r rec; do
   fi
   [ -n "$text" ] || { text=$(sanitize "$WS_BASELINE"); src=baseline; }
   log "$ws" "TEXT ($src) $text"
+  # The composer is bounded by its timeout; check again in case it was not.
+  budget_fits "$STAGE_COST" "$ws" "the stage and Enter" || continue
 
   MUX=herdr PANE="$pm_pane" mux_stage_text "$text"; rc=$?
   if [ "$rc" = "$MUX_REFUSED" ]; then

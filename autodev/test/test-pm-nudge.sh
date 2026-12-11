@@ -715,4 +715,64 @@ else
 fi
 sandbox_rm
 
+
+# =============================================================================
+echo "== the run budget: a nudge is never left staged when the unit's time ends =="
+# A send costs one quiet window (30 s), the 1 s settle, and the composer call
+# (up to its 30 s timeout). The fake clock ($SB/now) moves only when the guard
+# sleeps (by the sleep's length) or the composer runs (by 30 s). The sleep stub
+# plays systemd: once the clock passes the unit's TimeoutStartSec it SIGKILLs
+# the sweep (KillMode=process), as the real unit would mid-send.
+setup_nudge
+for w in wA wB wC; do
+  fx_ws "$w" "camp-$w"
+  fx_pane "$w" "$w:p1" idle "/home/alon/Code/camp$w-pm2" ''
+  fx_pane "$w" "$w:p2" 'done' "/home/alon/Code/camp$w-i001-work" ''
+done
+fx_build
+for w in wA wB wC; do quiet_since "$w" "$w:p1" 900; done
+: > "$STATE/pm-nudge.armed"
+date +%s > "$SB/now"; cp "$SB/now" "$SB/t0"
+unit_timeout=$(sed -n 's/^TimeoutStartSec=//p' "$BIN/pm-nudge-install.sh")
+printf '#!/usr/bin/env bash\ncat "$SB/now"\n' > "$SB/clock"
+cat > "$SB/budget-sleep" <<STUB
+#!/usr/bin/env bash
+n=\$(( \$(cat "\$SB/now") + \${1%%.*} )); echo "\$n" > "\$SB/now"
+if [ \$(( n - \$(cat "\$SB/t0") )) -gt $unit_timeout ]; then
+  echo "killed at +\$(( n - \$(cat "\$SB/t0") ))s" > "\$SB/killed"
+  kill -9 "\$(cat "\$AUTODEV_HOME/state/pm-nudge.cycle.lock/pid")"
+fi
+STUB
+cat > "$SB/compose.sh" <<'CMP'
+cat > /dev/null
+echo $(( $(cat "$SB/now") + 30 )) > "$SB/now"
+printf 'MODEL SAYS: wrap it up\n'
+CMP
+chmod +x "$SB/clock" "$SB/budget-sleep"
+MUX_SLEEP="$SB/budget-sleep" MUX_CLOCK="$SB/clock" run_sweep --send
+assert_no_file "three eligible workspaces: the unit is never killed mid-run" "$SB/killed"
+assert_eq "every staged nudge got its Enter" \
+  "$(wc -l < "$SB/sent-text.log")" "$(wc -l < "$SB/sent-keys.log")"
+[ "$(wc -l < "$SB/sent-text.log")" -ge 1 ]
+assert_eq "at least one workspace is nudged in the run" "$?" 0
+nudged=$(cut -f1 "$SB/sent-text.log" | cut -d: -f1 | paste -sd' ')
+for w in wA wB wC; do
+  case " $nudged " in
+    *" $w "*) assert_file "$w nudged: its cooldown is recorded" "$STATE/pm-nudge/$w.cooldown" ;;
+    *) assert_no_file "$w left for the next run: no cooldown recorded" "$STATE/pm-nudge/$w.cooldown"
+       assert_contains "$w left for the next run: the log says why" "$(nudgelog)" "DEFER budget" ;;
+  esac
+done
+elapsed=$(( $(cat "$SB/now") - $(cat "$SB/t0") ))
+[ "$elapsed" -le "$unit_timeout" ]
+assert_eq "the run ends inside the unit's ${unit_timeout}s (took ${elapsed}s)" "$?" 0
+# The next run takes the workspaces this one left.
+rm -f "$STATE/pm-nudge.cycle.lock" -r; date +%s > "$SB/now"; cp "$SB/now" "$SB/t0"
+MUX_SLEEP="$SB/budget-sleep" MUX_CLOCK="$SB/clock" run_sweep --send
+assert_no_file "the next run is not killed either" "$SB/killed"
+assert_eq "after two runs all three are nudged, each once" \
+  "$(cut -f1 "$SB/sent-text.log" | sort | paste -sd' ')" "wA:p1 wB:p1 wC:p1"
+assert_eq "and each got its Enter" "$(wc -l < "$SB/sent-keys.log")" 3
+sandbox_rm
+
 finish

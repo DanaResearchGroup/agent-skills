@@ -114,7 +114,9 @@ Type=oneshot
 # that quietly acquires a detached child later must not silently regress.
 KillMode=process
 # A wedged herdr or a hung network call must not pin the unit until the next
-# boot. The composer has its own 30s timeout; this is the outer backstop.
+# boot. The composer has its own 30s timeout; this is the outer backstop. The
+# sweeper keeps its own run budget under it (PM_NUDGE_BUDGET, 150 s) so the
+# kill never lands between a staged nudge and its Enter.
 TimeoutStartSec=180
 Environment=AUTODEV_HOME=$AUTODEV_HOME
 Environment=PM_NUDGE_VENV=$PM_NUDGE_VENV
