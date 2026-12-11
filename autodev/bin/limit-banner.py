@@ -48,6 +48,14 @@ Output (one line):
 Other modes:
   --live-only        exit 0 while a live banner is on screen, whatever its time
   --composer-clear   exit 0 when the screen ends in an EMPTY composer box
+                     (Claude Code's box by default). With --harness codex the
+                     composer is Codex's prompt row over its status rows, and a
+                     known placeholder (CODEX_PLACEHOLDERS) counts as empty;
+                     --harness any accepts either. --expect TEXT asks instead
+                     that the composer hold exactly TEXT (whitespace ignored, so
+                     the harness's own wrapping cannot fail it). --region also
+                     prints the composer region (the composer and every row
+                     under it), for the send guard to compare two reads.
   --describe         print "key=<Escape|Ctrl-C> screen=<one line>": what the
                      bottom of the screen shows and the key that would clear it
   --evidence         after the one line above, a second line for the log-only
@@ -70,6 +78,18 @@ MAX_COMPOSER = 12     # prompt rows allowed inside the composer box
 BANNER_MAX = 200      # characters of the banner row --evidence prints
 
 RULE = re.compile(r"^\s*─{3,}[─\s]*$")
+# A renamed session's title sits inside the composer's upper rule
+# ("──── my-seat ─"); that rule may carry it, the lower one never does.
+TITLED_RULE = re.compile(r"^\s*─{3,}.*─\s*$")
+# Codex draws no box: its prompt row starts with "›" and its status rows sit
+# under it. Only rows that name its own chrome count as status; any other row
+# under the prompt is composer text. Its empty composer shows a dimmed
+# placeholder, which plain text cannot tell from typed text, so only the
+# placeholders listed here read as empty; any other text refuses.
+CODEX_PROMPT = re.compile(r"^\s*›(\s|$)")
+CODEX_STATUS = re.compile(
+    r"[?←] for (shortcuts|agents)|\d+% context left|Context \d+% (used|left)")
+CODEX_PLACEHOLDERS = ("Ask Codex to do anything", "Ask a follow-up question")
 PROMPT = re.compile(r"^\s*❯(\s|$)")
 OPTION = re.compile(r"^\s*❯\s*\d+\.")
 
@@ -136,13 +156,59 @@ def composer_box(lines):
         if not RULE.match(lines[lo]):
             continue
         for hi in range(lo - 1, max(-1, lo - 2 - MAX_COMPOSER), -1):
-            if RULE.match(lines[hi]):
+            if TITLED_RULE.match(lines[hi]):
                 first = lines[hi + 1] if hi + 1 < lo else ""
                 if PROMPT.match(first) and not OPTION.match(first):
                     return hi, lo
                 return None
         return None
     return None
+
+
+def codex_composer(lines):
+    """(prompt row index, first status row index) of Codex's live composer, or None."""
+    # The lowest chrome row may have notices under it (a right-aligned
+    # "⚠ 1 warning · f2 to view" splits off as its own row); the status block
+    # is the run of chrome rows ending there.
+    n = len(lines)
+    low = next((i for i in range(n - 1, max(-1, n - 1 - MAX_STATUS), -1)
+                if CODEX_STATUS.search(lines[i])), None)
+    if low is None:
+        return None
+    status = low
+    while status > 0 and CODEX_STATUS.search(lines[status - 1]):
+        status -= 1
+    for p in range(status - 1, max(-1, status - 1 - MAX_COMPOSER), -1):
+        if CODEX_PROMPT.match(lines[p]):
+            return p, status
+    return None
+
+
+def squeeze(text):
+    return re.sub(r"\s+", "", text)
+
+
+def composer(lines, harness, expect=None):
+    """The composer region rows when the composer is empty (or holds exactly
+    `expect`), else None. An unreadable layout is None too."""
+    if harness in ("claude", "any"):
+        box = composer_box(lines)
+        if box:
+            body = squeeze("".join(lines[box[0] + 1:box[1]]))
+            if body.startswith("❯") and body[1:] == squeeze(expect or ""):
+                return lines[box[0]:]
+            return None
+        if harness == "claude":
+            return None
+    found = codex_composer(lines)
+    if not found:
+        return None
+    body = squeeze("".join(lines[found[0]:found[1]]))[1:]
+    if expect is None:
+        empty = body == "" or body in (squeeze(p) for p in CODEX_PLACEHOLDERS)
+    else:
+        empty = body == squeeze(expect)
+    return lines[found[0]:] if empty else None
 
 
 def live_banner(lines, extra=()):
@@ -264,6 +330,9 @@ def main(argv=None):
     ap.add_argument("--now", type=float)
     ap.add_argument("--live-only", action="store_true")
     ap.add_argument("--composer-clear", action="store_true")
+    ap.add_argument("--harness", choices=("claude", "codex", "any"), default="claude")
+    ap.add_argument("--expect")
+    ap.add_argument("--region", action="store_true")
     ap.add_argument("--describe", action="store_true")
     ap.add_argument("--evidence", action="store_true")
     a = ap.parse_args(argv)
@@ -274,8 +343,12 @@ def main(argv=None):
         print(describe(lines))
         return 0
     if a.composer_clear:
-        box = composer_box(lines)
-        return 0 if box and [s.strip() for s in lines[box[0] + 1:box[1]]] == ["❯"] else 1
+        region = composer(lines, a.harness, a.expect)
+        if region is None:
+            return 1
+        if a.region:
+            print("\n".join(region))
+        return 0
 
     m, rest = live_banner(lines)
     if m is None:

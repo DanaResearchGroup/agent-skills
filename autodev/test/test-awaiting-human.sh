@@ -93,11 +93,20 @@ H="$SB/herdr"
 case "${1:-}" in
   capture-pane)
       n=$(( $(cat "$H/tmux-reads" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$H/tmux-reads"
-      if [ -f "$H/later.txt" ] && [ "$n" -ge "$(cat "$H/later-from")" ]; then
+      # later.txt replaces the screen from read <later-from> on, or (with
+      # later-on-stage) as soon as a literal has been staged.
+      if [ -f "$H/later.txt" ] &&
+         { { [ -f "$H/later-on-stage" ] && [ -s "$SB/tmux-input.txt" ]; } ||
+           { [ -f "$H/later-from" ] && [ "$n" -ge "$(cat "$H/later-from")" ]; }; }; then
         cat "$H/later.txt"; exit 0
       fi
       [ -f "$H/screen.txt" ] || exit 1
-      cat "$H/screen.txt" ;;
+      # Staged input shows in the composer, as Claude Code draws it.
+      INPUT=$(cat "$SB/tmux-input.txt" 2>/dev/null) awk '
+        /^❯[[:space:]]*$/ && ENVIRON["INPUT"] != "" { print "❯ " ENVIRON["INPUT"]; next }
+        { print }' "$H/screen.txt" ;;
+  display-message)
+      case "$*" in *pane_in_mode*) cat "$H/tmux-in-mode" 2>/dev/null || echo 0 ;; esac ;;
   send-keys)
       if [ "${4:-}" = -l ]; then
         printf '%s' "$5" >> "$SB/tmux-input.txt"
@@ -309,7 +318,7 @@ sandbox_rm
 # tmux stages a line and submits it with two distinct commands. If a question
 # opens after the text command, the second gate must withhold Enter.
 setup; screen idle-prompt
-cp "$FX/single-select.txt" "$SB/herdr/later.txt"; echo 2 > "$SB/herdr/later-from"
+cp "$FX/single-select.txt" "$SB/herdr/later.txt"; touch "$SB/herdr/later-on-stage"
 assert_eq "tmux re-checks a dialog that opens before Enter" "$(mux_tmux mux_send_line /compact)" 3
 assert_eq "the literal text is staged but Enter is withheld" "$(typed)" "TEXT /compact"
 sandbox_rm
@@ -318,17 +327,19 @@ sandbox_rm
 # sender again appends another copy before Enter; the reload retry must detect
 # and quarantine this state rather than call mux_send_line again.
 setup; screen idle-prompt
-cp "$FX/single-select.txt" "$SB/herdr/later.txt"; echo 2 > "$SB/herdr/later-from"
+cp "$FX/single-select.txt" "$SB/herdr/later.txt"; touch "$SB/herdr/later-on-stage"
 reload_text='Read the handoff at "fixture.md" and continue execution from where it leaves off.'
 assert_eq "tmux reload send is refused after staging" \
   "$(mux_tmux_state "$reload_text")" "3:1"
 assert_eq "the first tmux reload attempt remains in the input line" \
   "$(cat "$SB/tmux-input.txt")" "$reload_text"
 rm -f "$SB/herdr/later.txt"
-assert_eq "an unguarded tmux retry would submit successfully" \
-  "$(mux_tmux mux_send_line "$reload_text")" 0
-assert_eq "tmux retry appends onto the previously staged reload" \
-  "$(cat "$SB/tmux-submits.log")" "SUBMIT $reload_text$reload_text"
+# Before I-970 a retry here appended a second copy and submitted both. The
+# composer guard now sees the staged literal as text in the composer.
+assert_eq "a tmux retry over the staged reload is refused" \
+  "$(mux_tmux mux_send_line "$reload_text")" 3
+assert_eq "nothing is submitted over the staged reload" \
+  "$(cat "$SB/tmux-submits.log" 2>/dev/null)" ""
 sandbox_rm
 
 echo "== auto-handoff-watch.sh: /compact must not answer the question =="

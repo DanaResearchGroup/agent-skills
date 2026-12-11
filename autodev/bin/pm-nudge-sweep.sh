@@ -485,7 +485,11 @@ while IFS= read -r rec; do
 
   MUX=herdr PANE="$pm_pane" mux_stage_text "$text"; rc=$?
   if [ "$rc" = "$MUX_REFUSED" ]; then
-    log "$ws" "DEFER awaiting-human: $pm_pane opened a question/prompt before staging; nothing staged"
+    if [ "${MUX_REFUSAL_REASON:-dialog}" = composer-busy ]; then
+      log "$ws" "DEFER composer-busy: $pm_pane has text in its composer or a key just arrived; nothing staged"
+    else
+      log "$ws" "DEFER awaiting-human: $pm_pane opened a question/prompt before staging; nothing staged"
+    fi
     continue
   elif [ "$rc" != 0 ]; then
     log "$ws" "ERROR send-text failed for $pm_pane; nothing staged, no cooldown recorded"
@@ -498,7 +502,11 @@ while IFS= read -r rec; do
     if [ "$rc" = 0 ]; then
       log "$ws" "SENT Enter to $pm_pane"
     elif [ "$rc" = "$MUX_REFUSED" ]; then
-      log "$ws" "DEFER awaiting-human: $pm_pane opened a question/prompt after staging; text staged, Enter withheld"
+      if [ "${MUX_REFUSAL_REASON:-dialog}" = composer-busy ]; then
+        log "$ws" "DEFER composer-busy: $pm_pane composer changed after staging; text staged, Enter withheld"
+      else
+        log "$ws" "DEFER awaiting-human: $pm_pane opened a question/prompt after staging; text staged, Enter withheld"
+      fi
       continue
     else
       log "$ws" "ERROR send-keys Enter failed for $pm_pane; text remains staged"

@@ -791,7 +791,8 @@ mux_tab_rename(){ # $1 = label
 
 # --- sending: every keystroke into a pane goes through here -----------------
 # Each sender below refuses, returning MUX_REFUSED (3) and typing nothing, while
-# mux_awaiting_human holds or the tmux session has a staged-input lock. The check
+# mux_awaiting_human holds, the tmux session has a staged-input lock, or the
+# composer is not clear and quiet (the composer guard below, I-970). The check
 # sits here, at the keystroke, rather than
 # only in mux_busy, because this is the one place no caller can route around:
 # a future sender that forgets mux_busy still cannot answer a question, and the
@@ -818,59 +819,169 @@ _mux_refuse_if_awaiting(){
   return 1
 }
 
+# --- composer guard (I-970): never type over a person -------------------------
+# A watcher once typed /handoff into a seat whose input line held the owner's
+# unsent text, and the half-written message went out with it. So before any
+# keystroke the composer at the live bottom of the pane must be the harness's
+# empty composer (limit-banner.py --composer-clear), and it must read the same
+# twice, MUX_QUIET_S apart, or MUX_QUIET_FOCUSED_S when herdr reports the pane
+# focused (or cannot say): a change between the reads is a key the person just
+# pressed. Text in the composer, a placeholder the detector does not know, a
+# screen it cannot read, and a scrolled pane all refuse with reason
+# composer-busy. Callers defer that like a dialog and retry on their next tick.
+# MUX_SLEEP is the clock seam the tests fake; MUX_COMPOSER_WAIT keeps the last
+# wait chosen.
+MUX_QUIET_S=3
+MUX_QUIET_FOCUSED_S=10
+# After our own staged text, let the harness draw it before the first read, so
+# a slow redraw is not taken for the person's key.
+MUX_STAGE_SETTLE_S=1
+: "${MUX_SLEEP:=sleep}"
+MUX_STAGED_PANE=""   # set by mux_stage_text; read once by the next mux_send_key
+MUX_BANNER_PY="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/limit-banner.py"
+
+# claude | codex from the session's runtime; any when the caller has no session
+# (pm-nudge-sweep sets MUX/PANE only).
+_mux_harness(){
+  local rt=""
+  [ -n "${MUX_SESSION:-}" ] && rt=$(cat "$STATE/$MUX_SESSION.runtime" 2>/dev/null)
+  case "$rt" in claude|codex) printf '%s' "$rt" ;; *) printf any ;; esac
+}
+
+# 0 = the pane shows its live bottom (herdr offset 0, tmux not in copy mode).
+_mux_pane_at_bottom(){
+  case "$MUX" in
+    herdr) mux_herdr_visible_at_bottom ;;
+    tmux)  [ "$(tmux display-message -p -t "$PANE" '#{pane_in_mode}' 2>/dev/null)" = 0 ] ;;
+    *) return 1 ;;
+  esac
+}
+
+# 0 = herdr reports the pane focused, 1 = not focused, 2 = it cannot say.
+_mux_pane_focused(){
+  local info
+  [ "$MUX" = herdr ] || return 2
+  info=$("$MUX_HERDR" pane get "$PANE" 2>/dev/null) || return 2
+  printf '%s\n' "$info" | python3 -c '
+import json, sys
+try:
+    focused = json.load(sys.stdin)["result"]["pane"]["focused"]
+except (json.JSONDecodeError, KeyError, TypeError):
+    sys.exit(2)
+sys.exit(2 if type(focused) is not bool else 0 if focused else 1)
+' >/dev/null 2>&1
+}
+
+# One read of the composer: 0 when it is empty (or holds exactly $1), with the
+# composer region left in MUX_COMPOSER_REGION; MUX_COMPOSER_WHY says why not.
+_mux_composer_read(){ # [$1 = expected text]
+  local screen
+  MUX_COMPOSER_REGION=""
+  MUX_COMPOSER_WHY=unreadable
+  mux_read_screen 200 screen || return 1
+  [ -n "$(printf '%s' "$screen" | tr -d '[:space:]')" ] || return 1
+  MUX_COMPOSER_WHY=scrolled
+  _mux_pane_at_bottom || return 1
+  MUX_COMPOSER_WHY=text
+  MUX_COMPOSER_REGION=$(printf '%s\n' "$screen" |
+    python3 "$MUX_BANNER_PY" --composer-clear --region --harness "$(_mux_harness)" \
+      ${1:+--expect "$1"} 2>/dev/null) || return 1
+  MUX_COMPOSER_WHY=""
+}
+
+# The whole composer guard. Run last, just before the keystroke: two reads with
+# the quiet wait between, and the dialog/ownership guard again after the wait,
+# since what it proved before the wait is stale by then.
+_mux_refuse_composer_busy(){ # [$1 = expected text: our own staged literal]
+  local first rc=0
+  MUX_COMPOSER_WAIT=""
+  [ -z "${1:-}" ] || "$MUX_SLEEP" "$MUX_STAGE_SETTLE_S"
+  if _mux_composer_read "${1:-}"; then
+    first=$MUX_COMPOSER_REGION
+    _mux_pane_focused || rc=$?
+    if [ "$rc" = 1 ] || [ "$MUX" = tmux ]; then
+      MUX_COMPOSER_WAIT=$MUX_QUIET_S          # unfocused, or tmux: focus unknown
+    else
+      MUX_COMPOSER_WAIT=$MUX_QUIET_FOCUSED_S  # focused, or herdr cannot say
+    fi
+    "$MUX_SLEEP" "$MUX_COMPOSER_WAIT"
+    _mux_refuse_if_awaiting || return 1
+    if _mux_composer_read "${1:-}"; then
+      [ "$MUX_COMPOSER_REGION" = "$first" ] && return 0
+      MUX_COMPOSER_WHY=changed
+    fi
+  fi
+  MUX_REFUSAL_REASON=composer-busy
+  printf 'mux: refused: pane %s composer is not clear and quiet (%s)\n' "$PANE" "$MUX_COMPOSER_WHY" >&2
+  return 1
+}
+
 # Send one literal line followed by Enter (the /handoff, /compact, continue text).
 # tmux needs two commands for that operation, so re-check after staging the
-# literal text and immediately before Enter. A dialog can open between the two
-# commands; in that race, leave the text staged and refuse the decisive key.
+# literal text and immediately before Enter: a dialog can open, or the person
+# can start typing, between the two commands. In that race, leave the text
+# staged and refuse the decisive key; the composer must then hold exactly our
+# literal, unchanged across the quiet wait.
 mux_send_line(){ # $1 = text
   # tmux stages the literal before the final guard. Callers persisting a retry
   # must be able to distinguish a refusal before staging from one that may have
   # left text in the input line.
   MUX_LINE_STAGED=0
   MUX_REFUSAL_REASON=""
+  MUX_STAGED_PANE=""
   _mux_refuse_staged_attempt && return "$MUX_REFUSED"
   _mux_refuse_if_awaiting || return "$MUX_REFUSED"
+  _mux_refuse_composer_busy || return "$MUX_REFUSED"
   case "$MUX" in
     tmux)  MUX_LINE_STAGED=1
            tmux send-keys -t "$PANE" -l "$1" || return 1
            _mux_refuse_if_awaiting || return "$MUX_REFUSED"
+           _mux_refuse_composer_busy "$1" || return "$MUX_REFUSED"
            tmux send-keys -t "$PANE" Enter ;;
-    herdr) _mux_refuse_unowned || return "$MUX_REFUSED"
-           "$MUX_HERDR" pane run "$PANE" "$1" >/dev/null 2>&1 ;;
+    herdr) "$MUX_HERDR" pane run "$PANE" "$1" >/dev/null 2>&1 ;;
     *) return 1 ;;
   esac
 }
 
 # Type literal text into the input line WITHOUT Enter (pm-nudge --stage-only).
 # Guarded too: in a select menu the typed characters are keystrokes, and a digit
-# picks an option.
+# picks an option. A successful stage is remembered (MUX_STAGED_TEXT/PANE), so
+# the Enter that follows it expects that text, and only it, in the composer.
 mux_stage_text(){ # $1 = text
+  MUX_REFUSAL_REASON=""
+  MUX_STAGED_PANE=""
   _mux_refuse_staged_attempt && return "$MUX_REFUSED"
   _mux_refuse_if_awaiting || return "$MUX_REFUSED"
+  _mux_refuse_composer_busy || return "$MUX_REFUSED"
   case "$MUX" in
-    tmux)  tmux send-keys -t "$PANE" -l "$1" ;;
-    herdr) _mux_refuse_unowned || return "$MUX_REFUSED"
-           "$MUX_HERDR" pane send-text "$PANE" "$1" >/dev/null 2>&1 ;;
+    tmux)  tmux send-keys -t "$PANE" -l "$1" || return 1 ;;
+    herdr) "$MUX_HERDR" pane send-text "$PANE" "$1" >/dev/null 2>&1 || return 1 ;;
     *) return 1 ;;
   esac
+  MUX_STAGED_PANE=$PANE MUX_STAGED_TEXT=$1
 }
 
 # Send a single named key (e.g. Escape) with no literal text.
-#   --own-prompt  skip the guard. ONLY for a dialog the caller itself opened a
-#                 moment ago with its own command in this same cycle (Codex's
-#                 /compact confirmation), where no human question can be open.
+#   --own-prompt  skip the dialog and composer guards. ONLY for a dialog the
+#                 caller itself opened a moment ago with its own command in this
+#                 same cycle (Codex's /compact confirmation), where no human
+#                 question can be open.
 mux_send_key(){ # [--own-prompt] $1 = key
+  local expect=""
+  MUX_REFUSAL_REASON=""
   _mux_refuse_staged_attempt && return "$MUX_REFUSED"
   case "${1:-}" in
     --own-prompt)
       _mux_refuse_unowned || return "$MUX_REFUSED"
       shift ;;
-    *) _mux_refuse_if_awaiting || return "$MUX_REFUSED" ;;
+    *) [ -n "${MUX_STAGED_PANE:-}" ] && [ "$MUX_STAGED_PANE" = "$PANE" ] && expect=$MUX_STAGED_TEXT
+       MUX_STAGED_PANE=""
+       _mux_refuse_if_awaiting || return "$MUX_REFUSED"
+       _mux_refuse_composer_busy "$expect" || return "$MUX_REFUSED" ;;
   esac
   case "$MUX" in
     tmux)  tmux send-keys -t "$PANE" "$1" ;;
-    herdr) _mux_refuse_unowned || return "$MUX_REFUSED"
-           "$MUX_HERDR" pane send-keys "$PANE" "$1" >/dev/null 2>&1 ;;
+    herdr) "$MUX_HERDR" pane send-keys "$PANE" "$1" >/dev/null 2>&1 ;;
     *) return 1 ;;
   esac
 }

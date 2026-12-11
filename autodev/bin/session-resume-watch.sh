@@ -221,7 +221,11 @@ pane_live(){ mux_pane_live; }
 # Stand down as for a busy pane: the next Stop re-launches this watcher, and
 # nothing here ever escalates into sending anyway.
 defer_awaiting(){ # $1 = what was refused
-  log "DEFER awaiting-human: refused [$1]; pane shows an open question/permission prompt"
+  if [ "${MUX_REFUSAL_REASON:-dialog}" = dialog ]; then
+    log "DEFER awaiting-human: refused [$1]; pane shows an open question/permission prompt"
+  else
+    log "DEFER ${MUX_REFUSAL_REASON}: refused [$1]; send guard refused, retry on the next tick"
+  fi
   exit 0
 }
 send(){ # one literal line + Enter to the pane (via herdr/tmux)

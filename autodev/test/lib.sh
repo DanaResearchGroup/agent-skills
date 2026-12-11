@@ -35,6 +35,11 @@ sandbox_new() {
   printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >> "$SB/real-send-attempt"\nexit 1\n' > "$SB/no-send"
   chmod +x "$SB/no-send"
   export AUTODEV_SLACK_CMD="$SB/no-send" AUTODEV_LANE_CMD="$SB/no-send"
+  # The send guard's quiet wait (3 s, or 10 s on a focused pane) runs on a fake
+  # clock: each wait is recorded in $SB/mux-sleeps and returns at once.
+  printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >> "$SB/mux-sleeps"\n' > "$SB/fake-sleep"
+  chmod +x "$SB/fake-sleep"
+  export MUX_SLEEP="$SB/fake-sleep"
   # The real poster, if a test runs it, must not read the owner's settings.
   export CLAUDE_CONFIG_DIR="$SB/no-claude-config"
   # Tests drive the watcher directly; never let a stray env id leak in.

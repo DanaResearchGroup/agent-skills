@@ -43,7 +43,10 @@ case "${1:-} ${2:-}" in
       if [ -f "$H/get-$(safe "$p").status" ]; then
         printf '{"result":{"agent_status":"%s"}}\n' "$(cat "$H/get-$(safe "$p").status")"
       else
-        jq -c --arg p "$p" '{result:(.result.panes[]|select(.pane_id==$p))}' "$H/panes.json"
+        # Real herdr nests the pane under .result.pane, with its scroll offset;
+        # the send guard reads both from there.
+        jq -c --arg p "$p" '(.result.panes[]|select(.pane_id==$p)) as $x
+          | {result:($x + {pane:($x + {scroll:{offset_from_bottom:0}})})}' "$H/panes.json"
       fi ;;
   "pane read")
       [ -f "$H/read-fail" ] && exit 1
@@ -54,10 +57,23 @@ case "${1:-} ${2:-}" in
       [ -f "$H/sendtext-fail" ] && exit 1
       shift 2; p="$1"; shift
       printf '%s\t%s\n' "$p" "$*" >> "$SB/sent-text.log"
-      [ ! -f "$H/after-sendtext.txt" ] || cp "$H/after-sendtext.txt" "$H/read-$(safe "$p").txt" ;;
+      if [ -f "$H/after-sendtext.txt" ]; then
+        cp "$H/after-sendtext.txt" "$H/read-$(safe "$p").txt"
+      else
+        # The staged text shows in the composer, as Claude Code draws it.
+        f="$H/read-$(safe "$p").txt"; [ -f "$f" ] || f="$H/read-default.txt"
+        INPUT="$*" awk '/^❯[[:space:]]*$/ { print "❯ " ENVIRON["INPUT"]; next } { print }' "$f" \
+          > "$H/staged.tmp" && mv "$H/staged.tmp" "$H/read-$(safe "$p").txt"
+      fi ;;
   "pane send-keys")
       shift 2; p="$1"; shift
-      printf '%s\t%s\n' "$p" "$*" >> "$SB/sent-keys.log" ;;
+      printf '%s\t%s\n' "$p" "$*" >> "$SB/sent-keys.log"
+      # Enter submits: the composer is empty again.
+      f="$H/read-$(safe "$p").txt"
+      if [ "$*" = Enter ] && [ -f "$f" ]; then
+        awk '/^❯ / && !/^❯ *[0-9]+\./ { print "❯"; next } { print }' "$f" > "$H/staged.tmp" &&
+          mv "$H/staged.tmp" "$f"
+      fi ;;
   *) echo "fake herdr: unhandled [$*]" >&2; exit 64 ;;
 esac
 exit 0
@@ -252,6 +268,11 @@ assert_eq "the cooldown suppresses the immediate re-nudge" "$(wc -l < "$SB/sent-
 run_sweep --report
 assert_contains "and --report attributes the silence to the cooldown" "$(report)" "COOLDOWN:"
 cooldown_since wG 2
+# The PM sent the staged nudge: its composer is empty again. While it still
+# held the text, the composer guard refused to stage over it (I-970).
+COOLDOWN=1 run_sweep --stage-only
+assert_eq "a composer still holding the last nudge gets nothing more" "$(wc -l < "$SB/sent-text.log")" "1"
+rm -f "$SB/herdr/read-wG_p4F.txt"
 COOLDOWN=1 run_sweep --stage-only
 assert_eq "fires again once the cooldown has lapsed" "$(wc -l < "$SB/sent-text.log")" "2"
 sandbox_rm
@@ -298,7 +319,13 @@ sandbox_rm
 
 echo "== --send is gated on the armed file =="
 setup_nudge; fx_ready
+# A screen with no composer the guard knows is never typed at (I-970).
 printf 'nothing interesting here\n> \n' > "$SB/herdr/read-wG_p4F.txt"
+: > "$STATE/pm-nudge.armed"
+run_sweep --send
+assert_eq "an unknown layout gets no staged text" "$(wc -l < "$SB/sent-text.log")" "0"
+assert_contains "and the refusal is a deferral" "$(nudgelog)" "DEFER"
+rm -f "$STATE/pm-nudge.armed" "$SB/herdr/read-wG_p4F.txt"
 run_sweep --send
 assert_eq "--send without the armed file stages nothing" "$(wc -l < "$SB/sent-text.log")" "0"
 assert_contains "and says it fell back to a dry run" "$(nudgelog)" "NOT ARMED"
