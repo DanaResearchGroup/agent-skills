@@ -52,6 +52,10 @@ DETECT_RECHECK=${AUTODEV_DETECT_RECHECK:-3}  # seconds between the two initial b
 WAKE=${AUTODEV_RESUME_WAKE:-60}  # re-check interval during the long wait-for-reset sleep
 MAX_WAIT=93600      # 26h sanity cap; a parsed wait longer than this is treated as a parse error
 POLL=3
+# A composer-busy refusal at reset (the person has a draft, or a key just
+# arrived) is retried on this timer, up to the cap; see the end of the file.
+RETRY_S=${AUTODEV_RESUME_RETRY:-30}
+RETRY_CAP=${AUTODEV_RESUME_RETRY_CAP:-7200}
 
 log(){ printf '%s [%s] %s\n' "$(date +'%Y.%m.%d %H.%M.%S')" "$sid" "$*" >> "$LOG"; }
 
@@ -228,13 +232,18 @@ defer_awaiting(){ # $1 = what was refused
   fi
   exit 0
 }
-send(){ # one literal line + Enter to the pane (via herdr/tmux)
-  local text="$1"
-  if [ "$DRY" = 1 ]; then log "DRY would send: [$text]"; else
-    mux_send_line "$text" 2>>"$LOG"
-    [ "$?" = "${MUX_REFUSED:-3}" ] && defer_awaiting "$text"
-    log "SENT: [$text]"
+# One literal line + Enter to the pane (via herdr/tmux). 0 = sent (or dry);
+# 3 = the composer guard refused before typing anything (composer-busy), which
+# the caller retries. Any other refusal defers to the next Stop, as before.
+send(){
+  local text="$1" rc
+  if [ "$DRY" = 1 ]; then log "DRY would send: [$text]"; return 0; fi
+  mux_send_line "$text" 2>>"$LOG"; rc=$?
+  if [ "$rc" = "${MUX_REFUSED:-3}" ]; then
+    [ "${MUX_REFUSAL_REASON:-}" = composer-busy ] && [ "${MUX_LINE_STAGED:-0}" = 0 ] && return 3
+    defer_awaiting "$text"
   fi
+  log "SENT: [$text]"
 }
 wait_pane_idle(){ local d=$(( $(date +%s) + ${1:-30} )); while [ "$(date +%s)" -lt "$d" ]; do pane_busy || return 0; sleep "$POLL"; done; return 1; }
 
@@ -286,7 +295,7 @@ for kv in $v; do
   case "$kv" in reset=*) reset=${kv#reset=} ;; human=*) human=${kv#human=} ;; kind=*) kind=${kv#kind=} ;; esac
 done
 case "$reset" in ''|*[!0-9]*) log "WARN detector gave no reset epoch [$v]; typing nothing"; exit 0 ;; esac
-now=$(date +%s); tgt=$(( reset + BUFFER_MIN*60 )); wait_s=$(( tgt - now ))
+now=$(_mux_now); tgt=$(( reset + BUFFER_MIN*60 )); wait_s=$(( tgt - now ))
 log "LIMIT detected pane=$pane dry=$DRY kind=$kind reset='${human//_/ }' ($(date -d "@$reset" +'%Y.%m.%d %H.%M' 2>/dev/null || echo "$reset")) wait=${wait_s}s"
 if [ "$wait_s" -gt "$MAX_WAIT" ]; then
   log "WARN reset is ${wait_s}s away (> ${MAX_WAIT}s cap); leaving it to the user. Exiting."
@@ -299,17 +308,23 @@ printf 'until=%s reset=%s human=%s ts=%s\n' "$tgt" "$reset" "$human" "$start" > 
 # The wait ends early, typing nothing, when a turn completes or the banner is
 # no longer the newest content on the pane.
 live(){ verdict --live-only >/dev/null 2>&1; }
-log "waiting ${wait_s}s (until $(date -d "@$tgt" +'%Y.%m.%d %H.%M.%S' 2>/dev/null || echo "$tgt")) then sending continue"
-while [ "$(date +%s)" -lt "$tgt" ]; do
-  pane_live || { log "ABORT pane gone during wait"; exit 0; }
-  { [ -f "$STATE/disable-auto-compact" ] || [ -f "$STATE/disable-auto-resume" ]; } && { log "ABORT disabled during wait"; exit 0; }
-  [ -f "$STATE/auto-resume.log-only" ] && { log "ABORT log-only set during wait; no continue"; exit 0; }
+# The checks every wake of a wait makes; any failure ends the cycle, typing
+# nothing. $1 says which wait, for the log.
+still_waiting(){ # $1 = "during wait" | "while waiting for the composer"
+  local iv
+  pane_live || { log "ABORT pane gone $1"; exit 0; }
+  { [ -f "$STATE/disable-auto-compact" ] || [ -f "$STATE/disable-auto-resume" ]; } && { log "ABORT disabled $1"; exit 0; }
+  [ -f "$STATE/auto-resume.log-only" ] && { log "ABORT log-only set $1; no continue"; exit 0; }
   if [ -f "$STATE/$sid.idle" ]; then
     iv=$(cat "$STATE/$sid.idle" 2>/dev/null || echo 0)
-    [ "${iv:-0}" -gt "$start" ] 2>/dev/null && { log "ABORT a turn completed during wait"; exit 0; }
+    [ "${iv:-0}" -gt "$start" ] 2>/dev/null && { log "ABORT a turn completed $1"; exit 0; }
   fi
-  live || { log "ABORT banner gone from the live area during wait"; exit 0; }
-  left=$(( tgt - $(date +%s) )); [ "$left" -gt "$WAKE" ] && left=$WAKE; [ "$left" -lt 1 ] && left=1
+  live || { log "ABORT banner gone from the live area $1"; exit 0; }
+}
+log "waiting ${wait_s}s (until $(date -d "@$tgt" +'%Y.%m.%d %H.%M.%S' 2>/dev/null || echo "$tgt")) then sending continue"
+while [ "$(_mux_now)" -lt "$tgt" ]; do
+  still_waiting "during wait"
+  left=$(( tgt - $(_mux_now) )); [ "$left" -gt "$WAKE" ] && left=$WAKE; [ "$left" -lt 1 ] && left=1
   sleep "$left"
 done
 
@@ -319,6 +334,29 @@ live || { log "ABORT banner gone from the live area at reset; no continue"; exit
 if [ "$DRY" = 0 ] && ! wait_pane_idle 30; then log "ABORT pane busy at reset; no continue"; exit 0; fi
 # Log-only, set at any time before this line, means nothing is ever typed.
 [ -f "$STATE/auto-resume.log-only" ] && { log "ABORT log-only set at reset; no continue"; exit 0; }
-send "continue"
+
+# --- the person has a draft at reset: wait for it, do not drop the resume ---
+# The guard refuses "continue" while the composer holds text or a key just
+# arrived (I-970). This watcher runs from Stop events, and clearing a draft
+# makes none, so exiting here would lose the resume for good. Instead the
+# waiter stays, keeps its limit-wait record and resume lock (the handoff
+# watcher keeps deferring to it), and tries again every RETRY_S until the send
+# goes through, the session completes a turn of its own (its Stop writes
+# <sid>.idle), the banner leaves the live area, or RETRY_CAP passes. At the cap
+# it leaves the seat one lane notice and types nothing. The guard's own
+# 10-minute notice (mux-lib.sh) still fires once on the way.
+retry_from=$(_mux_now); tries=0
+until send "continue"; do
+  waited=$(( $(_mux_now) - retry_from )); tries=$(( tries + 1 ))
+  if [ "$waited" -ge "$RETRY_CAP" ]; then
+    log "GIVE-UP composer-busy: refused [continue] for $(( waited / 60 )) min; no continue"
+    mux_lane_notice "resume-gave-up:$retry_from" \
+      "autodev: session-resume-watch waited $(( waited / 60 )) min after the usage limit reset to type [continue] into this seat; the input line never stayed empty and quiet for ${MUX_QUIET_S:-30} s, so it gave up. Send continue yourself when ready."
+    exit 0
+  fi
+  [ "$tries" = 1 ] && log "DEFER composer-busy: refused [continue]; the waiter stays and retries every ${RETRY_S}s (cap ${RETRY_CAP}s)"
+  "$MUX_SLEEP" "$RETRY_S"
+  still_waiting "while waiting for the composer"
+done
 log "CYCLE COMPLETE via wait-for-reset (dry=$DRY)"
 exit 0
