@@ -43,7 +43,10 @@ case "${1:-} ${2:-}" in
       if [ -f "$H/get-$(safe "$p").status" ]; then
         printf '{"result":{"agent_status":"%s"}}\n' "$(cat "$H/get-$(safe "$p").status")"
       else
-        jq -c --arg p "$p" '{result:(.result.panes[]|select(.pane_id==$p))}' "$H/panes.json"
+        # Real herdr nests the pane under .result.pane, with its scroll offset;
+        # the send guard reads both from there.
+        jq -c --arg p "$p" '(.result.panes[]|select(.pane_id==$p)) as $x
+          | {result:($x + {pane:($x + {scroll:{offset_from_bottom:0}})})}' "$H/panes.json"
       fi ;;
   "pane read")
       [ -f "$H/read-fail" ] && exit 1
@@ -54,10 +57,23 @@ case "${1:-} ${2:-}" in
       [ -f "$H/sendtext-fail" ] && exit 1
       shift 2; p="$1"; shift
       printf '%s\t%s\n' "$p" "$*" >> "$SB/sent-text.log"
-      [ ! -f "$H/after-sendtext.txt" ] || cp "$H/after-sendtext.txt" "$H/read-$(safe "$p").txt" ;;
+      if [ -f "$H/after-sendtext.txt" ]; then
+        cp "$H/after-sendtext.txt" "$H/read-$(safe "$p").txt"
+      else
+        # The staged text shows in the composer, as Claude Code draws it.
+        f="$H/read-$(safe "$p").txt"; [ -f "$f" ] || f="$H/read-default.txt"
+        INPUT="$*" awk '/^❯[[:space:]]*$/ { print "❯ " ENVIRON["INPUT"]; next } { print }' "$f" \
+          > "$H/staged.tmp" && mv "$H/staged.tmp" "$H/read-$(safe "$p").txt"
+      fi ;;
   "pane send-keys")
       shift 2; p="$1"; shift
-      printf '%s\t%s\n' "$p" "$*" >> "$SB/sent-keys.log" ;;
+      printf '%s\t%s\n' "$p" "$*" >> "$SB/sent-keys.log"
+      # Enter submits: the composer is empty again.
+      f="$H/read-$(safe "$p").txt"
+      if [ "$*" = Enter ] && [ -f "$f" ]; then
+        awk '/^❯ / && !/^❯ *[0-9]+\./ { print "❯"; next } { print }' "$f" > "$H/staged.tmp" &&
+          mv "$H/staged.tmp" "$f"
+      fi ;;
   *) echo "fake herdr: unhandled [$*]" >&2; exit 64 ;;
 esac
 exit 0
@@ -101,6 +117,14 @@ cooldown_since() { # $1 = ws, $2 = seconds ago
   local f="$STATE/pm-nudge/$1.cooldown"
   : > "$f"
   touch -d "@$(( $(date +%s) - $2 ))" "$f"
+}
+
+# A composer refusal leaves a draft back-off, judged by mtime like the
+# cooldown; backdate it past its 300 s so the next pass tries again.
+backoff_lapsed() { # $1 = ws
+  local f="$STATE/pm-nudge/$1.draft"
+  [ -f "$f" ] || _fail "harness: no draft back-off to lapse for $1" "$f"
+  touch -d "@$(( $(date +%s) - 301 ))" "$f"
 }
 
 run_sweep() {
@@ -252,6 +276,12 @@ assert_eq "the cooldown suppresses the immediate re-nudge" "$(wc -l < "$SB/sent-
 run_sweep --report
 assert_contains "and --report attributes the silence to the cooldown" "$(report)" "COOLDOWN:"
 cooldown_since wG 2
+# The PM sent the staged nudge: its composer is empty again. While it still
+# held the text, the composer guard refused to stage over it (I-970).
+COOLDOWN=1 run_sweep --stage-only
+assert_eq "a composer still holding the last nudge gets nothing more" "$(wc -l < "$SB/sent-text.log")" "1"
+rm -f "$SB/herdr/read-wG_p4F.txt"
+backoff_lapsed wG
 COOLDOWN=1 run_sweep --stage-only
 assert_eq "fires again once the cooldown has lapsed" "$(wc -l < "$SB/sent-text.log")" "2"
 sandbox_rm
@@ -298,11 +328,18 @@ sandbox_rm
 
 echo "== --send is gated on the armed file =="
 setup_nudge; fx_ready
+# A screen with no composer the guard knows is never typed at (I-970).
 printf 'nothing interesting here\n> \n' > "$SB/herdr/read-wG_p4F.txt"
+: > "$STATE/pm-nudge.armed"
+run_sweep --send
+assert_eq "an unknown layout gets no staged text" "$(wc -l < "$SB/sent-text.log")" "0"
+assert_contains "and the refusal is a deferral" "$(nudgelog)" "DEFER"
+rm -f "$STATE/pm-nudge.armed" "$SB/herdr/read-wG_p4F.txt"
 run_sweep --send
 assert_eq "--send without the armed file stages nothing" "$(wc -l < "$SB/sent-text.log")" "0"
 assert_contains "and says it fell back to a dry run" "$(nudgelog)" "NOT ARMED"
 : > "$STATE/pm-nudge.armed"
+backoff_lapsed wG
 run_sweep --send
 assert_eq "armed + a clear buffer stages the text" "$(wc -l < "$SB/sent-text.log")" "1"
 assert_contains "armed + a clear buffer presses Enter" "$(cat "$SB/sent-keys.log")" "Enter"
@@ -686,6 +723,188 @@ else
   assert_contains "static fallback: Anthropic() is constructed with timeout=" "$src" "timeout=HTTP_TIMEOUT_SECONDS"
   assert_contains "static fallback: Anthropic() is constructed with max_retries=" "$src" "max_retries=HTTP_MAX_RETRIES"
 fi
+sandbox_rm
+
+
+# =============================================================================
+echo "== the run budget: a nudge is never left staged when the unit's time ends =="
+# A send costs one quiet window (30 s), the 1 s settle, and the composer call
+# (up to its 30 s timeout). The fake clock ($SB/now) moves only when the guard
+# sleeps (by the sleep's length) or the composer runs (by 30 s). The sleep stub
+# plays systemd: once the clock passes the unit's TimeoutStartSec it SIGKILLs
+# the sweep (KillMode=process), as the real unit would mid-send.
+setup_nudge
+for w in wA wB wC; do
+  fx_ws "$w" "camp-$w"
+  fx_pane "$w" "$w:p1" idle "/home/alon/Code/camp$w-pm2" ''
+  fx_pane "$w" "$w:p2" 'done' "/home/alon/Code/camp$w-i001-work" ''
+done
+fx_build
+for w in wA wB wC; do quiet_since "$w" "$w:p1" 900; done
+: > "$STATE/pm-nudge.armed"
+date +%s > "$SB/now"; cp "$SB/now" "$SB/t0"
+unit_timeout=$(sed -n 's/^TimeoutStartSec=//p' "$BIN/pm-nudge-install.sh")
+printf '#!/usr/bin/env bash\ncat "$SB/now"\n' > "$SB/clock"
+cat > "$SB/budget-sleep" <<STUB
+#!/usr/bin/env bash
+n=\$(( \$(cat "\$SB/now") + \${1%%.*} )); echo "\$n" > "\$SB/now"
+if [ \$(( n - \$(cat "\$SB/t0") )) -gt $unit_timeout ]; then
+  echo "killed at +\$(( n - \$(cat "\$SB/t0") ))s" > "\$SB/killed"
+  kill -9 "\$(cat "\$AUTODEV_HOME/state/pm-nudge.cycle.lock/pid")"
+fi
+STUB
+cat > "$SB/compose.sh" <<'CMP'
+cat > /dev/null
+echo $(( $(cat "$SB/now") + 30 )) > "$SB/now"
+printf 'MODEL SAYS: wrap it up\n'
+CMP
+chmod +x "$SB/clock" "$SB/budget-sleep"
+MUX_SLEEP="$SB/budget-sleep" MUX_CLOCK="$SB/clock" run_sweep --send
+assert_no_file "three eligible workspaces: the unit is never killed mid-run" "$SB/killed"
+assert_eq "every staged nudge got its Enter" \
+  "$(wc -l < "$SB/sent-text.log")" "$(wc -l < "$SB/sent-keys.log")"
+[ "$(wc -l < "$SB/sent-text.log")" -ge 1 ]
+assert_eq "at least one workspace is nudged in the run" "$?" 0
+nudged=$(cut -f1 "$SB/sent-text.log" | cut -d: -f1 | paste -sd' ')
+for w in wA wB wC; do
+  case " $nudged " in
+    *" $w "*) assert_file "$w nudged: its cooldown is recorded" "$STATE/pm-nudge/$w.cooldown" ;;
+    *) assert_no_file "$w left for the next run: no cooldown recorded" "$STATE/pm-nudge/$w.cooldown"
+       assert_contains "$w left for the next run: the log says why" "$(nudgelog)" "DEFER budget" ;;
+  esac
+done
+elapsed=$(( $(cat "$SB/now") - $(cat "$SB/t0") ))
+[ "$elapsed" -le "$unit_timeout" ]
+assert_eq "the run ends inside the unit's ${unit_timeout}s (took ${elapsed}s)" "$?" 0
+# The next run takes the workspaces this one left.
+rm -f "$STATE/pm-nudge.cycle.lock" -r; date +%s > "$SB/now"; cp "$SB/now" "$SB/t0"
+MUX_SLEEP="$SB/budget-sleep" MUX_CLOCK="$SB/clock" run_sweep --send
+assert_no_file "the next run is not killed either" "$SB/killed"
+assert_eq "after two runs all three are nudged, each once" \
+  "$(cut -f1 "$SB/sent-text.log" | sort | paste -sd' ')" "wA:p1 wB:p1 wC:p1"
+assert_eq "and each got its Enter" "$(wc -l < "$SB/sent-keys.log")" 3
+sandbox_rm
+
+# =============================================================================
+# Four campaigns; the PMs of wA, wB and wC hold unsent drafts, wD's composer is
+# empty. Each composer call takes its whole 30 s timeout on the fake clock and a
+# draft is refused at once, so the three drafts spend 90 s of the 150 s budget
+# and wD, last in the order, is left DEFER budget. $SB/composed lists the
+# workspaces the model was called for, one per call.
+g10_setup() {
+  setup_nudge
+  local w
+  for w in wA wB wC wD; do
+    fx_ws "$w" "camp-$w"
+    fx_pane "$w" "$w:p1" idle "/home/alon/Code/camp$w-pm2" ''
+    fx_pane "$w" "$w:p2" 'done' "/home/alon/Code/camp$w-i001-work" ''
+  done
+  fx_build
+  for w in wA wB wC wD; do quiet_since "$w" "$w:p1" 900; done
+  for w in wA wB wC; do
+    cp "$SKILL_DIR/test/fixtures/panes/composer-typed.txt" "$SB/herdr/read-${w}_p1.txt"
+  done
+  : > "$STATE/pm-nudge.armed"
+  : > "$SB/composed"
+  printf '#!/usr/bin/env bash\ncat "$SB/now"\n' > "$SB/clock"
+  cat > "$SB/sleep" <<'STUB'
+#!/usr/bin/env bash
+echo $(( $(cat "$SB/now") + ${1%%.*} )) > "$SB/now"
+STUB
+  cat > "$SB/compose.sh" <<'CMP'
+jq -r '.workspace.id' >> "$SB/composed"
+echo $(( $(cat "$SB/now") + 30 )) > "$SB/now"
+printf 'MODEL SAYS: wrap it up\n'
+CMP
+  chmod +x "$SB/clock" "$SB/sleep"
+}
+g10_run() { date +%s > "$SB/now"; MUX_SLEEP="$SB/sleep" MUX_CLOCK="$SB/clock" run_sweep --send; }
+nudged_panes() { cut -f1 "$SB/sent-text.log" | sort | paste -sd' '; }
+
+echo "== G10: three PMs with drafts never keep a fourth from its nudge =="
+g10_setup
+g10_run
+assert_eq "run 1: the three drafts each cost a model call" "$(paste -sd' ' "$SB/composed")" "wA wB wC"
+assert_contains "run 1: wD is left for lack of budget" "$(nudgelog)" "[wD] DEFER budget"
+assert_eq "run 1: wD is on the deferred list" "$(cat "$STATE/pm-nudge/deferred" 2>/dev/null)" "wD"
+assert_eq "run 1: nothing is staged into a draft" "$(nudged_panes)" ""
+: > "$SB/composed"
+g10_run
+assert_eq "run 2: wD is nudged" "$(nudged_panes)" "wD:p1"
+assert_eq "run 2: and gets its Enter" "$(cut -f1 "$SB/sent-keys.log")" "wD:p1"
+assert_eq "run 2: the model is called for wD alone" "$(paste -sd' ' "$SB/composed")" "wD"
+assert_no_file "run 2: nothing deferred, so no deferred list" "$STATE/pm-nudge/deferred"
+
+echo "== G11: a draft refusal backs off without the cooldown, then is tried again =="
+for w in wA wB wC; do
+  assert_file "$w: draft back-off recorded" "$STATE/pm-nudge/$w.draft"
+  assert_no_file "$w: no cooldown recorded (nothing was sent)" "$STATE/pm-nudge/$w.cooldown"
+done
+assert_file "wD: nudged, so its cooldown is recorded" "$STATE/pm-nudge/wD.cooldown"
+: > "$SB/composed"
+g10_run
+assert_eq "run 3: inside the back-off no model call is made" "$(cat "$SB/composed")" ""
+assert_eq "run 3: the back-off skip of wA is logged once over two runs" \
+  "$(nudgelog | grep -c '\[wA\] SKIP draft back-off')" 1
+# The owner sends the draft; the back-off ends.
+rm -f "$SB/herdr/read-wA_p1.txt"
+touch -d "@$(( $(date +%s) - 301 ))" "$STATE/pm-nudge/wA.draft"
+g10_run
+assert_eq "run 4: after its back-off wA is tried and nudged" "$(nudged_panes)" "wA:p1 wD:p1"
+assert_file "run 4: wA's cooldown is recorded" "$STATE/pm-nudge/wA.cooldown"
+assert_no_file "run 4: wA's back-off is cleared" "$STATE/pm-nudge/wA.draft"
+assert_file "run 4: wB still backs off" "$STATE/pm-nudge/wB.draft"
+sandbox_rm
+
+echo "== the back-off keeps the long-wait lane notice reachable =="
+# With the back-off, the nudge meets a draft once per back-off plus a timer
+# tick: refusals 600 s apart, wider than mux-lib's 420 s gap. The sweep widens
+# the gap by the back-off, so 10 min of drafts still leave the seat one notice.
+setup_nudge; fx_ready; : > "$STATE/pm-nudge.armed"
+cp "$SKILL_DIR/test/fixtures/panes/composer-typed.txt" "$SB/herdr/read-wG_p4F.txt"
+printf '#!/usr/bin/env bash\ncat "$SB/now"\n' > "$SB/clock"
+printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >> "$SB/lane.log"\nexit 75\n' > "$SB/fake-lane"
+chmod +x "$SB/clock" "$SB/fake-lane"; : > "$SB/lane.log"
+for t in 1000 1600; do
+  echo "$t" > "$SB/now"
+  [ "$t" = 1000 ] || backoff_lapsed wG
+  AUTODEV_LANE_CMD="$SB/fake-lane" MUX_CLOCK="$SB/clock" run_sweep --send
+done
+assert_eq "two draft refusals 600 s apart: one lane notice" "$(grep -c . "$SB/lane.log")" 1
+assert_contains "from the nudge" "$(cat "$SB/lane.log")" "--from autodev-pm-nudge-sweep"
+assert_eq "nothing typed" "$(wc -l < "$SB/sent-text.log")" 0
+sandbox_rm
+
+echo "== G12: the deferred list puts its workspaces first, and only reorders =="
+setup_nudge
+for w in wA wB wC; do
+  fx_ws "$w" "camp-$w"
+  fx_pane "$w" "$w:p1" idle "/home/alon/Code/camp$w-pm2" ''
+done
+fx_build
+order() { run_sweep --report; report | awk '$1 ~ /^w[A-Z]$/ { print $1 }' | paste -sd' '; }
+assert_eq "no deferred list: the sorted order" "$(order)" "wA wB wC"
+printf 'wC\n' > "$STATE/pm-nudge/deferred"
+assert_eq "wC deferred: wC first, the rest sorted" "$(order)" "wC wA wB"
+printf 'wZ\nwC\nwB\n' > "$STATE/pm-nudge/deferred"
+assert_eq "deferred order kept; an unknown id drops nothing" "$(order)" "wC wB wA"
+printf '../x\n{"a":1}\n' > "$STATE/pm-nudge/deferred"
+assert_eq "malformed lines: the sorted order" "$(order)" "wA wB wC"
+rm -f "$STATE/pm-nudge/deferred"; mkdir "$STATE/pm-nudge/deferred"
+assert_eq "an unreadable list: the sorted order" "$(order)" "wA wB wC"
+assert_eq "a report run leaves the list alone" "$([ -d "$STATE/pm-nudge/deferred" ] && echo kept)" kept
+sandbox_rm
+
+echo "== V3: with the back-off and the reordering removed, G10 fails =="
+g10_setup
+sed -i 's/^\( *\)draft_backoff "\$draft_f"$/\1:/; s/--argjson front "\$FRONT"/--argjson front "[]"/' \
+  "$BIN/pm-nudge-sweep.sh"
+if grep -q 'draft_backoff "\$draft_f"\|--argjson front "\$FRONT"' "$BIN/pm-nudge-sweep.sh"; then
+  _fail "V3: the patch did not apply" ""
+fi
+g10_run; g10_run
+assert_eq "V3: wD is never nudged over two runs" "$(nudged_panes)" ""
+assert_eq "V3: wD is DEFER budget on both runs" "$(nudgelog | grep -c '\[wD\] DEFER budget')" 2
 sandbox_rm
 
 finish

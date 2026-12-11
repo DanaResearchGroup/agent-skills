@@ -52,7 +52,7 @@ FAKE
 panes() { # one attached pane, or no pane
   if [ "$#" = 0 ]; then printf '{"result":{"panes":[]}}' > "$SB/panes.json"; return; fi
   jq -nc --arg p "$1" --arg s "$2" --arg st "$3" \
-    '{result:{panes:[{pane_id:$p,agent_session:{value:$s},agent_status:$st}]}}' > "$SB/panes.json"
+    '{result:{panes:[{pane_id:$p,agent_session:{value:$s},agent_status:$st,scroll:{offset_from_bottom:0}}]}}' > "$SB/panes.json"
 }
 reach() ( . "$BIN/mux-lib.sh"; mux_session_reachable "$SID"; )
 owner() ( . "$BIN/mux-lib.sh"; mux_init "$SID"; mux_pane_owner; )

@@ -129,15 +129,15 @@ larger theoretical maximum.
 
 ## Control switches (`$AUTODEV_HOME/state/`, default `~/agents/state/`)
 
-| File | Effect |
-|------|--------|
-| `auto-handoff.armed` | **Arm** — real `send-keys`. Absent ⇒ **dry-run** (logs only). Default: dry-run. |
-| `disable-auto-compact` | Global kill switch (beats armed). Badge ⇒ ⛔. |
-| `disable-auto-resume` | Phoenix only off. |
-| `auto-resume.log-only` | Phoenix **log-only**: detect on the real pane, log `LOG-ONLY` lines and save each judged screen (mode 600) to `logs/auto-resume-screens/`; type nothing. Beats `disable-auto-resume` and `auto-handoff.armed`; `disable-auto-compact` still beats it. |
-| `auto-resume.no-save` | Optional, local only: one path prefix per line. A log-only detection on a pane whose cwd starts with one is counted (`LOG-ONLY screen-withheld`), its screen not saved. |
-| `pm-nudge.armed` / `disable-pm-nudge` | PM-nudger arm / kill switch — see [PM-nudger](#pm-nudger-nudge-a-pm-whose-fleet-has-finished). Independent of the files above. |
-| `disable-cache-badge` | Cache-warmth badge off. Honoured at the next poll (≤ `CC_CACHE_NAP_MAX`), and it strips any badge already on a tab on its way out. |
+| File                                  | Effect                                                                                                                                                                                                                                                |
+| ------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `auto-handoff.armed`                  | **Arm** — real `send-keys`. Absent ⇒ **dry-run** (logs only). Default: dry-run.                                                                                                                                                                       |
+| `disable-auto-compact`                | Global kill switch (beats armed). Badge ⇒ ⛔.                                                                                                                                                                                                         |
+| `disable-auto-resume`                 | Phoenix only off.                                                                                                                                                                                                                                     |
+| `auto-resume.log-only`                | Phoenix **log-only**: detect on the real pane, log `LOG-ONLY` lines and save each judged screen (mode 600) to `logs/auto-resume-screens/`; type nothing. Beats `disable-auto-resume` and `auto-handoff.armed`; `disable-auto-compact` still beats it. |
+| `auto-resume.no-save`                 | Optional, local only: one path prefix per line. A log-only detection on a pane whose cwd starts with one is counted (`LOG-ONLY screen-withheld`), its screen not saved.                                                                               |
+| `pm-nudge.armed` / `disable-pm-nudge` | PM-nudger arm / kill switch — see [PM-nudger](#pm-nudger-nudge-a-pm-whose-fleet-has-finished). Independent of the files above.                                                                                                                        |
+| `disable-cache-badge`                 | Cache-warmth badge off. Honoured at the next poll (≤ `CC_CACHE_NAP_MAX`), and it strips any badge already on a tab on its way out.                                                                                                                    |
 
 Claude Code status-line badge: 🟡 DRY-RUN · 🔴 ARMED · ⛔ OFF · ⏳ AUTO-RESUME @ `<time>`.
 Codex keeps its native status line; inspect the state files or log instead. Phoenix remains a
@@ -191,10 +191,10 @@ anything in it that decays with wall-clock time becomes a lie the moment the ses
 a `cache:hot` that stays green for an hour, with the countdown and expiry states unreachable
 precisely when they would be useful. The split follows from that:
 
-| Surface | Shows | Why there |
-|---|---|---|
-| status line (`cc_cache_seg`) | `cache⌛07:06:12` — the wall-clock time the cache lapses | An absolute deadline is still true however stale the render is. Fixed colour, for the same reason. |
-| herdr tab label (`cache-warm-watch.sh`) | ` ⌛28s` in the last 30 s, then ` •cold` | herdr repaints its own tab bar while Claude Code is idle, so it can actually count down. |
+| Surface                                 | Shows                                                    | Why there                                                                                          |
+| --------------------------------------- | -------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| status line (`cc_cache_seg`)            | `cache⌛07:06:12` — the wall-clock time the cache lapses | An absolute deadline is still true however stale the render is. Fixed colour, for the same reason. |
+| herdr tab label (`cache-warm-watch.sh`) | ` ⌛28s` in the last 30 s, then ` •cold`                 | herdr repaints its own tab bar while Claude Code is idle, so it can actually count down.           |
 
 The watcher is launched per turn by the Stop hook, exits as soon as a newer transcript entry shows
 the cache was refreshed, and never memorises a label: it reads the live one and appends or strips
@@ -374,11 +374,11 @@ mean campaign stalled.
 
 ### Classification
 
-| | Rule | Env override |
-|---|---|---|
-| PM pane | `cwd` basename matches `-pm[0-9]*$` (case-insensitive) **and** the label is not ticket-shaped | `PM_NUDGE_PM_RE` |
-| worker | ticket-shaped label `^i[0-9]+-.*-D\S*A[0-9]+` | `PM_NUDGE_WORKER_RE` |
-| campaign | a workspace with ≥ 1 surviving PM pane | — |
+|          | Rule                                                                                          | Env override         |
+| -------- | --------------------------------------------------------------------------------------------- | -------------------- |
+| PM pane  | `cwd` basename matches `-pm[0-9]*$` (case-insensitive) **and** the label is not ticket-shaped | `PM_NUDGE_PM_RE`     |
+| worker   | ticket-shaped label `^i[0-9]+-.*-D\S*A[0-9]+`                                                 | `PM_NUDGE_WORKER_RE` |
+| campaign | a workspace with ≥ 1 surviving PM pane                                                        | —                    |
 
 The worker regex **reclassifies**: a worker started inside the PM's own checkout has a PM-shaped
 cwd, so cwd alone would name it the PM and hand the nudge to a busy worker. The ticket label wins.
@@ -408,12 +408,12 @@ Two things worth stating outright rather than leaving to be discovered:
 
 ### Safety ladder
 
-| Mode | What it does |
-|---|---|
-| *(default)* | Dry run: decide and log, touch nothing. |
-| `--report` | Dry run plus a per-workspace classification table on stdout. Cannot stage; `--report` forces dry mode. |
-| `--stage-only` | `herdr pane send-text` — the text lands in the PM's input line, **unsubmitted**. |
-| `--send` | Stage, then `send-keys Enter`. Requires `$STATE/pm-nudge.armed`; without it, degrades to a dry run and logs `NOT ARMED`. |
+| Mode           | What it does                                                                                                             |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| *(default)*    | Dry run: decide and log, touch nothing.                                                                                  |
+| `--report`     | Dry run plus a per-workspace classification table on stdout. Cannot stage; `--report` forces dry mode.                   |
+| `--stage-only` | `herdr pane send-text` — the text lands in the PM's input line, **unsubmitted**.                                         |
+| `--send`       | Stage, then `send-keys Enter`. Requires `$STATE/pm-nudge.armed`; without it, degrades to a dry run and logs `NOT ARMED`. |
 
 Before acting, `--send`/`--stage-only` re-read the pane's status **live** (the list snapshot can be
 tens of seconds stale by the time the composer returns) and run the shared awaiting-human gate
@@ -475,14 +475,14 @@ never `python3`. Two traps the installer works around, both live on this machine
 
 ### Control switches and tunables
 
-| File under `$AUTODEV_HOME/state/` | Effect |
-|---|---|
-| `pm-nudge.armed` | Arm `--send` (stage **and** Enter). Absent ⇒ `--send` is a dry run. |
-| `disable-pm-nudge` | Global kill switch. Beats armed, beats every mode. |
-| `pm-nudge/<ws>.since` | Debounce marker: when the quiet window opened, plus the PM pane id it was earned against (herdr recycles pane ids). |
-| `pm-nudge/<ws>.seen` | Workers observed during the open window, so departed ones stay nameable. |
-| `pm-nudge/<ws>.cooldown` | mtime of the last actual nudge. |
-| `pm-nudge/<ws>.dry-noted` | Rate-limits the dry-run "would have fired" notice to one per cooldown. Nothing consumes dry-run state, so an unarmed daemon would otherwise log the same line 288×/day forever. Deliberately a *separate* file: a dry run must never be able to suppress the first real nudge after arming. |
+| File under `$AUTODEV_HOME/state/` | Effect                                                                                                                                                                                                                                                                                      |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pm-nudge.armed`                  | Arm `--send` (stage **and** Enter). Absent ⇒ `--send` is a dry run.                                                                                                                                                                                                                         |
+| `disable-pm-nudge`                | Global kill switch. Beats armed, beats every mode.                                                                                                                                                                                                                                          |
+| `pm-nudge/<ws>.since`             | Debounce marker: when the quiet window opened, plus the PM pane id it was earned against (herdr recycles pane ids).                                                                                                                                                                         |
+| `pm-nudge/<ws>.seen`              | Workers observed during the open window, so departed ones stay nameable.                                                                                                                                                                                                                    |
+| `pm-nudge/<ws>.cooldown`          | mtime of the last actual nudge.                                                                                                                                                                                                                                                             |
+| `pm-nudge/<ws>.dry-noted`         | Rate-limits the dry-run "would have fired" notice to one per cooldown. Nothing consumes dry-run state, so an unarmed daemon would otherwise log the same line 288×/day forever. Deliberately a *separate* file: a dry run must never be able to suppress the first real nudge after arming. |
 
 Env tunables: `PM_NUDGE_DEBOUNCE=300`, `PM_NUDGE_COOLDOWN=7200`, `PM_NUDGE_MAX_CHARS=240`,
 `PM_NUDGE_COMPOSE_TIMEOUT=30`, `PM_NUDGE_PM_RE`, `PM_NUDGE_WORKER_RE`,
@@ -533,6 +533,30 @@ its panes sit in `.../scm-pm2`, and the ticket label on `wH:p28` is what makes `
   `mux_send_key --own-prompt` is the one bypass, for a dialog the caller's own command just opened
   (Codex's `/compact` confirmation).
   Fixtures: `test/fixtures/panes/`; tests: `test/test-awaiting-human.sh`.
+- **A pane where a person is typing is never typed into** (I-970). Right before the keystroke the
+  same three senders read the composer twice, 30 s apart, on every pane. Both reads must show the
+  harness's empty composer (`limit-banner.py --composer-clear`), unchanged. Text, an unknown
+  placeholder or layout, an unreadable screen, a scrolled pane, or a turn that started during the
+  wait refuses with `MUX_REFUSAL_REASON=composer-busy`. Callers log `DEFER composer-busy` and retry
+  on their next tick. One quiet window covers a line sent in two parts (tmux's text then Enter, or
+  the PM-nudger's stage then Enter): between the parts the guard reads once, after a 1 s settle, and
+  the composer must hold exactly our text, so one send costs 31 s, not 61 s. Codex's footer is read
+  by its fixed shape (model row, keys row, split-off `N% context left`, each at most once), so a
+  draft line that reads like a footer row is still a draft. Nothing pages: a send that one tool has
+  deferred this way for 10 min leaves the seat one line in its lane inbox through `session-send`,
+  naming the tool, the command and the reason. A send that goes through resets the count. The 30 s
+  wait runs under each caller's lock (the watcher's cycle lock, the resume lock, the PM-nudger's
+  cycle lock); every other taker of those locks skips and retries, none blocks on them. Two callers
+  cannot wait for their next tick. The resume watcher runs from Stop events, and clearing a draft
+  makes none, so at reset it keeps its wait record and lock and retries every 30 s until the send
+  goes, the session completes a turn, the banner leaves, or 2 h pass (then one lane notice,
+  nothing typed). The PM-nudger's unit is killed at 180 s, so it starts a workspace's send only
+  while a whole send (composer timeout + 31 s + slack) fits in its 150 s budget
+  (`PM_NUDGE_BUDGET`); the rest log `DEFER budget` and go first in the next run's order
+  (`state/pm-nudge/deferred`). A workspace whose PM holds a draft costs one composer call, then
+  backs off for 300 s (`PM_NUDGE_DRAFT_BACKOFF`, `state/pm-nudge/<ws>.draft`): no model call and
+  no cooldown until it ends, so one seat's draft cannot keep the later campaigns from their nudge.
+  Tests: `test/test-composer-guard.sh`, `test/test-limit-resume.sh`, `test/test-pm-nudge.sh`.
 - `/compact` cannot be triggered by the model or a hook — only the user or the external
   watcher (via herdr or tmux). The host does not reliably auto-continue after `/compact`; the watcher's explicit
   continue-send (and the `SessionStart(compact)` hook) is what resumes.

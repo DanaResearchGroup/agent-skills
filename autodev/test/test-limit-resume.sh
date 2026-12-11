@@ -696,7 +696,7 @@ sha() { sha256sum | cut -d' ' -f1; }
 banner_row() { grep -F 'hit your' "$1" | sed 's/^[[:space:]]*//'; }
 # The text the armed path's send() types, read from the watcher itself, so
 # would_type= cannot drift from it.
-SEND_TEXT=$(sed -n 's/^send "\([^"]*\)"$/\1/p' "$SKILL_DIR/bin/session-resume-watch.sh")
+SEND_TEXT=$(sed -n 's/^until send "\([^"]*\)"; do$/\1/p' "$SKILL_DIR/bin/session-resume-watch.sh")
 assert_eq "the armed path sends one fixed text" "$SEND_TEXT" continue
 
 setup; record_sends
@@ -1116,5 +1116,77 @@ assert_not_contains "withheld first stop: no detection time" "$out" "08:41:19"
 assert_eq "withheld first stop: no sid outside the seat table" \
   "$(printf '%s\n' "$out" | grep -v -E '^  www +[0-9]+ +[0-9]+ +[0-9]+ +withheld: counts only$' | grep -c www)" 0
 sandbox_rm
+
+echo "== I-970: a draft at reset holds the resume; it never drops it =="
+# The person has a draft in the composer when the reset comes. The send guard
+# refuses "continue"; clearing the draft makes no Stop event, so a watcher that
+# exits on that refusal never sends it. The clock is $SB/now (MUX_CLOCK); the
+# guard's waits and the retry timer advance it by their length, and
+# $SB/on-sleep runs at each so a test can change the screen then.
+g8_setup() {
+  setup
+  live_screen -1 3 > "$SB/herdr/clear.txt"
+  sed 's/^❯ *$/❯ half a sentence/' "$SB/herdr/clear.txt" > "$SB/herdr/screen.txt"
+  date +%s > "$SB/now"
+  printf '#!/usr/bin/env bash\ncat "$SB/now"\n' > "$SB/clock"
+  cat > "$SB/g8-sleep" <<'STUB'
+#!/usr/bin/env bash
+echo $(( $(cat "$SB/now") + ${1%%.*} )) > "$SB/now"
+printf '%s\n' "$1" >> "$SB/mux-sleeps"
+[ -f "$G8_LW" ] && echo kept >> "$SB/lw-seen" || echo gone >> "$SB/lw-seen"
+[ ! -x "$SB/on-sleep" ] || "$SB/on-sleep"
+exit 0
+STUB
+  printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >> "$SB/lane.log"\nexit 75\n' > "$SB/fake-lane"
+  chmod +x "$SB/clock" "$SB/g8-sleep" "$SB/fake-lane"
+  export G8_LW="$STATE/$SID.limit-wait" G8_IDLE="$STATE/$SID.idle"
+  : > "$SB/mux-sleeps"; : > "$SB/lane.log"; : > "$SB/lw-seen"
+}
+# Start the watcher, let it reach the wait, then move the clock past until=.
+g8_run() {
+  MUX_CLOCK="$SB/clock" MUX_SLEEP="$SB/g8-sleep" AUTODEV_LANE_CMD="$SB/fake-lane" \
+    bash "$BIN/session-resume-watch.sh" "$SID" </dev/null >/dev/null 2>&1 &
+  wpid=$!
+  wait_log auto-resume "then sending continue"
+  autodev_until=$(sed -n 's/^until=\([0-9]*\) .*/\1/p' "$STATE/$SID.limit-wait")
+  echo $(( ${autodev_until:-0} + 1 )) > "$SB/now"
+  wait_exit "$wpid"
+}
+# The fixture's status row carries this session's tag (cc:55555555).
+SID_SAVED=$SID; SID=55555555-5555-5555-5555-555555555555
+
+g8_setup
+# The person clears the draft at the third retry.
+printf '#!/usr/bin/env bash\n[ "$(grep -c . "$SB/mux-sleeps")" = 3 ] && cp "$SB/herdr/clear.txt" "$SB/herdr/screen.txt"\nexit 0\n' > "$SB/on-sleep"
+chmod +x "$SB/on-sleep"
+g8_run
+assert_eq "draft at reset, then cleared: continue is sent once" "$(typed)" "RUN continue"
+assert_contains "the refusal is logged as a wait, not an exit" "$(LOG auto-resume)" \
+  "DEFER composer-busy: refused [continue]; the waiter stays and retries every 30s"
+assert_eq "the wait record is kept while the draft is there" "$(sort -u "$SB/lw-seen" | paste -sd' ')" "kept"
+assert_contains "the cycle completes" "$(LOG auto-resume)" "CYCLE COMPLETE via wait-for-reset (dry=0)"
+assert_no_file "the wait record goes when the cycle ends" "$STATE/$SID.limit-wait"
+assert_eq "no lane notice for a short wait" "$(grep -c . "$SB/lane.log")" 0
+sandbox_rm
+
+# The session completes a turn of its own (its Stop writes <sid>.idle): stop.
+g8_setup
+printf '#!/usr/bin/env bash\n[ "$(grep -c . "$SB/mux-sleeps")" = 2 ] && echo $(( $(cat "$SB/now") + 1 )) > "$G8_IDLE"\nexit 0\n' > "$SB/on-sleep"
+chmod +x "$SB/on-sleep"
+g8_run
+assert_eq "a Stop of its own while waiting: nothing typed" "$(typed)" ""
+assert_contains "a Stop of its own ends the wait" "$(LOG auto-resume)" "ABORT a turn completed while waiting for the composer"
+sandbox_rm
+
+# The draft never clears: at the cap, one lane notice, nothing typed.
+g8_setup
+AUTODEV_RESUME_RETRY_CAP=300 g8_run
+assert_eq "a draft that stays: nothing typed" "$(typed)" ""
+assert_contains "the cap is logged" "$(LOG auto-resume)" "GIVE-UP composer-busy: refused [continue] for 5 min; no continue"
+assert_eq "the cap leaves exactly one lane notice" "$(grep -c 'gave up' "$SB/lane.log")" 1
+assert_contains "the notice goes to the seat's pane" "$(cat "$SB/lane.log")" "--to w1:p7"
+assert_no_file "the wait record goes at the cap" "$STATE/$SID.limit-wait"
+sandbox_rm
+SID=$SID_SAVED
 
 finish

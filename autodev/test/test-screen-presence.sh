@@ -177,8 +177,11 @@ done
 setup
 cp "$SKILL_DIR/test/fixtures/panes/session-a-extra-footers.txt" "$SB/screen"
 mux_send_line reload > "$SB/send.out" 2>&1; rc=$?
-assert_eq 'plain extra-footers idle pane still accepts reload' "$rc" 0
-assert_eq 'plain extra-footers idle pane receives exactly the reload' "$(cat "$SB/typed")" 'pane run w1:pX reload'
+# Presence holds (the loop below), but nine footer rows put the composer box
+# past the detector's status window: a layout it cannot read refuses (I-970).
+assert_eq 'extra-footers pane: composer out of reach refuses reload' "$rc" 3
+assert_eq 'extra-footers pane: refusal names the composer' "$MUX_REFUSAL_REASON" composer-busy
+assert_eq 'extra-footers pane: nothing typed' "$(cat "$SB/typed")" ''
 sandbox_rm
 
 # The tag is twelve non-empty rows from the bottom, with blank lines and

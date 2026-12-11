@@ -40,6 +40,8 @@
 #   pm-nudge/<ws>.since     debounce marker: when the quiet condition first held
 #   pm-nudge/<ws>.seen      workers observed during the current quiet window
 #   pm-nudge/<ws>.cooldown  last time this workspace was actually nudged
+#   pm-nudge/<ws>.draft     draft back-off: the PM's composer held text at the send
+#   pm-nudge/deferred       workspaces the last run left for lack of budget; tried first
 
 set -u
 
@@ -79,6 +81,25 @@ _HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # here because this is the last point before the characters reach a live pane.
 : "${PM_NUDGE_MAX_CHARS:=240}"
 : "${PM_NUDGE_COMPOSE_TIMEOUT:=30}"
+# The run's time budget. The service unit kills the run at TimeoutStartSec=180
+# (pm-nudge-install.sh), and a kill between the staged text and its Enter would
+# leave the nudge staged in the PM's composer. One send costs the composer call
+# (up to its timeout), the send guard's quiet window and settle (mux-lib.sh,
+# 30 s + 1 s), and slack for herdr's own calls. A workspace's send starts only
+# while a whole send still fits in the budget; the rest are logged DEFER budget,
+# record no cooldown, and are nudged by the next run. Keep the budget under
+# TimeoutStartSec with room for the classification before the first send.
+: "${PM_NUDGE_BUDGET:=150}"
+: "${PM_NUDGE_SEND_SLACK:=15}"
+# A send refused because the PM's composer holds a draft (or a key just
+# arrived) has spent the composer call for nothing. Retried on every run, that
+# workspace would spend it first again each time, and with the run budget the
+# workspaces after it in the order would never get a send. So the refusal
+# records a draft back-off (pm-nudge/<ws>.draft, judged by mtime like the
+# cooldown); while it is fresh the run skips the workspace before any model
+# call. It is not the cooldown: nothing was sent. 300 s skips the next run of
+# the 5 min timer.
+: "${PM_NUDGE_DRAFT_BACKOFF:=300}"
 # fleet-digest.json is a nice-to-have extra fact source that does not exist on
 # every machine, so it is read opportunistically and never gates anything.
 : "${PM_NUDGE_DIGEST:=$STATE/fleet-digest.json}"
@@ -167,6 +188,36 @@ fi
 printf '%s\n' "$$" > "$LOCK/pid"
 trap 'rm -rf "$LOCK" 2>/dev/null' EXIT INT TERM
 
+# The draft back-off spaces this tool's composer-busy refusals of one pane a
+# back-off plus a timer tick apart. mux-lib starts its long-wait count again
+# after a gap of MUX_DEFER_GAP_S, so widen the gap by the back-off, or the
+# seat would never get its one notice.
+MUX_DEFER_GAP_S=$(( ${MUX_DEFER_GAP_S:-420} + PM_NUDGE_DRAFT_BACKOFF ))
+
+# Workspaces the last run logged DEFER budget go to the front of this run's
+# order, in the order that run met them; the rest follow sorted. Read under the
+# run lock. A list that is absent, unreadable or malformed gives the plain
+# sorted order: it only reorders, so it can never drop a workspace.
+DEFERRED_F="$NSTATE/deferred"
+FRONT=$(grep -E '^[A-Za-z0-9._-]+$' "$DEFERRED_F" 2>/dev/null |
+  jq -R -s -c 'split("\n") | map(select(length > 0))' 2>/dev/null)
+printf '%s' "$FRONT" | jq -e 'type == "array"' >/dev/null 2>&1 || FRONT='[]'
+DEFERRED_NOW=()
+
+# The budget runs on mux-lib's clock (MUX_CLOCK is the test seam).
+T0=$(_mux_now)
+STAGE_COST=$(( ${MUX_QUIET_S:-30} + ${MUX_STAGE_SETTLE_S:-1} + PM_NUDGE_SEND_SLACK ))
+SEND_COST=$(( PM_NUDGE_COMPOSE_TIMEOUT + STAGE_COST ))
+# 0 when $1 seconds still fit in the run's budget; else logs DEFER budget for
+# workspace $2 at step $3.
+budget_fits(){
+  local left=$(( PM_NUDGE_BUDGET - ($(_mux_now) - T0) ))
+  [ "$left" -ge "$1" ] && return 0
+  log "$2" "DEFER budget: ${left}s left of the run's ${PM_NUDGE_BUDGET}s, $3 needs ${1}s; nothing staged, first in the next run"
+  DEFERRED_NOW+=("$2")
+  return 1
+}
+
 now=$(date +%s)
 mtime(){ date -r "$1" +%s 2>/dev/null || echo 0; }
 fresh(){ [ -f "$1" ] && [ "$(( now - $(mtime "$1") ))" -le "$2" ]; }
@@ -193,7 +244,7 @@ printf '%s' "$WSJSON" | jq -e '.result.workspaces' >/dev/null 2>&1 || {
 # waiting for it is one more timer tick, while the cost of typing over it is
 # real.
 CLASS=$(jq -n -c \
-  --argjson ws "$WSJSON" --argjson pn "$PANEJSON" \
+  --argjson ws "$WSJSON" --argjson pn "$PANEJSON" --argjson front "$FRONT" \
   --arg pmre "$PM_NUDGE_PM_RE" --arg workre "$PM_NUDGE_WORKER_RE" '
   (($ws.result.workspaces // []) | map({key: .workspace_id, value: (.label // "")}) | from_entries) as $wslabel
   | ($pn.result.panes // [])
@@ -231,7 +282,7 @@ CLASS=$(jq -n -c \
                                  | map({pane_id, status}))
         }
     )
-  | sort_by(.ws)[]
+  | sort_by([((.ws as $w | $front | index($w)) // 1e9), .ws])[]
 ') || { log "-" "ERROR classification jq failed"; exit 0; }
 
 # --- fleet digest (optional, never blocking) ---------------------------------
@@ -289,6 +340,12 @@ compose(){ # $1 = facts JSON, $2 = ws (for the log) -> prints text, or fails
           "$PM_NUDGE_PY" $PM_NUDGE_PY_ARGS "$PM_NUDGE_COMPOSER" 2>>"$LOG") || return 1
   [ -n "$(printf '%s' "$out" | tr -d '[:space:]')" ] || return 1
   printf '%s' "$out"
+}
+
+# A new back-off: its first skip is logged again.
+draft_backoff(){ # $1 = draft back-off file
+  rm -f "$1.noted" 2>/dev/null
+  : > "$1" 2>/dev/null || log "$ws" "ERROR cannot record the draft back-off in $1"
 }
 
 # --- per-workspace decision --------------------------------------------------
@@ -381,6 +438,18 @@ while IFS= read -r rec; do
     continue
   fi
 
+  # -- draft back-off: the last try met a draft; no model call while fresh ----
+  draft_f="$NSTATE/$ws.draft"
+  if fresh "$draft_f" "$PM_NUDGE_DRAFT_BACKOFF"; then
+    age=$(( now - $(mtime "$draft_f") ))
+    report_rows+=("$ws|$ws_label|$pm_pane|$pm_status|BACKOFF: composer held a draft ${age}s ago (< ${PM_NUDGE_DRAFT_BACKOFF}s)")
+    if [ "$MODE" != dry ] && [ ! -f "$draft_f.noted" ]; then
+      log "$ws" "SKIP draft back-off: $pm_pane composer held a draft ${age}s ago; retry after ${PM_NUDGE_DRAFT_BACKOFF}s"
+      : > "$draft_f.noted"
+    fi
+    continue
+  fi
+
   # -- ELIGIBLE ---------------------------------------------------------------
   # The vacuous case is deliberate: a campaign workspace with a PM pane and zero
   # workers satisfies "every worker is idle/done/gone" trivially, because the
@@ -436,6 +505,7 @@ while IFS= read -r rec; do
     continue
   fi
   log "$ws" "ELIGIBLE $reason [mode=$MODE]"
+  budget_fits "$SEND_COST" "$ws" "one send" || continue
 
   # -- re-confirm against live herdr, not the cycle-opening snapshot ----------
   live=$(pane_status_now "$pm_pane")
@@ -482,10 +552,17 @@ while IFS= read -r rec; do
   fi
   [ -n "$text" ] || { text=$(sanitize "$WS_BASELINE"); src=baseline; }
   log "$ws" "TEXT ($src) $text"
+  # The composer is bounded by its timeout; check again in case it was not.
+  budget_fits "$STAGE_COST" "$ws" "the stage and Enter" || continue
 
   MUX=herdr PANE="$pm_pane" mux_stage_text "$text"; rc=$?
   if [ "$rc" = "$MUX_REFUSED" ]; then
-    log "$ws" "DEFER awaiting-human: $pm_pane opened a question/prompt before staging; nothing staged"
+    if [ "${MUX_REFUSAL_REASON:-dialog}" = composer-busy ]; then
+      log "$ws" "DEFER composer-busy: $pm_pane has text in its composer or a key just arrived; nothing staged, draft back-off ${PM_NUDGE_DRAFT_BACKOFF}s"
+      draft_backoff "$draft_f"
+    else
+      log "$ws" "DEFER awaiting-human: $pm_pane opened a question/prompt before staging; nothing staged"
+    fi
     continue
   elif [ "$rc" != 0 ]; then
     log "$ws" "ERROR send-text failed for $pm_pane; nothing staged, no cooldown recorded"
@@ -498,7 +575,12 @@ while IFS= read -r rec; do
     if [ "$rc" = 0 ]; then
       log "$ws" "SENT Enter to $pm_pane"
     elif [ "$rc" = "$MUX_REFUSED" ]; then
-      log "$ws" "DEFER awaiting-human: $pm_pane opened a question/prompt after staging; text staged, Enter withheld"
+      if [ "${MUX_REFUSAL_REASON:-dialog}" = composer-busy ]; then
+        log "$ws" "DEFER composer-busy: $pm_pane composer changed after staging; text staged, Enter withheld, draft back-off ${PM_NUDGE_DRAFT_BACKOFF}s"
+        draft_backoff "$draft_f"
+      else
+        log "$ws" "DEFER awaiting-human: $pm_pane opened a question/prompt after staging; text staged, Enter withheld"
+      fi
       continue
     else
       log "$ws" "ERROR send-keys Enter failed for $pm_pane; text remains staged"
@@ -510,7 +592,22 @@ while IFS= read -r rec; do
   # leaves text staged. A safety refusal above is a deferral and retries without
   # consuming the cooldown.
   : > "$cool_f"
+  rm -f "$draft_f" "$draft_f.noted" 2>/dev/null
 done <<< "$CLASS"
+
+# The deferred list is this run's alone: a workspace not deferred now loses its
+# place at the front. A dry run defers nothing and leaves the list as it is.
+if [ "$MODE" != dry ]; then
+  if [ "${#DEFERRED_NOW[@]}" -gt 0 ]; then
+    if ! { printf '%s\n' "${DEFERRED_NOW[@]}" > "$DEFERRED_F.tmp.$$" &&
+           mv -fT "$DEFERRED_F.tmp.$$" "$DEFERRED_F"; } 2>/dev/null; then
+      rm -f "$DEFERRED_F.tmp.$$" 2>/dev/null
+      log "-" "ERROR cannot write $DEFERRED_F; the next run uses the sorted order"
+    fi
+  else
+    rm -f "$DEFERRED_F" 2>/dev/null
+  fi
+fi
 
 if [ "$REPORT" = 1 ]; then
   printf '%-4s %-10s %-9s %-8s %s\n' WS LABEL PM-PANE PM-ST VERDICT

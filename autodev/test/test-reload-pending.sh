@@ -95,10 +95,17 @@ case "${1:-}" in
   list-panes) printf '%%7\n' ;;
   capture-pane)
     n=$(( $(cat "$SB/tmux-reads" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$SB/tmux-reads"
-    if [ -f "$SB/tmux-later.txt" ] && [ "$n" -ge "$(cat "$SB/tmux-later-from")" ]; then
+    # tmux-later.txt replaces the screen from read <tmux-later-from> on, or
+    # (with tmux-later-on-stage) as soon as a literal has been staged.
+    if [ -f "$SB/tmux-later.txt" ] &&
+       { { [ -f "$SB/tmux-later-on-stage" ] && [ -s "$SB/tmux-input.txt" ]; } ||
+         { [ -f "$SB/tmux-later-from" ] && [ "$n" -ge "$(cat "$SB/tmux-later-from")" ]; }; }; then
       cat "$SB/tmux-later.txt"
     else
-      cat "$SB/tmux-screen.txt"
+      # Staged input shows in the composer, as Claude Code draws it.
+      INPUT=$(cat "$SB/tmux-input.txt" 2>/dev/null) awk '
+        /^❯[[:space:]]*$/ && ENVIRON["INPUT"] != "" { print "❯ " ENVIRON["INPUT"]; next }
+        { print }' "$SB/tmux-screen.txt"
     fi ;;
   send-keys)
     if [ "${4:-}" = -l ]; then
@@ -115,7 +122,7 @@ case "${1:-}" in
       fi
       : > "$SB/tmux-input.txt"
     fi ;;
-  display-message) : ;;
+  display-message) case "$*" in *pane_in_mode*) echo 0 ;; esac ;;
   *) echo "fake tmux: unhandled [$*]" >&2; exit 64 ;;
 esac
 STUB
@@ -402,7 +409,7 @@ enable_tmux
 seed_reload
 cp "$FX/idle-prompt.txt" "$SB/tmux-screen.txt"
 cp "$FX/single-select.txt" "$SB/tmux-later.txt"
-printf '3\n' > "$SB/tmux-later-from"
+printf '2\n' > "$SB/tmux-later-from"   # read 1: the busy gate; read 2: the send guard
 bash "$BIN/auto-handoff-watch.sh" "$SID" >"$SB/watch-unstaged.out" 2>&1
 assert_no_file "pre-staging refusal clears the tmux attempt lock" "$STATE/$SID.reload-attempt"
 assert_file "pre-staging refusal retains the pending reload" "$STATE/$SID.reload-pending"
@@ -435,7 +442,7 @@ enable_tmux
 seed_reload
 cp "$FX/idle-prompt.txt" "$SB/tmux-screen.txt"
 cp "$FX/single-select.txt" "$SB/tmux-later.txt"
-printf '4\n' > "$SB/tmux-later-from"
+: > "$SB/tmux-later-on-stage"   # the dialog opens once the literal is staged
 bash "$BIN/auto-handoff-watch.sh" "$SID" >"$SB/watch.out" 2>&1
 assert_eq "tmux refusal records possibly staged input" \
   "$(cat "$STATE/$SID.reload-attempt" 2>/dev/null)" staged
