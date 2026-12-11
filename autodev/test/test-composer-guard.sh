@@ -298,6 +298,28 @@ assert_eq "tmux: nothing typed" "$(typed)" ""
 sandbox_rm
 unset MUX_CLOCK MUX_SENDER
 
+echo "== G9: a multiline draft that reads like a footer row is still a draft =="
+# The draft's first line is empty and its second reads "50% context left", just
+# above the real footer. Unchanged across the wait, it must still refuse.
+for case in "codex codex-draft-footer" "codex codex-old-footer-draft" \
+            "claude composer-draft-footer" "any codex-draft-footer" "any composer-draft-footer"; do
+  set -- $case
+  setup "$1"; screen "$2"
+  out=$(send herdr mux_send_line /handoff)
+  assert_eq "$1/$2: the draft refuses /handoff" "${out%% *}" 3
+  assert_contains "$1/$2: the refusal names the composer" "$out" composer-busy
+  assert_eq "$1/$2: nothing typed" "$(typed)" ""
+  sandbox_rm
+done
+# The same footers under an empty composer still read as clear.
+for case in "codex codex-idle" "codex codex-old-footer" "codex codex-idle-notice"; do
+  set -- $case
+  setup "$1"; screen "$2"
+  out=$(send herdr mux_send_line /handoff)
+  assert_eq "$1/$2: an empty composer over this footer sends" "${out%% *}" 0
+  sandbox_rm
+done
+
 echo "== V3: with the composer check removed, G1 and G4 fail =="
 # Prove the gates catch the defect: patch the guard out of a sandbox copy and
 # watch the same screens get typed at.

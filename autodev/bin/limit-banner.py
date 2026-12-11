@@ -87,8 +87,21 @@ TITLED_RULE = re.compile(r"^\s*─{3,}.*─\s*$")
 # placeholder, which plain text cannot tell from typed text, so only the
 # placeholders listed here read as empty; any other text refuses.
 CODEX_PROMPT = re.compile(r"^\s*›(\s|$)")
-CODEX_STATUS = re.compile(
-    r"[?←] for (shortcuts|agents)|\d+% context left|Context \d+% (used|left)")
+# Codex's footer has a fixed shape. Top to bottom, each row at most once:
+#   the model row   "model · path · Context 18% used · thread"
+#   the keys row    "← for agents · ? for shortcuts"
+#   the left piece  "50% context left", split off the keys row's right end
+# A row is given the highest role it matches; read bottom-up, each row's role
+# must rank above the one below it. So the footer is at most three rows, and a
+# row above the model row (or a second keys or left row) is composer text,
+# however much it reads like chrome: a draft whose second line is "50% context
+# left" stays a draft (I-970).
+CODEX_FOOTER = (
+    re.compile(r"\d+% context left"),
+    re.compile(r"[?←] for (shortcuts|agents)"),
+    re.compile(r"Context \d+% (used|left)"),
+)
+CODEX_STATUS = re.compile("|".join(r.pattern for r in CODEX_FOOTER))
 CODEX_PLACEHOLDERS = ("Ask Codex to do anything", "Ask a follow-up question")
 PROMPT = re.compile(r"^\s*❯(\s|$)")
 OPTION = re.compile(r"^\s*❯\s*\d+\.")
@@ -165,19 +178,25 @@ def composer_box(lines):
     return None
 
 
+def codex_footer_rank(row):
+    """The highest CODEX_FOOTER role `row` matches, or -1."""
+    return max((k for k, r in enumerate(CODEX_FOOTER) if r.search(row)), default=-1)
+
+
 def codex_composer(lines):
     """(prompt row index, first status row index) of Codex's live composer, or None."""
     # The lowest chrome row may have notices under it (a right-aligned
     # "⚠ 1 warning · f2 to view" splits off as its own row); the status block
-    # is the run of chrome rows ending there.
+    # is the footer read upward from there, bounded by CODEX_FOOTER's shape.
     n = len(lines)
     low = next((i for i in range(n - 1, max(-1, n - 1 - MAX_STATUS), -1)
                 if CODEX_STATUS.search(lines[i])), None)
     if low is None:
         return None
-    status = low
-    while status > 0 and CODEX_STATUS.search(lines[status - 1]):
+    status, rank = low, codex_footer_rank(lines[low])
+    while status > 0 and codex_footer_rank(lines[status - 1]) > rank:
         status -= 1
+        rank = codex_footer_rank(lines[status])
     for p in range(status - 1, max(-1, status - 1 - MAX_COMPOSER), -1):
         if CODEX_PROMPT.match(lines[p]):
             return p, status
