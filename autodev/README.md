@@ -552,8 +552,11 @@ its panes sit in `.../scm-pm2`, and the ticket label on `wH:p28` is what makes `
   goes, the session completes a turn, the banner leaves, or 2 h pass (then one lane notice,
   nothing typed). The PM-nudger's unit is killed at 180 s, so it starts a workspace's send only
   while a whole send (composer timeout + 31 s + slack) fits in its 150 s budget
-  (`PM_NUDGE_BUDGET`); the rest log `DEFER budget` and go on the next run. Tests:
-  `test/test-composer-guard.sh`, `test/test-limit-resume.sh`, `test/test-pm-nudge.sh`.
+  (`PM_NUDGE_BUDGET`); the rest log `DEFER budget` and go first in the next run's order
+  (`state/pm-nudge/deferred`). A workspace whose PM holds a draft costs one composer call, then
+  backs off for 300 s (`PM_NUDGE_DRAFT_BACKOFF`, `state/pm-nudge/<ws>.draft`): no model call and
+  no cooldown until it ends, so one seat's draft cannot keep the later campaigns from their nudge.
+  Tests: `test/test-composer-guard.sh`, `test/test-limit-resume.sh`, `test/test-pm-nudge.sh`.
 - `/compact` cannot be triggered by the model or a hook — only the user or the external
   watcher (via herdr or tmux). The host does not reliably auto-continue after `/compact`; the watcher's explicit
   continue-send (and the `SessionStart(compact)` hook) is what resumes.
