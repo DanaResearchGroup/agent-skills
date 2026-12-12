@@ -10,8 +10,10 @@
 #   - Every decision and action is logged to ~/agents/logs/auto-handoff.log
 #
 # Sequence when triggered (armed, idle): handoff skill -> wait idle -> /compact -> wait
-# compaction -> /rename <session name> (re-assert the display name, which compaction
-# can reset) -> "read <handoff> and continue execution".
+# compaction -> "read <handoff> and continue execution" at once -> (tmux only, after
+# that turn) /rename <session name> (re-assert the display name, which compaction can
+# reset). A pane that goes busy before /compact turns the cycle compact-only instead
+# of aborting it (I-1009).
 # A .compact-request marker triggers a COMPACT-ONLY variant: the handoff step is
 # skipped (a handoff is already written) and the cycle starts at /compact.
 # Triggers: context past its line (threshold-lib.sh: pct > 35, or a Persona
@@ -69,6 +71,10 @@ POLL=${AUTODEV_POLL:-3}                  # poll interval while waiting
 PRECHECK=${AUTODEV_PRECHECK:-45}         # max seconds to wait for an idle window before deferring
 WAIT_IDLE=${AUTODEV_WAIT_IDLE:-420}      # max seconds to wait for the /handoff turn to finish
 WAIT_COMPACT=${AUTODEV_WAIT_COMPACT:-300} # max seconds to wait for compaction to complete
+COMPACT_IDLE_WAIT=${AUTODEV_COMPACT_IDLE_WAIT:-60} # max seconds to wait for idle before /compact
+# The compaction stamp is polled this fast, so the reload line follows /compact
+# with no gap another sender's line could fill first (I-1009).
+COMPACT_POLL=${AUTODEV_COMPACT_POLL:-0.2}
 COOLDOWN=900        # suppress re-trigger after a cycle (success OR abort)
 HEARTBEAT_EVERY=600 # emit at most one HEARTBEAT log line per this many seconds
 # (requests never expire by age — see request-lib.sh for when one is stale)
@@ -87,12 +93,23 @@ prepare_reload_line(){
   fi
 }
 
+# <sid>.last-abort: "<epoch> <why>", the latest reason a cycle stopped short of
+# its compaction (an abort or a deferral). The sweep's overshoot alarm names it.
+# Removed when a cycle completes.
+note_last_abort(){ # $1 = why
+  local tmp="$STATE/$sid.last-abort.tmp.$$"
+  { printf '%s %s\n' "$(date +%s)" "$1" > "$tmp" && mv -f "$tmp" "$STATE/$sid.last-abort"; } 2>/dev/null ||
+    rm -f "$tmp" 2>/dev/null
+  return 0
+}
+
 # Abandon this cycle. Stamps the cooldown and bumps the consecutive-abort
 # counter that auto-handoff-sweep.sh reads to tell "retry it" from "this session
 # is wedged — stop typing at it and flag it". Cleared on a completed cycle.
 # Only real failures call this; a withdrawn request is not an abort.
 abort_cycle(){ # $1 = what failed
   local n=0
+  note_last_abort "$1"
   [ -f "$STATE/$sid.abort-count" ] && n=$(cat "$STATE/$sid.abort-count" 2>/dev/null || echo 0)
   case "$n" in ''|*[!0-9]*) n=0 ;; esac
   n=$(( n + 1 ))
@@ -550,8 +567,8 @@ clear_reload_attempt_if_consumed(){
     log "CLEAR tmux staged-input lock: newer idle turn consumed prior input"
   fi
 }
-refile_consumed_request(){
-  [ "$landed" = 0 ] && [ -n "${consumed:-}" ] || return 0
+refile_consumed_request(){ # [force]: re-file even after a send landed
+  { [ "$landed" = 0 ] || [ "${1:-}" = force ]; } && [ -n "${consumed:-}" ] || return 0
   # Never overwrite a request filed in the meantime; that one is newer.
   if [ ! -e "$consumed" ]; then
     rtmp="$consumed.refile.$$"
@@ -579,6 +596,19 @@ wait_pane_idle(){ # $1 timeout; 0 when idle (confirmed twice), 1 on timeout
   while [ "$(date +%s)" -lt "$deadline" ]; do
     if ! pane_busy; then sleep 1; pane_busy || return 0; fi
     sleep "$POLL"
+  done
+  return 1
+}
+# A compact-only cycle owes one keystroke and no turn of its own, so it needs no
+# idle window: it goes at the first idle or done reading. The composer guard at
+# the keystroke (a quiet window, then no turn started) and the awaiting-human
+# guard still hold. Two reads a second apart lost every idle moment to a lane
+# line that took it first (I-1009 scope addition).
+wait_first_idle(){ # $1 timeout; 0 at the first reading that is not busy, 1 on timeout
+  local deadline=$(( $(date +%s) + $1 ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    sleep "$POLL"
+    pane_busy || return 0
   done
   return 1
 }
@@ -650,6 +680,7 @@ cover_clear(){
 
 defer_awaiting(){ # $1 = where
   local guard=${MUX_REFUSAL_REASON:-dialog}
+  note_last_abort "$guard guard refused ($1)"
   cover_note "$guard"
   if [ "$post_compaction" = 1 ]; then
     if save_reload_pending; then
@@ -800,7 +831,9 @@ if [ "$DRY" = 0 ] && mux_awaiting_human; then defer_awaiting "pre-send"; fi
 
 # --- Pre-send idle gate: never inject into a busy session (it would queue). ---
 if [ "$DRY" = 0 ] && pane_busy; then
-  if ! wait_pane_idle "$PRECHECK"; then
+  if [ "$compact_only" = 1 ]; then wait_first_idle "$PRECHECK"; else wait_pane_idle "$PRECHECK"; fi
+  idle_rc=$?
+  if [ "$idle_rc" != 0 ]; then
     : > "$STATE/$sid.deferred" 2>/dev/null
     # Serialized by the cycle lock. Three consecutive failed idle windows hand
     # control back to the session's Stop hook instead of waiting forever.
@@ -809,6 +842,7 @@ if [ "$DRY" = 0 ] && pane_busy; then
     case "$busy_n" in ''|*[!0-9]*) busy_n=0 ;; esac
     busy_n=$(( busy_n < 3 ? busy_n + 1 : 3 ))
     printf '%s\n' "$busy_n" > "$STATE/$sid.busy-deferrals"
+    note_last_abort "busy pane at the pre-send idle gate"
     log "DEFER busy pane (agents/turn/queued input) pct=$pct — retry next idle turn"
     exit 0    # no cooldown: a genuine idle Stop will retry cleanly
   fi
@@ -849,6 +883,56 @@ elif [ "$reason" = compact-requested ]; then
   [ -f "$creq" ] && log "WARN could not remove compact-request $creq — may re-fire after cooldown"
 fi
 
+# 0 when this session's own handoff pointer was written at or after $1 and
+# names a file that exists: the handoff of the turn we drove has landed.
+handoff_written_since(){ # $1 = epoch
+  local per="$AUTODEV_HOME/handoffs/.latest.$sid" hf
+  [ -s "$per" ] && [ "$(date -r "$per" +%s 2>/dev/null || echo 0)" -ge "$1" ] || return 1
+  hf=$(head -n1 "$per" 2>/dev/null)
+  [ -n "$hf" ] && [ -f "$hf" ]
+}
+
+# A pane that went busy between the handoff turn and /compact (a message
+# started a new turn) is not a failed cycle (I-1009). The handoff is written, so
+# the cycle turns compact-only: a compact-request is kept or filed, and the next
+# idle Stop hook or sweep, whichever comes first, retries /compact until it
+# lands. No cooldown and no abort count: either one dropped the compaction for
+# 15 minutes and ~30k tokens, cycle after cycle.
+keep_compaction(){
+  local why="pane busy before /compact" tmp
+  note_last_abort "$why"
+  if [ "$DRY" = 1 ]; then
+    log "DRY $why: would keep the compaction as compact-only (no compact-request filed in dry-run); no cooldown stamped, no abort counted"
+    exit 0
+  fi
+  # A compact-only cycle puts back its own request with its original age.
+  refile_consumed_request
+  if request_valid "$STATE" "$AUTODEV_HOME/handoffs" "$sid" compact-request; then
+    : > "$STATE/$sid.deferred" 2>/dev/null
+    log "DEFER $why pct=$pct — compact-request kept; cycle is compact-only, retry at the next idle Stop or sweep (no cooldown, no abort counted)"
+    exit 0
+  fi
+  # File one only if this session's handoff pointer makes it valid; ln never
+  # replaces a request the session filed meanwhile.
+  tmp="$creq.keep.$$"
+  if : > "$tmp" 2>/dev/null &&
+     request_valid "$STATE" "$AUTODEV_HOME/handoffs" "$sid" compact-request "$tmp"; then
+    ln "$tmp" "$creq" 2>/dev/null
+    rm -f "$tmp" 2>/dev/null
+    if [ -f "$creq" ]; then
+      : > "$STATE/$sid.deferred" 2>/dev/null
+      log "DEFER $why pct=$pct — cycle turns compact-only (compact-request filed); retry at the next idle Stop or sweep (no cooldown, no abort counted)"
+      exit 0
+    fi
+  fi
+  rm -f "$tmp" 2>/dev/null
+  # No handoff of this session's own to compact onto: the full cycle retries.
+  # A consumed handoff-request is put back with its original age.
+  [ "$reason" = requested ] && refile_consumed_request force
+  log "DEFER $why pct=$pct — no handoff pointer for this session, so the full cycle retries at the next idle Stop or sweep (no cooldown, no abort counted)"
+  exit 0
+}
+
 # 1) handoff — skipped in compact-only mode (a handoff is already written).
 if [ "$compact_only" = 1 ]; then
   log "compact-only: skipping handoff (already written by session)"
@@ -864,6 +948,13 @@ else
   if [ "$DRY" = 0 ]; then
     if ! wait_turn_done "$t0" "$WAIT_IDLE"; then
       mux_awaiting_human && defer_awaiting "after /handoff"
+      # The handoff is written (this session's pointer is newer than our send)
+      # but the turn goes on: a /goal-style Stop check continued it. The pane is
+      # busy after the handoff turn, so the cycle keeps the compaction (I-1009).
+      if handoff_written_since "$t0"; then
+        log "handoff written, pane still busy after ${WAIT_IDLE}s (a continued turn)"
+        keep_compaction
+      fi
       abort_cycle "handoff did not complete within ${WAIT_IDLE}s"
     fi
     log "handoff turn completed"
@@ -893,10 +984,18 @@ else
   fi
 fi
 
-# 2) compact (only when idle)
-if [ "$DRY" = 0 ] && ! wait_pane_idle 60; then
-  mux_awaiting_human && defer_awaiting "before /compact"
-  abort_cycle "pane busy before /compact"
+# 2) compact (only when idle). The awaiting-human deferral comes first, as before.
+# A compact-only cycle has just read the pane idle at the pre-send gate and ran
+# no turn since: it does not read again, and the composer guard covers the gap.
+compact_busy=0
+if [ "$DRY" = 1 ]; then
+  pane_busy && compact_busy=1   # one read, no wait, so the log shows what armed would do
+elif [ "$compact_only" = 0 ]; then
+  wait_pane_idle "$COMPACT_IDLE_WAIT" || compact_busy=1
+fi
+if [ "$compact_busy" = 1 ]; then
+  [ "$DRY" = 0 ] && mux_awaiting_human && defer_awaiting "before /compact"
+  keep_compaction
 fi
 t1=$(date +%s)
 send "/compact"
@@ -924,7 +1023,7 @@ if [ "$DRY" = 0 ]; then
       cv=$(cat "$STATE/$sid.compacted" 2>/dev/null || echo 0)
       [ "${cv:-0}" -gt "$t1" ] 2>/dev/null && { ok=1; break; }
     fi
-    sleep "$POLL"
+    sleep "$COMPACT_POLL"
   done
   if [ "$ok" != 1 ]; then abort_cycle "/compact did not complete within ${WAIT_COMPACT}s"; fi
   log "compaction completed"
@@ -954,16 +1053,12 @@ if [ "$DRY" = 0 ]; then
   fi
 fi
 
-# 3) re-assert the session name (compaction can reset the display title), then continue.
-# Prepare the reload before any post-compaction send so a refusal of /rename also
-# leaves the required reload durable. Refresh again after rename before sending.
-prepare_reload_line
-post_compaction=1
-[ "$DRY" = 0 ] && wait_pane_idle 60
-if [ -n "$SESSION_NAME" ]; then
-  send "/rename $SESSION_NAME"
-  [ "$DRY" = 0 ] && { sleep 2; wait_pane_idle 30; }
-fi
+# 3) reload, directly. No idle wait and no other send between the compaction and
+# the reload line (I-1009): either one opened a window in which another
+# sender's line could start the first post-compaction turn. The send guard
+# (mux_send_line) still refuses a dialog or a person's typing; a refusal saves
+# the reload as reload-pending for the sweep to retry.
+#
 # Reload from THIS session's own pointer, and only from it.
 #
 # ~/agents/handoffs/.latest is a single machine-wide, last-writer-wins file. On a
@@ -974,17 +1069,28 @@ fi
 # ending whatever it was actually monitoring. A missing pointer must therefore
 # fail closed: no handoff is strictly better than another session's handoff.
 prepare_reload_line
-if [ "$reload_has_handoff" = 1 ]; then
-  send "$pending_reload_line"
-else
+post_compaction=1
+[ "$reload_has_handoff" = 1 ] ||
   log "WARN reloaded with no per-session pointer (.latest.$sid) — sent the fail-closed prompt"
-  send "$pending_reload_line"
-fi
+t2=$(date +%s)
+send "$pending_reload_line"
+post_compaction=0
 
-# 4) stamp cooldown and finish. (An explicit request was already consumed at
-#    TRIGGER, so nothing to clean up here.) A completed cycle clears the
-#    consecutive-abort counter and any stuck flag the sweeper raised.
+# 4) stamp cooldown. (An explicit request was already consumed at TRIGGER, so
+#    nothing to clean up here.) A completed cycle clears the consecutive-abort
+#    counter, the last abort reason and any stuck flag the sweeper raised.
 date +%s > "$cdf"
-rm -f "$STATE/$sid.abort-count" "$STATE/$sid.stuck" 2>/dev/null
+rm -f "$STATE/$sid.abort-count" "$STATE/$sid.stuck" "$STATE/$sid.last-abort" 2>/dev/null
+
+# 5) re-assert the session name (compaction can reset the display title) once the
+#    reload turn is over, so the rename never stands between /compact and the
+#    reload. tmux only: herdr gives no session name.
+if [ -n "$SESSION_NAME" ]; then
+  if [ "$DRY" = 1 ] || wait_turn_done "$t2" "$WAIT_IDLE"; then
+    send "/rename $SESSION_NAME"
+  else
+    log "SKIP /rename: the reload turn did not finish within ${WAIT_IDLE}s"
+  fi
+fi
 log "CYCLE COMPLETE ($reason, dry=$DRY)"
 exit 0

@@ -679,6 +679,227 @@ alert_deliver(){
   return 0
 }
 
+# --- episode alarms (I-1009): a compaction that does not land ---------------
+# Two alarms, one notice each per episode, through the stuck-seat alert's
+# route: one Slack line to the owner (alert_send_slack, the cc-comm channel)
+# and one session-lane line to the Method Persona (ALERT_LANE_TO). Each names
+# the last reason a cycle stopped short of its compaction (<sid>.last-abort,
+# written by the watcher) and the seat's tab.
+#   overshoot     a seat more than OVERSHOOT_TOKENS past its handoff line
+#                 (OVERSHOOT_TOKENS_1M on a 1M-context seat). The episode is the
+#                 seat's last compaction stamp (<sid>.compacted): it ends when
+#                 the seat compacts.
+#   compact-wait  a compact-request pending more than COMPACT_WAIT_ALERT
+#                 seconds. The episode is the request's mtime: the watcher's
+#                 re-file restores it, and compaction consumes the request.
+# <sid>.<kind>-alert records an episode: "episode=<key>", "slack=<state>",
+# "lane=<state>" (states as in alert-lib.sh); a failed send is retried on the
+# next tick, a sent one never again in that episode.
+OVERSHOOT_TOKENS=100000
+OVERSHOOT_TOKENS_1M=300000
+OVERSHOOT_WIN_1M=1000000
+OVERSHOOT_WIN_DEFAULT=200000   # a reading with no win= (older status line, Codex)
+# Only a reading this recent counts: the status line rewrites <sid>.ctx while
+# the seat works, and a closed seat's last reading stays on disk for good.
+OVERSHOOT_FRESH=3600
+COMPACT_WAIT_ALERT=1800
+episode_queue=()   # "<kind> <sid>"
+
+# overshoot_measure <sid>: 1 with no usable reading. Sets os_tok, os_win,
+# os_line_tok, os_limit and os_over (tokens past the line, may be negative).
+# The line is the one the watcher uses (threshold-lib.sh): the token line on a
+# Persona seat, else the percent line of the window.
+# shellcheck disable=SC2154  # ctx_* are set by autodev_ctx_over (threshold-lib.sh)
+overshoot_measure(){
+  local win tok line_tok rc
+  autodev_ctx_over "$STATE" "$1" gt; rc=$?
+  [ "$rc" = 2 ] && return 1
+  win=$ctx_win
+  case "$win" in ''|0|*[!0-9]*) win=$OVERSHOOT_WIN_DEFAULT ;; esac
+  tok=$ctx_tok
+  [ -n "$tok" ] || tok=$(awk -v p="$ctx_pct" -v w="$win" 'BEGIN{printf "%d", p * w / 100}')
+  if [ "$ctx_rule" = tokens ]; then
+    line_tok=$ctx_line
+  else
+    line_tok=$(awk -v p="$ctx_line" -v w="$win" 'BEGIN{printf "%d", p * w / 100}')
+  fi
+  case "$tok$line_tok" in ''|*[!0-9]*) return 1 ;; esac
+  os_limit=$OVERSHOOT_TOKENS
+  [ "$win" -ge "$OVERSHOOT_WIN_1M" ] && os_limit=$OVERSHOOT_TOKENS_1M
+  os_tok=$tok os_win=$win os_line_tok=$line_tok os_over=$(( tok - line_tok ))
+}
+
+# episode_key <kind> <sid>: the episode this alarm belongs to.
+episode_key(){
+  local c=0
+  case "$1" in
+    overshoot) [ -f "$STATE/$2.compacted" ] && c=$(head -n1 "$STATE/$2.compacted" 2>/dev/null) ;;
+    compact-wait) c=$(mtime "$STATE/$2.compact-request") ;;
+  esac
+  case "$c" in ''|*[!0-9]*) c=0 ;; esac
+  printf '%s\n' "$c"
+}
+
+episode_record_read(){ # $1 kind, $2 sid; sets ep_episode, ep_slack, ep_lane
+  local key val
+  ep_episode=""; ep_slack=""; ep_lane=""
+  [ -f "$STATE/$2.$1-alert" ] || return 0
+  while IFS='=' read -r key val; do
+    case "$key" in
+      episode) ep_episode=$val ;;
+      slack) ep_slack=$val ;;
+      lane) ep_lane=$val ;;
+    esac
+  done < "$STATE/$2.$1-alert"
+}
+episode_record_write(){ # $1 kind, $2 sid; writes ep_episode, ep_slack, ep_lane
+  local rec="$STATE/$2.$1-alert" tmp="$STATE/$2.$1-alert.tmp.$$"
+  { printf 'episode=%s\nslack=%s\nlane=%s\n' "$ep_episode" "$ep_slack" "$ep_lane" > "$tmp" &&
+    mv -f "$tmp" "$rec"; } 2>/dev/null && return 0
+  rm -f "$tmp" 2>/dev/null
+  log "$2" "$(episode_tag "$1")-SKIP cannot record $rec — no send until it can be recorded"
+  return 1
+}
+episode_tag(){ case "$1" in overshoot) echo OVERSHOOT ;; *) echo COMPACT-WAIT ;; esac; }
+
+# 0 when this episode's notice is not yet settled on both routes.
+episode_unsettled(){ # $1 kind, $2 sid
+  episode_record_read "$1" "$2"
+  [ "$ep_episode" = "$(episode_key "$1" "$2")" ] && alert_sent "$ep_slack" && alert_sent "$ep_lane" &&
+    return 1
+  return 0
+}
+
+# overshoot_due <sid>: 0 when the seat is past its line by more than its limit
+# on a fresh reading taken since its last compaction, the watcher is armed (a
+# dry run compacts nothing, so it alarms nothing), and this episode's notice is
+# not yet settled on both routes. File reads only.
+overshoot_due(){
+  [ -f "$STATE/auto-handoff.armed" ] || return 1
+  fresh "$STATE/$1.ctx" "$OVERSHOOT_FRESH" || return 1
+  # A reading from before the seat's last compaction is the old context.
+  [ "$STATE/$1.compacted" -nt "$STATE/$1.ctx" ] && return 1
+  overshoot_measure "$1" || return 1
+  [ "$os_over" -gt "$os_limit" ] || return 1
+  episode_unsettled overshoot "$1"
+}
+
+# compact_wait_due <sid>: 0 when the watcher is armed, the seat's
+# compact-request is valid (its handoff pointer stands, no compaction since)
+# and older than COMPACT_WAIT_ALERT, and this episode's notice is not yet
+# settled on both routes. File reads only.
+compact_wait_due(){
+  local rf="$STATE/$1.compact-request"
+  [ -f "$STATE/auto-handoff.armed" ] || return 1
+  [ -f "$rf" ] || return 1
+  [ "$STATE/$1.compacted" -nt "$rf" ] && return 1
+  request_valid "$STATE" "$AUTODEV_HOME/handoffs" "$1" compact-request || return 1
+  [ $(( $(date +%s) - $(mtime "$rf") )) -gt "$COMPACT_WAIT_ALERT" ] || return 1
+  episode_unsettled compact-wait "$1"
+}
+
+# The last reason a cycle stopped short, with its age.
+last_abort_why(){ # $1 sid
+  local line at why="none recorded"
+  if [ -f "$STATE/$1.last-abort" ]; then
+    line=$(head -n1 "$STATE/$1.last-abort" 2>/dev/null | tr -d '\000-\037\177' | cut -c1-200)
+    at=${line%% *}
+    case "$at" in
+      ''|*[!0-9]*) [ -n "$line" ] && why=$line ;;
+      *) why="${line#* } ($(( (now - at) / 60 )) min ago)" ;;
+    esac
+  fi
+  printf '%s' "$why"
+}
+
+# Where a person types /compact: the seat's tab, else its session.
+compact_where(){ # $1 label (from alert_seat_label), $2 sid
+  case "$1" in
+    "'"*) printf 'in tab %s' "$1" ;;
+    *) printf 'in the pane of session %s' "${2:0:8}" ;;
+  esac
+}
+
+_episode_alert_locked(){ # $1 kind, $2 sid; caller holds <sid>.page.lock
+  local kind=$1 sid=$2 tag ep why label text mid rc age
+  tag=$(episode_tag "$kind")
+  # Re-check under the lock: the seat may have compacted, or another sweep may
+  # have sent this episode's notice, while this one waited.
+  case "$kind" in
+    overshoot) overshoot_due "$sid" || return 0 ;;
+    compact-wait) compact_wait_due "$sid" || return 0 ;;
+    *) return 0 ;;
+  esac
+  ep=$(episode_key "$kind" "$sid")
+  if [ "$ep_episode" != "$ep" ]; then ep_episode=$ep; ep_slack=""; ep_lane=""; fi
+  why=$(last_abort_why "$sid")
+  label=$(alert_seat_label "$sid")
+  case "$kind" in
+    overshoot)
+      text="seat $label is $(( os_over / 1000 ))k tokens past its handoff line (context ${os_tok} of ${os_win} tokens, line ${os_line_tok}) and has not compacted. Last abort reason: $why. The watcher keeps retrying /compact; if it cannot land, a person must type /compact $(compact_where "$label" "$sid")." ;;
+    compact-wait)
+      age=$(( ($(date +%s) - ep) / 60 ))
+      text="seat $label has had a /compact pending for $age min (its handoff is written) and it has not landed. Last abort reason: $why. The watcher keeps retrying; if it cannot land, type /compact $(compact_where "$label" "$sid")." ;;
+  esac
+  # Record the episode before sending: a send whose record cannot be kept would
+  # repeat on every tick.
+  episode_record_write "$kind" "$sid" || return 0
+  if ! alert_sent "$ep_slack"; then
+    alert_send_slack "⚠️ *$(hostname 2>/dev/null || echo unknown-host)* — \`autodev\` $text"; rc=$?
+    case "$rc" in
+      0)  ep_slack="sent $now"; log "$sid" "$tag slack sent: $text" ;;
+      78) ep_slack="unposted $now no-channel"; log "$sid" "$tag slack not posted: no channel (in the unposted log)"
+          alert_no_channel_notice "$sid" ;;
+      *)  ep_slack="failed $now $(alert_why "$alert_out" "$rc")"
+          log "$sid" "$tag slack failed: ${ep_slack#failed "$now" } — retry next tick" ;;
+    esac
+    episode_record_write "$kind" "$sid" || return 0
+  fi
+  if ! alert_sent "$ep_lane"; then
+    # One id per episode: a retry after a timeout resumes the same message.
+    mid="m-$(printf '%s:%s:%s' "$sid" "$kind" "$ep" | sha256sum | cut -c1-12)"
+    alert_send_lane "autodev: $text" "$mid"; rc=$?
+    if [ "$rc" = 0 ]; then
+      ep_lane="sent $now $mid"; log "$sid" "$tag lane sent to $ALERT_LANE_TO ($mid)"
+    else
+      ep_lane="failed $now $(alert_why "$alert_out" "$rc")"
+      log "$sid" "$tag lane failed: ${ep_lane#failed "$now" } — retry next tick"
+    fi
+    episode_record_write "$kind" "$sid" || return 0
+  fi
+}
+
+episode_alert(){ # $1 kind, $2 sid
+  local kind=$1 sid=$2 tag
+  tag=$(episode_tag "$kind")
+  mux_init "$sid" || true   # for the seat's tab label only
+  if [ -n "${AUTODEV_NO_FLOCK:-}" ] || ! command -v flock >/dev/null 2>&1; then
+    _episode_alert_locked "$kind" "$sid"; return 0
+  fi
+  (
+    if ! flock -n 9; then
+      log "$sid" "$tag waiting for the page lock"
+      flock -w "${AUTODEV_ALERT_LOCK_WAIT:-10}" 9 || { log "$sid" "$tag page lock busy — retry next tick"; exit 0; }
+    fi
+    _episode_alert_locked "$kind" "$sid"
+  ) 9>"$STATE/$sid.page.lock"
+}
+
+# episode_deliver: the queued notices, after the loop, inside the alert budget.
+episode_deliver(){
+  local item kind sid start=$SECONDS
+  for item in "${episode_queue[@]}"; do
+    kind=${item%% *} sid=${item#* }
+    if [ $(( SECONDS - start )) -ge "$ALERT_BUDGET" ]; then
+      log "$sid" "$(episode_tag "$kind")-SKIP the sweep's alert budget (${ALERT_BUDGET}s) is spent — retry next tick"
+      continue
+    fi
+    now=$(date +%s)
+    episode_alert "$kind" "$sid"
+  done
+  return 0
+}
+
 # clear_presence_flag <sid>: a "screen presence unproved" flag clears on
 # evidence at each sweep pass, not only at the next send (mux-lib.sh's
 # mux_presence_flag_recheck, the same tests the send boundary runs).
@@ -728,9 +949,9 @@ _limit_wait_screen_check_locked(){ # $1 sid; caller holds the resume lock
 # sweep stops re-checking (and re-flagging) a pane that is gone. Its context
 # reading stays; a session that comes back registers its pane again from its
 # status line.
-REAP_KINDS="compact-request handoff-request reload-pending reload-attempt unreachable unreachable-screen covered covered-alert limit-wait stuck deferred spared busy-since paged busy-deferrals fallback-request herdr-pane herdr-socket tmux-pane herdr-tab"
+REAP_KINDS="compact-request handoff-request reload-pending reload-attempt unreachable unreachable-screen covered covered-alert limit-wait stuck deferred spared busy-since paged busy-deferrals fallback-request herdr-pane herdr-socket tmux-pane herdr-tab last-abort overshoot-alert compact-wait-alert"
 # Per-session files the sweep itself (re)writes: never evidence of the session.
-SWEEP_WRITES="covered covered-alert busy-since stuck"
+SWEEP_WRITES="covered covered-alert busy-since stuck overshoot-alert compact-wait-alert"
 PANES_JSON=""
 # A binding on a named herdr server (a seat), judged by that server's own
 # listing (mux_init selects it): 0 live, 1 proved absent, 2 unknown.
@@ -996,6 +1217,12 @@ for pf in "$STATE"/*.herdr-pane "$STATE"/*.tmux-pane; do
     continue
   fi
 
+  # A seat far past its line, or one whose /compact has waited too long, gets
+  # its one notice per episode whatever holds it back below (cooldown, a cycle
+  # in flight, a stuck flag, an unreachable pane).
+  overshoot_due "$sid" && episode_queue+=("overshoot $sid")
+  compact_wait_due "$sid" && episode_queue+=("compact-wait $sid")
+
   # A reload is independent of context percentage and may outlive cooldown.
   # Retire it before paging/retrying if the session moved on or wrote a newer
   # handoff; the watcher repeats this check under the cycle lock.
@@ -1247,6 +1474,7 @@ for pf in "$STATE"/*.herdr-pane "$STATE"/*.tmux-pane; do
 done
 
 alert_deliver
+episode_deliver
 clear_dead_owner_flags
 reap_dead_sessions
 sweep_summary

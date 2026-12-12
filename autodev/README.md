@@ -5,9 +5,10 @@ review at every milestone → verify → checkpoint) and ships the **automation 
 keeps such a run alive across the two things that normally kill it:
 
 - **auto-handoff watcher** — past a context threshold, at an idle turn boundary, drives
-  handoff → `/compact` → `/rename` → "read the handoff and continue" by sending keys to the
-  session's pane (herdr or tmux). A session can also **voluntarily** request this below the
-  threshold via `request-handoff.sh` (see below) — e.g. to hand off *before* opening a heavy phase.
+  handoff → `/compact` → "read the handoff and continue" (then, on tmux, `/rename` once that turn
+  ends) by sending keys to the session's pane (herdr or tmux). A session can also
+  **voluntarily** request this below the threshold via `request-handoff.sh` (see below) — e.g. to
+  hand off *before* opening a heavy phase.
   Claude background sessions without a reachable, owned pane use an in-session Stop-hook
   fallback; see [handoff reachability](reference/handoff-reach.md) for ownership, recovery,
   and the one-shot human `/compact` notice after a request is filed.
@@ -58,6 +59,8 @@ autodev/
     test-handoff-gate.sh       # PreToolUse gate: deny/allow-list, continue:false escalation, bypass, fail-open, unreachable stand-down + AskUserQuestion notice (tool call or Stop) and its Stop repeat; a Persona seat gets no menu order for any reason
     test-request-expiry.sh     # requests never expire by age; stale only when satisfied
     test-stuck-page.sh         # one page per request pending 30 min with only DEFERs
+    test-compact-kept.sh       # busy before /compact turns the cycle compact-only; one idle reading sends it
+    test-overshoot-alarm.sh    # one notice per episode: 100k (1M: 300k) past the line, or /compact owed 30 min
     test-covered-seat.sh       # a covered seat past its line: marker kept, nothing typed, one Slack + lane line per episode after 10 min; a Persona seat's lost pane; cleared screen, delivery after the watchers, parallel and time bounds, skipped seats first; no Slack channel: logged unposted, not retried, one notice a day
     test-abort-recovery.sh     # aborts are counted, retried, then surfaced as STUCK
     test-install-sweeper.sh    # the generated systemd unit (incl. the KillMode=process guard)
@@ -78,6 +81,35 @@ re-invokes the watcher for any session that still looks like it needs a cycle. I
 nothing itself — the watcher re-applies every gate. After `MAX_ABORTS` consecutive aborted
 cycles it stops retrying and raises `<sid>.stuck`, which the status line shows as
 **⚠ AUTO-HANDOFF STUCK**, so a wedged session cannot keep looking healthy.
+
+**The compaction is kept until it lands (I-1009).** A pane that goes busy between the handoff
+turn and `/compact` (a message started a new turn) is not an abort: the handoff is written, so
+the cycle turns compact-only. The watcher keeps or files `<sid>.compact-request` and exits with
+no cooldown and no abort count; the next idle Stop or sweep, whichever comes first, retries
+`/compact`. With no handoff pointer of the session's own, the full cycle retries instead. A
+handoff turn that a `/goal`-style Stop check continues past `AUTODEV_WAIT_IDLE` is the same case
+once the session's pointer is newer than the `/handoff` send. An open question in the pane still
+defers as awaiting-human. A compact-only cycle needs no idle window: it sends `/compact` at the
+first `idle` or `done` reading (polling a busy pane up to `AUTODEV_PRECHECK`), guarded only by
+the awaiting-human check and the composer guard at the keystroke. A full cycle still confirms
+idle twice. After the compaction lands, the reload line goes at once: no idle wait and no
+`/rename` stands between them. `<sid>.last-abort` holds the latest reason a cycle stopped short
+of its compaction.
+
+**Overshoot and compact-wait alarms.** A seat more than 100,000 tokens past its handoff line
+(300,000 on a 1M-context seat), on a reading under an hour old with the watcher armed, gets one
+notice per episode through the stuck-seat alert's route: one Slack line to the owner (cc-comm)
+and one session-lane line to `persona:method`. So does a seat whose valid `<sid>.compact-request`
+has waited more than 30 minutes. Both name the last abort reason and the tab to type `/compact`
+in. The overshoot episode is keyed by `<sid>.compacted`, so it ends when the seat compacts; the
+compact-wait episode by the request's mtime, which the watcher's re-file keeps and the
+compaction consumes. `<sid>.overshoot-alert` and `<sid>.compact-wait-alert` record what was sent,
+and a failed send is retried on the next sweep.
+
+**The decline reason.** When the Stop hook tells a seat to type `/compact` or to run `/handoff`
+itself ("Auto-handoff cannot drive this session"), the block reason says why (the pane is
+unreachable and the flag's reason, its screen presence is unproved, or it was busy at three idle
+checks in a row), and a `FALLBACK` line in `auto-handoff.log` records it.
 
 At the start of each sweep, the sweeper resolves herdr from `MUX_HERDR`, then `PATH`, then
 `$HOME/.local/bin/herdr`. When one resolves, it runs `pane list` once and atomically publishes
@@ -177,7 +209,11 @@ withheld record shows its counts only.
 - `threshold-lib.sh`: the handoff line for the watcher, the sweep and the Stop hook —
   `AUTODEV_PCT_LINE=35`, and `AUTODEV_PERSONA_TOKENS=200000` for a Persona seat (working folder
   under `~/Persona/<name>/`; `compact_at_tokens` in its `PI/model.toml` overrides).
-- `auto-handoff-watch.sh`: `COOLDOWN=900`, `WAIT_IDLE/WAIT_COMPACT`, `SETTLE`.
+- `auto-handoff-watch.sh`: `COOLDOWN=900`, `WAIT_IDLE/WAIT_COMPACT`, `SETTLE`,
+  `COMPACT_IDLE_WAIT=60` (idle wait before `/compact`), `COMPACT_POLL=0.2` (compaction stamp poll).
+- `auto-handoff-sweep.sh`: `OVERSHOOT_TOKENS=100000`, `OVERSHOOT_TOKENS_1M=300000`,
+  `OVERSHOOT_FRESH=3600` (the overshoot alarm), `COMPACT_WAIT_ALERT=1800` (the compact-wait
+  alarm).
 - `session-resume-watch.sh`: `BUFFER_MIN=4` (minutes past reset), `WAKE`, `MAX_WAIT`.
 - `auto-handoff-watch.sh`: `REQUEST_MAX_AGE=3600` — TTL for a `handoff-request` / `compact-request` marker.
 - `cache-warm-watch.sh` (env, not constants): `CC_CACHE_TTL=300` (the prompt-cache window),

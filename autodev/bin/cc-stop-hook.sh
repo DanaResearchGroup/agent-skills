@@ -49,6 +49,12 @@ gate_stop() {
   gate_rc=$?
 }
 
+# One line in the handoff log, the watcher's format.
+fallback_log(){
+  mkdir -p "$AUTODEV_HOME/logs" 2>/dev/null
+  printf '%s [%s] %s\n' "$(date +'%Y.%m.%d %H.%M.%S')" "$sid" "$1" >> "$AUTODEV_HOME/logs/auto-handoff.log"
+}
+
 stop_fallback() (
   [ -f "$STATE/auto-handoff.armed" ] || return 1
   [ -f "$STATE/disable-auto-compact" ] && return 1
@@ -68,7 +74,14 @@ stop_fallback() (
     rm -f "$STATE/$sid.busy-deferrals" 2>/dev/null
     return 1
   }
-  mux_session_reachable "$sid" || failed=1
+  # why: the reason the watcher cannot drive this session, logged and put in
+  # the block reason, so the seat knows why it is told to type /compact (I-1009).
+  local why="" ureason=""
+  if ! mux_session_reachable "$sid"; then
+    failed=1
+    ureason=$(head -n1 "$STATE/$sid.unreachable" 2>/dev/null | tr -d '\000-\037\177' | cut -c1-160)
+    why="pane unreachable (${ureason:-${MUX_UNREACHABLE_KIND:-unknown}})"
+  fi
   # A "screen presence unproved" flag is not trusted as it stands: re-check the
   # screen now (a clear, live composer drops it). One still standing counts as
   # a failure only while it is younger than one sweep interval, and then only
@@ -83,6 +96,7 @@ stop_fallback() (
        [ $(( $(date +%s) - $(date -r "$STATE/$sid.unreachable" +%s 2>/dev/null || echo 0) )) -lt "${AUTODEV_SWEEP_INTERVAL:-180}" ]; then
       [ "$failed" = 1 ] || presence_only=1
       failed=1
+      [ -n "$why" ] || why="screen presence unproved (its composer is not proved on screen)"
     fi
   fi
   if [ -f "$STATE/$sid.busy-deferrals" ] &&
@@ -91,6 +105,9 @@ stop_fallback() (
   fi
   case "$busy_n" in ''|*[!0-9]*) busy_n=0 ;; esac
   [ "$failed" = 1 ] || [ "$busy_n" -ge 3 ] || return 1
+  if [ "$busy_n" -ge 3 ]; then
+    why="${why:+$why; }the pane was busy at $busy_n idle checks in a row"
+  fi
 
   # Once a request exists, repeating /handoff would feed the pending-request
   # tool gate and /goal loop. One human instruction per request, independent of
@@ -122,7 +139,9 @@ stop_fallback() (
     # disappearing must not re-arm the notice for an already reported marker.
     { [ ! -f "$receipts" ] || cat "$receipts"; printf '%s' "$fresh_keys"; } > "$receipts.tmp.$$" &&
       mv "$receipts.tmp.$$" "$receipts" || return 1
-    printf '%s\n' '{"decision":"block","reason":"type /compact"}'
+    fallback_log "FALLBACK type /compact: $why"
+    jq -nc --arg reason "type /compact — auto-handoff cannot drive this session: $why" \
+      '{decision:"block",reason:$reason}'
     return 0
   fi
 
@@ -134,7 +153,8 @@ stop_fallback() (
     mv "$STATE/$sid.fallback-cooldown.tmp.$$" "$STATE/$sid.fallback-cooldown" || return 1
   local hf="$AUTODEV_HOME/handoffs/handoff-$sid.md" command
   printf -v command '%q %q --compact-only --handoff %q' "$HERE/request-handoff.sh" "$sid" "$hf"
-  jq -nc --arg reason "Auto-handoff cannot drive this session. Run /handoff to write $hf, then run $command." \
+  fallback_log "FALLBACK in-session handoff: $why"
+  jq -nc --arg reason "Auto-handoff cannot drive this session ($why). Run /handoff to write $hf, then run $command." \
     '{decision:"block",reason:$reason}'
 )
 gate_stop
