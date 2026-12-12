@@ -577,9 +577,14 @@ refile_consumed_request(){ # [force]: re-file even after a send landed
   fi
 }
 defer_staged_input(){ # $1 = action blocked by a prior possibly staged literal
-  refile_consumed_request
+  local kept=""
+  if [ "$compact_owed" = 1 ]; then
+    if keep_compact_request; then kept=" — compact-request $KEPT_HOW; cycle is compact-only"; fi
+  else
+    refile_consumed_request
+  fi
   : > "$STATE/$sid.deferred" 2>/dev/null
-  log "DEFER $1: tmux staged-input lock is active; refusing every send until a newer idle turn or pane-owner change"
+  log "DEFER $1: tmux staged-input lock is active; refusing every send until a newer idle turn or pane-owner change$kept"
   exit 0
 }
 clear_reload_attempt_if_consumed
@@ -631,6 +636,9 @@ wait_turn_done(){ # $1 = since epoch, $2 = timeout: idle marker newer AND pane i
 # request marker consumed at TRIGGER (with its original age), so the refusal
 # costs a retry, not the request.
 landed=0
+# 1 from the moment this cycle's handoff is done until /compact lands: the
+# compaction is owed, and no refusal in that span may drop it (I-1009).
+compact_owed=0
 post_compaction=0
 pending_reload_line=""
 save_reload_pending(){
@@ -689,7 +697,18 @@ defer_awaiting(){ # $1 = where
       log "ERROR could not save reload-pending after $1"
     fi
   fi
-  refile_consumed_request
+  local kept=""
+  if [ "$compact_owed" = 1 ]; then
+    # The handoff landed and /compact did not: the compaction is owed, so the
+    # refusal keeps it as compact-only (I-1009), the same as a busy pane does.
+    if keep_compact_request; then
+      kept=" — compact-request $KEPT_HOW; cycle is compact-only (no cooldown, no abort counted)"
+    else
+      kept=" — no handoff pointer for this session, so the full cycle retries"
+    fi
+  else
+    refile_consumed_request
+  fi
   if [ "$guard" = composer-busy ]; then
     # The person is typing in this seat: nothing pages (I-970). mux-lib leaves
     # the seat one lane notice after 10 min of these; the sweeper's stuck page
@@ -699,9 +718,9 @@ defer_awaiting(){ # $1 = where
     : > "$STATE/$sid.deferred" 2>/dev/null   # the sweeper pages on a long-pending, only-deferred request
   fi
   if [ "$guard" = dialog ]; then
-    log "DEFER awaiting-human ($1): pane shows an open question/permission prompt pct=$pct — retry next sweep"
+    log "DEFER awaiting-human ($1): pane shows an open question/permission prompt pct=$pct — retry next sweep$kept"
   else
-    log "DEFER $guard ($1): send guard refused pct=$pct — retry next sweep"
+    log "DEFER $guard ($1): send guard refused pct=$pct — retry next sweep$kept"
   fi
   exit 0
 }
@@ -892,6 +911,32 @@ handoff_written_since(){ # $1 = epoch
   [ -n "$hf" ] && [ -f "$hf" ]
 }
 
+# Keep the owed compaction as compact-only: put back a consumed compact-request,
+# keep one the session filed during the handoff turn, or file one (the handoff
+# helper files none while it sees this watcher's lock). A filed request takes
+# the consumed request's age, so the 30-minute alarm counts from the first ask.
+# Sets KEPT_HOW (kept | filed). 1 when this session has no handoff pointer to
+# compact onto; a consumed handoff-request is then put back, also with its age.
+KEPT_HOW=""
+keep_compact_request(){
+  local tmp="$creq.keep.$$"
+  refile_consumed_request
+  if request_valid "$STATE" "$AUTODEV_HOME/handoffs" "$sid" compact-request; then
+    KEPT_HOW=kept; return 0
+  fi
+  # ln never replaces a request the session filed meanwhile.
+  if : > "$tmp" 2>/dev/null &&
+     { [ -z "${consumed:-}" ] || touch -d "@$consumed_mtime" "$tmp" 2>/dev/null; } &&
+     request_valid "$STATE" "$AUTODEV_HOME/handoffs" "$sid" compact-request "$tmp"; then
+    ln "$tmp" "$creq" 2>/dev/null
+    rm -f "$tmp" 2>/dev/null
+    [ -f "$creq" ] && { KEPT_HOW=filed; return 0; }
+  fi
+  rm -f "$tmp" 2>/dev/null
+  [ "$reason" = requested ] && refile_consumed_request force
+  return 1
+}
+
 # A pane that went busy between the handoff turn and /compact (a message
 # started a new turn) is not a failed cycle (I-1009). The handoff is written, so
 # the cycle turns compact-only: a compact-request is kept or filed, and the next
@@ -899,36 +944,22 @@ handoff_written_since(){ # $1 = epoch
 # lands. No cooldown and no abort count: either one dropped the compaction for
 # 15 minutes and ~30k tokens, cycle after cycle.
 keep_compaction(){
-  local why="pane busy before /compact" tmp
+  local why="pane busy before /compact"
   note_last_abort "$why"
   if [ "$DRY" = 1 ]; then
     log "DRY $why: would keep the compaction as compact-only (no compact-request filed in dry-run); no cooldown stamped, no abort counted"
     exit 0
   fi
-  # A compact-only cycle puts back its own request with its original age.
-  refile_consumed_request
-  if request_valid "$STATE" "$AUTODEV_HOME/handoffs" "$sid" compact-request; then
+  if keep_compact_request; then
     : > "$STATE/$sid.deferred" 2>/dev/null
-    log "DEFER $why pct=$pct — compact-request kept; cycle is compact-only, retry at the next idle Stop or sweep (no cooldown, no abort counted)"
+    if [ "$KEPT_HOW" = kept ]; then
+      log "DEFER $why pct=$pct — compact-request kept; cycle is compact-only, retry at the next idle Stop or sweep (no cooldown, no abort counted)"
+    else
+      log "DEFER $why pct=$pct — cycle turns compact-only (compact-request filed); retry at the next idle Stop or sweep (no cooldown, no abort counted)"
+    fi
     exit 0
   fi
-  # File one only if this session's handoff pointer makes it valid; ln never
-  # replaces a request the session filed meanwhile.
-  tmp="$creq.keep.$$"
-  if : > "$tmp" 2>/dev/null &&
-     request_valid "$STATE" "$AUTODEV_HOME/handoffs" "$sid" compact-request "$tmp"; then
-    ln "$tmp" "$creq" 2>/dev/null
-    rm -f "$tmp" 2>/dev/null
-    if [ -f "$creq" ]; then
-      : > "$STATE/$sid.deferred" 2>/dev/null
-      log "DEFER $why pct=$pct — cycle turns compact-only (compact-request filed); retry at the next idle Stop or sweep (no cooldown, no abort counted)"
-      exit 0
-    fi
-  fi
-  rm -f "$tmp" 2>/dev/null
   # No handoff of this session's own to compact onto: the full cycle retries.
-  # A consumed handoff-request is put back with its original age.
-  [ "$reason" = requested ] && refile_consumed_request force
   log "DEFER $why pct=$pct — no handoff pointer for this session, so the full cycle retries at the next idle Stop or sweep (no cooldown, no abort counted)"
   exit 0
 }
@@ -984,6 +1015,10 @@ else
   fi
 fi
 
+# The handoff is done (or was written by the session): from here until /compact
+# lands, the compaction is owed.
+compact_owed=1
+
 # 2) compact (only when idle). The awaiting-human deferral comes first, as before.
 # A compact-only cycle has just read the pane idle at the pre-send gate and ran
 # no turn since: it does not read again, and the composer guard covers the gap.
@@ -999,6 +1034,7 @@ if [ "$compact_busy" = 1 ]; then
 fi
 t1=$(date +%s)
 send "/compact"
+compact_owed=0
 if [ "$DRY" = 0 ]; then
   # Codex versions that present a compact confirmation remain idle/blocked at a
   # prompt rather than emitting SessionStart. Confirm only when the visible pane

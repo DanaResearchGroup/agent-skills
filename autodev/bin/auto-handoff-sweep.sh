@@ -885,18 +885,52 @@ episode_alert(){ # $1 kind, $2 sid
   ) 9>"$STATE/$sid.page.lock"
 }
 
+# Notices the budget skipped last tick go first this tick, as alert_order does
+# for the covered-seat alerts: a seat whose sends time out every tick must not
+# starve the seats after it (one "<kind> <sid>" per line).
+EPISODE_SKIPPED="$STATE/.episode-skipped"
+
+# episode_order: print the queue, the notices skipped last tick first (in the
+# order they were skipped), then the rest in file order.
+episode_order(){
+  local item kind sid q first=$'\n'
+  q=$'\n'$(printf '%s\n' "${episode_queue[@]}")$'\n'
+  if [ -f "$EPISODE_SKIPPED" ]; then
+    while IFS= read -r item; do
+      kind=${item%% *} sid=${item#* }
+      case "$kind" in overshoot|compact-wait) ;; *) continue ;; esac
+      case "$sid" in ""|*[!A-Za-z0-9._-]*) continue ;; esac
+      case "$q" in *$'\n'"$item"$'\n'*) ;; *) continue ;; esac
+      case "$first" in *$'\n'"$item"$'\n'*) continue ;; esac
+      first="$first$item"$'\n'; printf '%s\n' "$item"
+    done < "$EPISODE_SKIPPED"
+  fi
+  for item in "${episode_queue[@]}"; do
+    case "$first" in *$'\n'"$item"$'\n'*) continue ;; esac
+    first="$first$item"$'\n'; printf '%s\n' "$item"
+  done
+}
+
 # episode_deliver: the queued notices, after the loop, inside the alert budget.
 episode_deliver(){
-  local item kind sid start=$SECONDS
-  for item in "${episode_queue[@]}"; do
+  local item kind sid start=$SECONDS skipped="" tmp="$EPISODE_SKIPPED.tmp.$$"
+  local -a order=()
+  mapfile -t order < <(episode_order)
+  for item in "${order[@]}"; do
     kind=${item%% *} sid=${item#* }
     if [ $(( SECONDS - start )) -ge "$ALERT_BUDGET" ]; then
-      log "$sid" "$(episode_tag "$kind")-SKIP the sweep's alert budget (${ALERT_BUDGET}s) is spent — retry next tick"
+      log "$sid" "$(episode_tag "$kind")-SKIP the sweep's alert budget (${ALERT_BUDGET}s) is spent — retry next tick, first in line"
+      skipped="$skipped$item"$'\n'
       continue
     fi
     now=$(date +%s)
     episode_alert "$kind" "$sid"
   done
+  if [ -n "$skipped" ]; then
+    { printf '%s' "$skipped" > "$tmp" && mv -f "$tmp" "$EPISODE_SKIPPED"; } 2>/dev/null || rm -f "$tmp" 2>/dev/null
+  else
+    rm -f "$EPISODE_SKIPPED" 2>/dev/null
+  fi
   return 0
 }
 

@@ -89,7 +89,10 @@ no cooldown and no abort count; the next idle Stop or sweep, whichever comes fir
 `/compact`. With no handoff pointer of the session's own, the full cycle retries instead. A
 handoff turn that a `/goal`-style Stop check continues past `AUTODEV_WAIT_IDLE` is the same case
 once the session's pointer is newer than the `/handoff` send. An open question in the pane still
-defers as awaiting-human. A compact-only cycle needs no idle window: it sends `/compact` at the
+defers as awaiting-human. Any refusal after the handoff landed and before `/compact` did (the
+send guard at the keystroke, a turn that started in its quiet wait, an open question) keeps the
+compaction the same way, whether or not a request file existed: a filed request takes the
+consumed request's age. A compact-only cycle needs no idle window: it sends `/compact` at the
 first `idle` or `done` reading (polling a busy pane up to `AUTODEV_PRECHECK`), guarded only by
 the awaiting-human check and the composer guard at the keystroke. A full cycle still confirms
 idle twice. After the compaction lands, the reload line goes at once: no idle wait and no
@@ -104,7 +107,9 @@ has waited more than 30 minutes. Both name the last abort reason and the tab to 
 in. The overshoot episode is keyed by `<sid>.compacted`, so it ends when the seat compacts; the
 compact-wait episode by the request's mtime, which the watcher's re-file keeps and the
 compaction consumes. `<sid>.overshoot-alert` and `<sid>.compact-wait-alert` record what was sent,
-and a failed send is retried on the next sweep.
+and a failed send is retried on the next sweep. Notices the sweep's alert budget skipped go first
+on the next sweep (`$STATE/.episode-skipped`), so a seat whose sends time out cannot starve the
+seats after it.
 
 **The decline reason.** When the Stop hook tells a seat to type `/compact` or to run `/handoff`
 itself ("Auto-handoff cannot drive this session"), the block reason says why (the pane is

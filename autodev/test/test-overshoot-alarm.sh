@@ -225,4 +225,38 @@ assert_contains "no tab: the notice names the session" "$(cat "$SB/slack.log")" 
   "type /compact in the pane of session ${SID:0:8}"
 sandbox_rm
 
+echo "== rework G3: notices the budget skipped go first next sweep =="
+# Three seats owe a notice. The first seat's Slack and lane sends each time out,
+# which spends the whole budget, so the sweep skips the two after it. The next
+# sweep must deliver those two before it retries the slow seat.
+setup
+SLOW=aaaa0000-0000-0000-0000-000000000000
+B=bbbb0000-0000-0000-0000-000000000000
+C=cccc0000-0000-0000-0000-000000000000
+rm -f "$STATE/$SID".*
+for s in "$SLOW" "$B" "$C"; do
+  session_new "$s" 40 "p-${s:0:4}"
+  printf 'pct=90 tok=180000 win=200000 ts=%s\n' "$(date +%s)" > "$STATE/$s.ctx"
+done
+export MUX_LIVE_PANES="p-aaaa p-bbbb p-cccc"
+# exec: the timeout's signal must reach the sleep, or the open pipe holds the
+# command substitution until it ends.
+for f in fake-slack fake-lane; do
+  log=${f#fake-}.log
+  printf '#!/usr/bin/env bash\ncase "$*" in *"session %s"*) exec sleep 20 ;; esac\nprintf "%%s\\n" "$*" >> "$SB/%s"\n' \
+    "${SLOW:0:8}" "$log" > "$SB/$f"
+done
+export AUTODEV_ALERT_BUDGET=2 AUTODEV_ALERT_TIMEOUT=2
+sweep
+assert_eq "sweep 1: the slow seat spends the budget, nothing reaches Slack" "$(lines "$SB/slack.log")" 0
+assert_contains "and the seats after it are skipped" "$(cat "$AUTODEV_HOME/logs/auto-handoff.log")" \
+  "[$B] OVERSHOOT-SKIP"
+sweep
+assert_contains "sweep 2: the skipped seat B gets its Slack line" "$(cat "$SB/slack.log")" "session ${B:0:8}"
+assert_contains "and seat C too" "$(cat "$SB/slack.log")" "session ${C:0:8}"
+assert_contains "and B its lane line" "$(cat "$SB/lane.log")" "session ${B:0:8}"
+assert_contains "and C its lane line" "$(cat "$SB/lane.log")" "session ${C:0:8}"
+unset AUTODEV_ALERT_BUDGET AUTODEV_ALERT_TIMEOUT
+sandbox_rm
+
 finish

@@ -58,6 +58,17 @@ mux_busy(){
   echo idle >> "$SB/reads"; return 1
 }
 mux_session_name(){ cat "$SB/session-name" 2>/dev/null; }
+# The last guard (the composer's quiet wait) sees a turn start and refuses
+# /compact once, when $SB/refuse-compact is down: a lane line took the pane
+# between the watcher's idle reading and the keystroke. The pane then reads busy.
+mux_send_line(){
+  if [ "$1" = /compact ] && [ -f "$SB/refuse-compact" ]; then
+    rm -f "$SB/refuse-compact"; echo 1 > "$SB/busy"
+    MUX_REFUSAL_REASON=composer-busy; return 3
+  fi
+  if mux_awaiting_human; then MUX_REFUSAL_REASON=dialog; return 3; fi
+  printf '%s\n' "$1" >> "$SB/sent.log"
+}
 STUB
 }
 
@@ -287,6 +298,7 @@ assert_not_contains "and does not turn compact-only" "$(LOGF)" "cycle turns comp
 assert_no_file "no cooldown stamped" "$STATE/$SID.cooldown"
 assert_no_file "no abort counted" "$STATE/$SID.abort-count"
 assert_not_contains "nothing typed over the question" "$(sent)" "/compact"
+assert_file "the owed compaction is kept as compact-only" "$STATE/$SID.compact-request"
 sandbox_rm
 setup
 handoff_pointer "$SID"
@@ -351,6 +363,102 @@ rename_n=$(grep -n '^/rename seat-name$' "$SB/sent.log" | cut -d: -f1)
 assert_eq "the rename waits for the reload turn" \
   "$([ -n "$rename_n" ] && [ -n "$reload_n" ] && [ "$rename_n" -gt "$reload_n" ] && echo after || echo "reload=$reload_n rename=$rename_n")" after
 assert_contains "the cycle completed" "$(LOGF)" "CYCLE COMPLETE"
+sandbox_rm
+
+# Rework r1 (P1): the last guard refuses /compact after the handoff landed. A
+# turn starts during mux_send_line's quiet wait, so the composer guard refuses
+# the keystroke. The compaction stays owed as compact-only.
+# $1 = filed: the handoff helper filed a compact-request during the /handoff
+# turn; none: it filed none (it saw this watcher's lock).
+helper_side() { # $1 = filed | none
+  (
+    for _ in $(seq 1 100); do
+      if grep -qxF '/handoff' "$SB/sent.log" 2>/dev/null; then
+        hf="$AUTODEV_HOME/handoffs/2026.12.12 00.00.00 handoff-race.md"
+        printf 'ours\n' > "$hf"; printf '%s\n' "$hf" > "$AUTODEV_HOME/handoffs/.latest.$SID"
+        if [ "$1" = filed ]; then
+          : > "$STATE/$SID.compact-request"; touch -d '3 minutes ago' "$STATE/$SID.compact-request"
+        fi
+        printf '%s\n' "$(( $(date +%s) + 1 ))" > "$STATE/$SID.idle"; exit 0
+      fi
+      sleep 0.2
+    done
+  ) &
+  helper=$!
+}
+# The next idle reading: the turn the lane line started is over.
+next_idle_stop() {
+  echo 0 > "$SB/busy"
+  printf '%s\n' "$(date +%s)" > "$STATE/$SID.idle"
+  session_side
+  watch
+  side_stop
+}
+race_gates() { # $1 = case label
+  assert_eq "[$1] the race: /compact is refused, nothing typed" "$(count_line "$SB/sent.log" /compact)" 0
+  assert_contains "[$1] by the last guard" "$(LOGF)" "DEFER composer-busy (refused [/compact])"
+  assert_file "[$1] the owed compaction is kept as a compact-request" "$STATE/$SID.compact-request"
+  assert_no_file "[$1] no cooldown stamped" "$STATE/$SID.cooldown"
+  assert_no_file "[$1] no abort counted" "$STATE/$SID.abort-count"
+  next_idle_stop
+  assert_eq "[$1] the next idle reading types /compact" "$(count_line "$SB/sent.log" /compact)" 1
+  assert_eq "[$1] with no second /handoff" "$(count_line "$SB/sent.log" /handoff)" 1
+  assert_contains "[$1] the retry ran compact-only" "$(LOGF)" "TRIGGER (compact-requested)"
+  assert_contains "[$1] and completed" "$(LOGF)" "CYCLE COMPLETE (compact-requested, dry=0)"
+  assert_no_file "[$1] no abort counted on the way" "$STATE/$SID.abort-count"
+}
+
+echo "== rework G1: over the line, a handoff-request existed and was consumed =="
+setup
+: > "$STATE/$SID.handoff-request"; touch -d '4 minutes ago' "$STATE/$SID.handoff-request"
+: > "$SB/refuse-compact"
+helper_side none
+watch; wait "$helper"
+assert_no_file "[requested] the handoff-request is not put back (its handoff is written)" \
+  "$STATE/$SID.handoff-request"
+req_age=$(( $(date +%s) - $(date -r "$STATE/$SID.compact-request" +%s 2>/dev/null || date +%s) ))
+assert_eq "[requested] the compact-request carries the first ask's age" \
+  "$([ "$req_age" -ge 230 ] && echo original || echo "fresh (${req_age}s)")" original
+race_gates requested
+sandbox_rm
+
+# Control: a request the helper filed during the handoff turn was never
+# consumed, so it survives the refusal even without the fix; the fix must keep
+# it as it is (its own age), not replace it.
+echo "== rework G1: over the line, a request filed during the handoff turn =="
+setup
+: > "$SB/refuse-compact"
+helper_side filed
+watch; wait "$helper"
+req_age=$(( $(date +%s) - $(date -r "$STATE/$SID.compact-request" +%s 2>/dev/null || date +%s) ))
+assert_eq "[filed] the helper's request keeps its own age" \
+  "$([ "$req_age" -ge 170 ] && echo kept || echo "replaced (${req_age}s)")" kept
+assert_contains "[filed] and is logged as kept" "$(LOGF)" "compact-request kept; cycle is compact-only"
+race_gates filed
+sandbox_rm
+
+echo "== rework G1: over the line, the helper filed none (the watcher held the lock) =="
+setup
+: > "$SB/refuse-compact"
+helper_side none
+watch; wait "$helper"
+assert_contains "[none] a compact-request is filed" "$(LOGF)" "compact-request filed; cycle is compact-only"
+race_gates none
+sandbox_rm
+
+echo "== rework G2: below the line, a voluntary handoff keeps its /compact =="
+setup
+session_new "$SID" 20 "w1:p1"
+: > "$STATE/$SID.handoff-request"; touch -d '4 minutes ago' "$STATE/$SID.handoff-request"
+: > "$SB/refuse-compact"
+helper_side none
+watch; wait "$helper"
+assert_no_file "[voluntary] the handoff-request is not put back (its handoff is written)" \
+  "$STATE/$SID.handoff-request"
+req_age=$(( $(date +%s) - $(date -r "$STATE/$SID.compact-request" +%s 2>/dev/null || date +%s) ))
+assert_eq "[voluntary] the compact-request carries the first ask's age" \
+  "$([ "$req_age" -ge 230 ] && echo original || echo "fresh (${req_age}s)")" original
+race_gates voluntary
 sandbox_rm
 
 finish
