@@ -1,6 +1,6 @@
 ---
 name: probe
-description: Probe a load-bearing premise empirically before proposing or building on it — a claim that is pleasingly convenient, a design's central technical question, a conditional finding whose antecedent needs checking here, or a novelty/prior-art claim inherited from your own evidence base. Use in the same turn you form a recommendation, not after it is accepted; for a check too large to run inline, see references/commissioning-research.md.
+description: Probe the premise a plan rests on empirically before proposing or building on it — a claim that is pleasingly convenient, a design's central technical question, a conditional finding whose antecedent needs checking here, or a novelty/prior-art claim inherited from your own evidence base. Use in the same turn you form a recommendation, not after it is accepted; for a check too large to run inline, see references/commissioning-research.md.
 ---
 
 # Probe

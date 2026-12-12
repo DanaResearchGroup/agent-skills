@@ -24,7 +24,7 @@ worth checking; skip it when the ground is already firm.
 - **Intent** — one paragraph *in your own words*. Restate the request; a paraphrase makes a
   misread visible where a verbatim echo hides it. When the user corrects your restatement, the
   skill has just paid for itself.
-- **Premise** *(conditional)* — the load-bearing claim the work rests on, the cheapest check
+- **Premise** *(conditional)* — the claim the work rests on, the cheapest check
   that would kill it, and that check's result. See [probe](../probe/SKILL.md) for how to run the
   check. Most tickets rest on nothing worth probing: **omit the field entirely** rather than
   writing `none`. An honest omission beats a ritual line, and a field that is always present
