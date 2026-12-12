@@ -23,6 +23,11 @@ setup() {
   chmod +x "$SB/fake-slack" "$SB/fake-lane"
   export AUTODEV_SLACK_CMD="$SB/fake-slack" AUTODEV_LANE_CMD="$SB/fake-lane"
   : > "$SB/slack.log"; : > "$SB/lane.log"
+  # A fake machine name, so the Slack head is checked without this host's name.
+  mkdir -p "$SB/fakehost"
+  printf '#!/usr/bin/env bash\necho fake-machine-7\n' > "$SB/fakehost/hostname"
+  chmod +x "$SB/fakehost/hostname"
+  PATH="$SB/fakehost:${PATH#"$SB/fakehost:"}"
 }
 reading() { # $1 = tok, $2 = win: a status-line reading
   printf 'pct=%s tok=%s win=%s ts=%s\n' "$(( $1 * 100 / $2 ))" "$1" "$2" "$(date +%s)" > "$STATE/$SID.ctx"
@@ -43,6 +48,9 @@ assert_eq "101k past the line: one Slack line" "$(lines "$SB/slack.log")" 1
 assert_eq "101k past the line: one lane line" "$(lines "$SB/lane.log")" 1
 assert_contains "the notice names the last abort reason" "$(cat "$SB/slack.log")" \
   "Last abort reason: pane busy before /compact (2 min ago)"
+assert_contains "the Slack line names the machine (alert_host)" "$(cat "$SB/slack.log")" \
+  "⚠️ *fake-machine-7* — \`autodev\` seat "
+printf 'G3 rendered: %s\n' "$(head -n1 "$SB/slack.log")"
 assert_contains "the lane line goes to the Method Persona" "$(cat "$SB/lane.log")" "--to persona:method"
 assert_contains "and says how far past the line" "$(cat "$SB/lane.log")" "101k tokens past its handoff line"
 reading 190000 200000

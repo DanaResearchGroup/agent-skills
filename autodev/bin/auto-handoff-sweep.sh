@@ -845,7 +845,7 @@ _episode_alert_locked(){ # $1 kind, $2 sid; caller holds <sid>.page.lock
   # repeat on every tick.
   episode_record_write "$kind" "$sid" || return 0
   if ! alert_sent "$ep_slack"; then
-    alert_send_slack "⚠️ *$(hostname 2>/dev/null || echo unknown-host)* — \`autodev\` $text"; rc=$?
+    alert_send_slack "⚠️ *$(alert_host)* — \`autodev\` $text"; rc=$?
     case "$rc" in
       0)  ep_slack="sent $now"; log "$sid" "$tag slack sent: $text" ;;
       78) ep_slack="unposted $now no-channel"; log "$sid" "$tag slack not posted: no channel (in the unposted log)"
