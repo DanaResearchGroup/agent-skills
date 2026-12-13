@@ -562,7 +562,10 @@ export MUX_LIVE_PANES=w1:p1
 s1=$(stop_hook)
 assert_no_file "no refusal flag" "$STATE/$SID.unreachable"
 assert_eq "fallback blocks once" "$(sblock "$s1")" block
-assert_eq "fallback keeps its own reason" "$(swhy "$s1")" 'type /compact'
+assert_eq "fallback keeps its own reason, with why" "$(swhy "$s1")" \
+  'type /compact — auto-handoff cannot drive this session: the pane was busy at 3 idle checks in a row'
+assert_contains "and logs it" "$(cat "$AUTODEV_HOME/logs/auto-handoff.log")" \
+  'FALLBACK type /compact: the pane was busy at 3 idle checks in a row'
 assert_eq "fallback stays once per request" "$(stop_hook)" ""
 unset MUX_LIVE_PANES
 sandbox_rm

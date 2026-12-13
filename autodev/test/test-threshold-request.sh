@@ -33,7 +33,7 @@ case "${1:-} ${2:-}" in
   "pane get")
       [ "$(cat "$H/live")" = live ] || exit 1
       printf '{"result":{"pane_id":"%s","agent_status":"%s","agent_session":{"value":"%s"}}}\n' \
-        "$3" "$(cat "$H/status")" "$(cat "$H/owner" 2>/dev/null)" ;;
+        "$3" "${HERDR_FAKE_STATUS:-$(cat "$H/status")}" "$(cat "$H/owner" 2>/dev/null)" ;;
   "pane read") cat "$H/screen.txt" ;;
   "tab get"|"tab rename") exit 1 ;;
   *) echo "fake herdr: unhandled [$*]" >&2; exit 64 ;;
@@ -107,10 +107,13 @@ sandbox_rm
 echo "== unarmed preview survives a real dry-run watcher cooldown =="
 setup; rm -f "$STATE/auto-handoff.armed"; clock 1500
 cp "$SKILL_DIR/bin/auto-handoff-watch.sh" "$BIN/auto-handoff-watch-real.sh"
+# The watcher sees an idle pane: a dry run that finds the pane busy before
+# /compact turns compact-only and stamps no cooldown (I-1009), and this case is
+# about the cooldown a completed dry cycle stamps. The sweep still reads busy.
 cat > "$BIN/auto-handoff-watch.sh" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$1" >> "$SB/launched.log"
-exec bash "$(dirname "$0")/auto-handoff-watch-real.sh" "$@"
+HERDR_FAKE_STATUS=idle exec bash "$(dirname "$0")/auto-handoff-watch-real.sh" "$@"
 STUB
 chmod +x "$BIN/auto-handoff-watch.sh"
 export AUTODEV_SETTLE=0 AUTODEV_POLL=0.01

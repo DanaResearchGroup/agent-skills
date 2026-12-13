@@ -63,6 +63,15 @@ alert_why(){ # $1 output, $2 exit code
   printf '%s' "${w:-exit $2}"
 }
 
+# alert_host: the sending machine's name for the head of every autodev Slack
+# line. The one host-name read in autodev's alerts (allowed in
+# bin/lint-host-name.allow): it only labels the line, never branches.
+alert_host(){
+  local host
+  host=$(hostname 2>/dev/null || echo unknown-host)
+  printf '%s' "$host"
+}
+
 alert_send_slack(){ # $1 text; sets alert_out, returns the helper's exit code
   # The poster finds the channel itself (its env, else Claude Code's settings
   # file), so a timer that lacks Claude Code's env still reaches Slack.
@@ -113,10 +122,9 @@ alert_covered_text(){
 # holds one, then record the outcome. 1 when the record cannot be kept. The
 # caller holds <sid>.page.lock.
 alert_slack_once(){
-  local sid=$1 text=$2 host rc why
+  local sid=$1 text=$2 rc why
   alert_sent "$al_slack" && return 0
-  host=$(hostname 2>/dev/null || echo unknown-host)
-  alert_send_slack "⚠️ *$host* — \`autodev\` $text"; rc=$?
+  alert_send_slack "⚠️ *$(alert_host)* — \`autodev\` $text"; rc=$?
   if [ "$rc" = 0 ]; then
     al_slack="sent $now"; alert_log "$sid" "ALERT slack sent: $text"
   elif [ "$rc" = 78 ]; then

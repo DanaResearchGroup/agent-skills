@@ -303,7 +303,14 @@ watch; watch
 assert_eq 'two busy deferrals do not block' "$(stop)" ''
 watch
 assert_eq 'three consecutive busy deferrals are recorded' "$(cat "$STATE/$SID.busy-deferrals")" 3
-assert_eq 'third busy deferral triggers fallback' "$(block "$(stop)")" block
+out=$(stop)
+assert_eq 'third busy deferral triggers fallback' "$(block "$out")" block
+# Scope addition (c): the seat is told why the watcher cannot drive it, and
+# the reason is logged.
+assert_contains 'the fallback says why the watcher cannot drive the session' "$(why "$out")" \
+  'Auto-handoff cannot drive this session (the pane was busy at 3 idle checks in a row). Run /handoff'
+assert_contains 'and logs it' "$(log_text)" \
+  'FALLBACK in-session handoff: the pane was busy at 3 idle checks in a row'
 assert_eq 'busy fallback does not inject into a pane' "$(cat "$SB/typed")" ''
 printf 'pct=20 ts=1\n' > "$STATE/$SID.ctx"
 watch
@@ -333,7 +340,10 @@ for active in false true; do
     out=$(stop "$active"); stop_rc=$?
     assert_eq "$kind active=$active: hook returns success" "$stop_rc" 0
     assert_eq "$kind active=$active: pending request blocks once" "$(block "$out")" block
-    assert_eq "$kind active=$active: reason only addresses human compaction" "$(why "$out")" 'type /compact'
+    assert_eq "$kind active=$active: reason addresses human compaction, with why" "$(why "$out")" \
+      'type /compact — auto-handoff cannot drive this session: the pane was busy at 3 idle checks in a row'
+    assert_contains "$kind active=$active: the reason is logged" "$(log_text)" \
+      'FALLBACK type /compact: the pane was busy at 3 idle checks in a row'
     assert_file "$kind active=$active: notice receipt is recorded" "$STATE/$SID.fallback-request"
     assert_eq "$kind active=$active: repeated active continuation is silent" "$(stop true)" ''
     assert_eq "$kind active=$active: repeated normal Stop is silent" "$(stop)" ''
@@ -346,7 +356,8 @@ done
 
 setup; busy
 touch "$STATE/$SID.compact-request"
-assert_eq 'a filed compact marker without its pointer still says only compact' "$(why "$(stop)")" 'type /compact'
+assert_eq 'a filed compact marker without its pointer still says only compact' "$(why "$(stop)")" \
+  'type /compact — auto-handoff cannot drive this session: the pane was busy at 3 idle checks in a row'
 assert_eq 'a marker without its pointer is still reported only once' "$(stop)" ''
 sandbox_rm
 
@@ -355,7 +366,8 @@ touch "$STATE/$SID.handoff-request"
 stop > "$SB/first"
 handoff_pointer "$SID"
 touch "$STATE/$SID.compact-request"
-assert_eq 'new sibling request gets one compact notice' "$(why "$(stop)")" 'type /compact'
+assert_eq 'new sibling request gets one compact notice' "$(why "$(stop)")" \
+  'type /compact — auto-handoff cannot drive this session: the pane was busy at 3 idle checks in a row'
 rm "$STATE/$SID.compact-request"
 assert_eq 'removing sibling cannot re-arm an old request notice' "$(stop)" ''
 sandbox_rm
