@@ -293,6 +293,28 @@ assert_eq "control: nothing changes after the second read, the send goes" "${out
 assert_eq "control: exactly the line is typed" "$(typed)" "RUN /handoff"
 sandbox_rm
 
+echo "== rework r2-2: a menu that opens before the final pane get refuses =="
+# herdr reports `blocked` only on the final `pane get` (after the second read):
+# both screen reads and the dialog check after the wait saw an idle pane. The
+# check uses the reply the final get already has: a send through this pane
+# makes 10 `pane get` calls with the check or without it (measured on b0571ab).
+count_gets() {
+  printf '#!/usr/bin/env bash\n[ "$1 $2" != "pane get" ] || echo get >> "$SB/gets.log"\nexec "%s" "$@"\n' \
+    "$SB/fakebin/herdr" > "$SB/count-herdr"
+  chmod +x "$SB/count-herdr"; MUX_HERDR="$SB/count-herdr"; : > "$SB/gets.log"
+}
+setup; count_gets
+out=$(send 1 late_send 'echo blocked > "$SB/herdr/status"' /handoff)
+assert_eq "blocked on the final get: refused as a person" "$out" "3 composer-busy (changed)"
+assert_eq "blocked on the final get: nothing typed" "$(typed)" ""
+assert_eq "blocked on the final get: no pane get added" "$(grep -c . "$SB/gets.log")" 10
+sandbox_rm
+setup; count_gets
+out=$(send 1 late_send ':' /handoff)
+assert_eq "control: idle on the final get, the send goes" "${out%% *}" 0
+assert_eq "control: no pane get added" "$(grep -c . "$SB/gets.log")" 10
+sandbox_rm
+
 echo "== rework 3: the composer must be the last box, with only status rows under it =="
 # A read whose clear composer is not the lowest thing on the screen (more than
 # MAX_STATUS rows under it, or a lower box with a draft) is no clear composer.
@@ -309,6 +331,37 @@ out=$(send 1 mux_send_line /handoff)
 assert_eq "a clear box above a lower box with a draft refuses" "$out" "3 composer-busy (text)"
 assert_eq "two boxes: nothing typed" "$(typed)" ""
 sandbox_rm
+
+echo "== rework r2-1: every row under the composer must be a known status row =="
+# An old empty box with a draft prompt drawn under it, within MAX_STATUS rows:
+# the presence check passes (the seat tag is there), the box reads empty, and
+# only the row check can see the draft.
+setup
+{ cat "$FX/composer-clear-a.txt"; printf '❯ unsent draft\n'; } > "$SB/herdr/recent.txt"
+out=$(send 1 mux_send_line /handoff)
+assert_eq "a draft row under a clear box refuses" "$out" "3 composer-busy (text)"
+assert_eq "a draft row under the box: nothing typed" "$(typed)" ""
+sandbox_rm
+setup; printf '0\n' > "$SB/herdr/offset"
+{ cat "$FX/composer-clear-a.txt"; printf '❯ unsent draft\n'; } > "$SB/herdr/recent.txt"
+out=$(send 0 mux_send_line /handoff)
+assert_eq "a draft row under a clear box refuses at the bottom too" "$out" "3 composer-busy (text)"
+sandbox_rm
+setup
+out=$(send 1 mux_send_line /handoff)
+assert_eq "control: the clean fixture still sends" "${out%% *}" 0
+assert_eq "control: exactly the line is typed" "$(typed)" "RUN /handoff"
+sandbox_rm
+# The status rows the harness draws, each one under the box, still send.
+for row in '                                        ✔ Update installed · Restart to apply' \
+           '                                        new task? /clear to save 171.8k tokens' \
+           ' ■ msgs 12k · ■ sys 5k  40k/200k' ' Background tasks: 1 running'; do
+  setup
+  { cat "$FX/composer-clear-a.txt"; printf '%s\n' "$row"; } > "$SB/herdr/recent.txt"
+  out=$(send 1 mux_send_line /handoff)
+  assert_eq "control: a known status row under the box sends (${row##* })" "${out%% *}" 0
+  sandbox_rm
+done
 
 echo "== rework 4: the opt-in is never inherited by another sender =="
 # pm-nudge-sweep.sh and session-resume-watch.sh each source mux-lib.sh in their
@@ -531,6 +584,14 @@ printf '{"persona": "teacher"}\n{"persona": "engineer"}\n' > "$P/.pm/config.json
 assert_eq "two JSON documents name no one" "$(owner_of "$P")" "rc=0"
 plane "$P" '"teacher"'
 assert_eq "control: the same plane, well formed, names its Persona" "$(owner_of "$P")" \
+  "$(printf 'persona:teacher\nrc=0')"
+
+echo "== rework r2-3: a NUL inside the persona names no one =="
+# Bash's $( ) drops the NUL, so only a check inside jq sees it.
+plane "$P" '"teac\u0000her"'
+assert_eq "a persona with a NUL in it names no one" "$(owner_of "$P")" "rc=0"
+plane "$P" '"teacher"'
+assert_eq "control: without the NUL it names its Persona" "$(owner_of "$P")" \
   "$(printf 'persona:teacher\nrc=0')"
 
 echo "== rework 6: the workdir's spelling cannot change its owner =="

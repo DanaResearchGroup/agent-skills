@@ -883,9 +883,10 @@ _mux_pane_at_bottom(){
 # there go to copy mode, not the composer) refuse as before. Every other sender
 # keeps the plain refusal: this file drops an inherited MUX_SCROLLED_OK (top).
 
-# Print "<offset_from_bottom> <focused>" from one herdr `pane get`, where
-# <focused> is true, false or unknown (missing or not a boolean); non-zero when
-# the offset is missing or ill-typed.
+# Print "<offset_from_bottom> <focused> <agent_status>" from one herdr `pane
+# get`, where <focused> is true, false or unknown (missing or not a boolean) and
+# <agent_status> is herdr's word, or unknown; non-zero when the offset is
+# missing or ill-typed.
 _mux_herdr_view(){
   local info
   info=$("$MUX_HERDR" pane get "$PANE" 2>/dev/null) || return 1
@@ -901,7 +902,10 @@ except (json.JSONDecodeError, KeyError, TypeError):
 if type(offset) is not int or offset < 0:
     sys.exit(1)
 focused = pane.get("focused")
-print(offset, str(focused).lower() if type(focused) is bool else "unknown")
+status = pane.get("agent_status")
+if type(status) is not str or not status.isalpha():
+    status = "unknown"
+print(offset, str(focused).lower() if type(focused) is bool else "unknown", status)
 ' 2>/dev/null
 }
 
@@ -917,7 +921,7 @@ _mux_composer_view(){
     return 0
   fi
   view=$(_mux_herdr_view) || return 1
-  read -r offset focused <<< "$view"
+  read -r offset focused _ <<< "$view"
   if [ "$offset" = 0 ]; then MUX_COMPOSER_VIEW=0; return 0; fi
   [ "$MUX_SCREEN_SOURCE" != visible ] || return 1
   if [ "$focused" != false ]; then
@@ -931,15 +935,16 @@ _mux_composer_view(){
 
 # 0 = the view $1 (a MUX_COMPOSER_VIEW) still holds now. A pane at its live
 # bottom ("0") passes as before; a scrolled one is read once more, after the
-# second screen read and right before the send, and must be at the same offset
-# and still unfocused. Any change (focus, scroll, an unreadable pane) refuses as
-# a person at the pane.
+# second screen read and right before the send, and must be at the same offset,
+# still unfocused, and not `blocked` (a menu or dialog opened since the reads;
+# the same reply, no further call). Any change (focus, scroll, a dialog, an
+# unreadable pane) refuses as a person at the pane.
 _mux_view_held(){ # $1 = the view both reads agreed on
-  local view offset focused
+  local view offset focused status
   [ "$1" = 0 ] && return 0
   view=$(_mux_herdr_view) || return 1
-  read -r offset focused <<< "$view"
-  [ "$focused" = false ] && [ "$offset unfocused" = "$1" ]
+  read -r offset focused status <<< "$view"
+  [ "$focused" = false ] && [ "$offset unfocused" = "$1" ] && [ "$status" != blocked ]
 }
 
 # One read of the composer: 0 when it is empty (or holds exactly $1), with the
@@ -1147,8 +1152,11 @@ mux_seat_owner_lane(){ # $1 sid
   [ -f "$wd/.pm/config.json" ] && [ -d "$wd/.git" ] || return 0
   # -j prints the name as is (no newline added, none stripped by the $( ) below,
   # thanks to the "." sentinel); -s makes a second document or trailing junk
-  # fail the whole read rather than print a first value.
-  name=$(jq -j -s 'if length == 1 and (.[0].persona | type) == "string" then .[0].persona else empty end' \
+  # fail the whole read rather than print a first value. The name is checked
+  # inside jq too: Bash's $( ) drops a NUL, so "teac\u0000her" would reach the
+  # case below as "teacher".
+  name=$(jq -j -s 'if length == 1 and (.[0].persona | type) == "string"
+      and (.[0].persona | test("\\A[A-Za-z0-9_-]+\\z")) then .[0].persona else empty end' \
     "$wd/.pm/config.json" 2>/dev/null && printf .) || return 0
   name=${name%.}
   case "$name" in ""|*[!A-Za-z0-9_-]*) return 0 ;; esac

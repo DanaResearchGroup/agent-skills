@@ -594,9 +594,12 @@ its panes sit in `.../scm-pm2`, and the ticket label on `wH:p28` is what makes `
   events, so two equal reads cannot prove that nobody scrolled, focused, typed and erased, and put
   everything back in between (the at-bottom two-read rule has the same limit); and a scrollback
   read is trusted to be current: the parser requires the composer to be the lowest box, with at
-  most 6 rows under it, and the seat's tag must sit in the last 12 rows, but a stale read of the
-  same session that meets both would pass. Nothing pages: a send that one tool has deferred this
-  way for 10 min leaves the seat one line in its lane inbox through `session-send`, naming the
+  most 6 rows under it, each a status row it knows (the status line, the context bar, the mode
+  footer, the update and `/clear` notices), and the seat's tag must sit in the last 12 rows, but a
+  stale read of the same session that meets both would pass. The last read of offset and focus
+  also refuses when herdr reports the pane `blocked` (a menu opened after the second read).
+  Nothing pages: a send that one tool has deferred this way for 10 min leaves the seat one line in
+  its lane inbox through `session-send`, naming the
   tool, the command and the reason, and sends the same line to the seat's owner: the plane's
   `.pm/config.json` `persona` for a PM manager seat (its workdir, symbolic links and `..`
   resolved, is the plane's primary checkout), `persona:method` for a Persona seat (only a

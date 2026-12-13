@@ -105,6 +105,22 @@ CODEX_STATUS = re.compile("|".join(r.pattern for r in CODEX_FOOTER))
 CODEX_PLACEHOLDERS = ("Ask Codex to do anything", "Ask a follow-up question")
 PROMPT = re.compile(r"^\s*❯(\s|$)")
 OPTION = re.compile(r"^\s*❯\s*\d+\.")
+# The rows Claude Code draws under its composer box, each matched whole on the
+# stripped row: this harness's status line (cc-statusline.sh's badge first),
+# its optional context-bar row (legend ends "used/window"), the mode footer,
+# and the notices the dialog check (mux-lib.sh) already knows. Any other row
+# under the box (a "❯ draft", output, a dialog) means the box is not the live
+# composer, so composer() refuses.
+CLAUDE_STATUS = (
+    re.compile(r"^[^\w❯]*(AUTO-HANDOFF\b|AUTO-RESUME @ )"),
+    re.compile(r"^(■|[A-Z.#╱]{8,} ).*\s\d+(\.\d+)?[km]?/\d+(\.\d+)?[km]?"
+               r"( · run /context for categories)?$"),
+    re.compile(r"^[^\w❯]*(auto mode on|accept edits on|plan mode on|bypass permissions on"
+               r"|\? for shortcuts)\b"),
+    re.compile(r"^✔ Update installed · Restart to apply$"),
+    re.compile(r"^new task\? /clear to save \d+(\.\d+)?k tokens$"),
+    re.compile(r"^(Context|Background tasks):"),
+)
 
 # herdr's unwrapped read can glue a full-width row to the next one, so the
 # banner may follow a long run of padding on its row. Anything else before the
@@ -203,6 +219,12 @@ def codex_composer(lines):
     return None
 
 
+def claude_status_row(row):
+    """True when `row`, a row under Claude's composer box, is one of its status rows."""
+    s = row.strip()
+    return not PROMPT.match(s) and any(r.search(s) for r in CLAUDE_STATUS)
+
+
 def squeeze(text):
     return re.sub(r"\s+", "", text)
 
@@ -213,6 +235,8 @@ def composer(lines, harness, expect=None):
     if harness in ("claude", "any"):
         box = composer_box(lines)
         if box:
+            if not all(claude_status_row(r) for r in lines[box[1] + 1:]):
+                return None
             body = squeeze("".join(lines[box[0] + 1:box[1]]))
             if body.startswith("❯") and body[1:] == squeeze(expect or ""):
                 return lines[box[0]:]
