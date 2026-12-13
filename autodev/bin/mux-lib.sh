@@ -911,9 +911,11 @@ print(offset, str(focused).lower() if type(focused) is bool else "unknown", stat
 
 # 0 = the pane may be read as at its live bottom. Sets MUX_COMPOSER_VIEW, which
 # the second read must match: "0" at the bottom (focus is not part of it there,
-# as before), "<offset> unfocused" for a scrolled pane let through.
+# as before), "<offset> unfocused" for a scrolled pane let through. A `blocked`
+# pane refuses at any offset (why=blocked), from this same reply: at the live
+# bottom this is the last `pane get` before the keys go (I-1023 r3).
 _mux_composer_view(){
-  local view offset focused
+  local view offset focused status
   MUX_COMPOSER_VIEW=""
   if [ "$MUX" != herdr ] || [ "${MUX_SCROLLED_OK:-0}" != 1 ]; then
     _mux_pane_at_bottom || return 1
@@ -921,7 +923,8 @@ _mux_composer_view(){
     return 0
   fi
   view=$(_mux_herdr_view) || return 1
-  read -r offset focused _ <<< "$view"
+  read -r offset focused status <<< "$view"
+  if [ "$status" = blocked ]; then MUX_COMPOSER_WHY=blocked; return 1; fi
   if [ "$offset" = 0 ]; then MUX_COMPOSER_VIEW=0; return 0; fi
   [ "$MUX_SCREEN_SOURCE" != visible ] || return 1
   if [ "$focused" != false ]; then

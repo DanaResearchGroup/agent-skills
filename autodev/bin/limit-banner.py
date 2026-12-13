@@ -105,22 +105,49 @@ CODEX_STATUS = re.compile("|".join(r.pattern for r in CODEX_FOOTER))
 CODEX_PLACEHOLDERS = ("Ask Codex to do anything", "Ask a follow-up question")
 PROMPT = re.compile(r"^\s*❯(\s|$)")
 OPTION = re.compile(r"^\s*❯\s*\d+\.")
-# The rows Claude Code draws under its composer box, each matched whole on the
-# stripped row: this harness's status line (cc-statusline.sh's badge first),
-# its optional context-bar row (legend ends "used/window"), the mode footer,
-# and the notices the dialog check (mux-lib.sh) already knows. Any other row
-# under the box (a "❯ draft", output, a dialog) means the box is not the live
-# composer, so composer() refuses.
-CLAUDE_STATUS = (
-    re.compile(r"^[^\w❯]*(AUTO-HANDOFF\b|AUTO-RESUME @ )"),
-    re.compile(r"^(■|[A-Z.#╱]{8,} ).*\s\d+(\.\d+)?[km]?/\d+(\.\d+)?[km]?"
-               r"( · run /context for categories)?$"),
-    re.compile(r"^[^\w❯]*(auto mode on|accept edits on|plan mode on|bypass permissions on"
-               r"|\? for shortcuts)\b"),
-    re.compile(r"^✔ Update installed · Restart to apply$"),
-    re.compile(r"^new task\? /clear to save \d+(\.\d+)?k tokens$"),
-    re.compile(r"^(Context|Background tasks):"),
-)
+# The rows Claude Code draws under its composer box. Each is matched WHOLE on
+# the stripped row (fullmatch: anchored at both ends), and only the parts the
+# harness fills in vary: numbers, a percent, a clock time, a model name, a
+# repo, a branch, a worktree name. A row that merely starts like one of them
+# ("Context: unsent draft", "AUTO-HANDOFF arbitrary draft") is not one (I-1023
+# r3). Any other row under the box (a "❯ draft", output, a dialog) means the
+# box is not the live composer, so composer() refuses.
+_TOK = r"\d+(?:\.\d+)?[km]?"                     # 87.4k, 200k, 1m, 812
+# cc-statusline.sh: badge, session tag, AUTODEV, model and tokens, (pct%),
+# cache⌛hh:mm:ss, cc_location's "repo@branch[*] [wt:name]|[primary]|[!primary]",
+# spar:N%, the PM questions badge. A model name is capitalised words with an
+# optional version ("Opus 4.8", "Claude").
+_STATUS_LINE = (
+    r"[^\w\s❯]{1,3}\s+"
+    r"(?:AUTO-HANDOFF: (?:ARMED|DRY-RUN|OFF|NO PANE|UNREACHABLE)"
+    r"|AUTO-HANDOFF STUCK — /compact yourself"
+    r"|AUTO-RESUME @ (?:reset|(?:[A-Z][a-z]{2}\d{1,2} )?\d{1,2}(?::\d{2})?[ap]m))"
+    r"(?:\s+⟨cc:[A-Za-z0-9._-]+⟩)?"
+    r"(?:\s+AUTODEV)?"
+    r"\s+[A-Z][A-Za-z]*(?: [A-Z][A-Za-z]*)?(?: \d+(?:\.\d+)*)? " + _TOK +
+    r"(?: \(\d+(?:\.\d+)?%\))?"
+    r"(?:\s+cache⌛\d{2}:\d{2}:\d{2})?"
+    r"(?:\s+[\w.-]+@[\w./+-]+\*? \[(?:wt:[\w.-]+|primary|!primary)\])?"
+    r"(?:\s+spar:\d+(?:\.\d+)?%)?"
+    r"(?:\s+❓ \d+ Qs(?: — WAITING ON YOU)?)?")
+# cc-context-bar.sh: the bar (colour cells read as spaces; NO_COLOR letters,
+# "." free, "#"/"╱" buffer), then up to four "■ name size" legend items, an
+# ellipsis, "used/window" and the no-snapshot hint.
+_BAR_ITEM = r"(?:■|[MmSTPIAO]) [a-z0-9_-]+ " + _TOK
+_CONTEXT_BAR = (
+    r"(?:(?:[MmSTPIAO.#]+|╱+)\s+)?" + _BAR_ITEM + r"(?: · " + _BAR_ITEM + r"){0,3}"
+    r"(?: …)?\s+" + _TOK + "/" + _TOK + r"(?: · run /context for categories)?")
+CLAUDE_STATUS = tuple(re.compile(p) for p in (
+    _STATUS_LINE,
+    _CONTEXT_BAR,
+    r"(?:[⏵⏸]{1,2} )?(?:auto mode|accept edits|plan mode|bypass permissions) on"
+    r" \(shift\+tab to cycle\)(?: · ← for agents)?",
+    r"\? for shortcuts",
+    r"✔ Update installed · Restart to apply",
+    r"new task\? /clear to save \d+(?:\.\d+)?k tokens",
+    r"Context: (?:\[[█░]+\] )?" + _TOK + r" / " + _TOK,
+    r"Background tasks: \d+ running",
+))
 
 # herdr's unwrapped read can glue a full-width row to the next one, so the
 # banner may follow a long run of padding on its row. Anything else before the
@@ -222,7 +249,7 @@ def codex_composer(lines):
 def claude_status_row(row):
     """True when `row`, a row under Claude's composer box, is one of its status rows."""
     s = row.strip()
-    return not PROMPT.match(s) and any(r.search(s) for r in CLAUDE_STATUS)
+    return not PROMPT.match(s) and any(r.fullmatch(s) for r in CLAUDE_STATUS)
 
 
 def squeeze(text):

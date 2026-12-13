@@ -49,8 +49,11 @@ case "${1:-} ${2:-}" in
   "pane get")
       focused=",\"focused\":$(cat "$H/focused")"
       [ "$(cat "$H/focused")" = missing ] && focused=""
+      # status-once, when set, answers exactly one get, then status rules again.
+      status=$(cat "$H/status")
+      if [ -f "$H/status-once" ]; then status=$(cat "$H/status-once"); rm -f "$H/status-once"; fi
       printf '{"result":{"pane":{"pane_id":"%s","agent_status":"%s","agent_session":{"value":"sess-a"},"scroll":{"max_offset_from_bottom":400,"offset_from_bottom":%s,"viewport_rows":40}%s}}}\n' \
-        "$3" "$(cat "$H/status")" "$(cat "$H/offset")" "$focused" ;;
+        "$3" "$status" "$(cat "$H/offset")" "$focused" ;;
   "pane read")
       source=recent
       while [ "$#" -gt 0 ]; do
@@ -362,6 +365,105 @@ for row in '                                        ✔ Update installed · Rest
   assert_eq "control: a known status row under the box sends (${row##* })" "${out%% *}" 0
   sandbox_rm
 done
+
+echo "== rework r3-1: a status row matches its whole shape, never its start =="
+# Codex round 3: rows that only START like a status row, under the empty box,
+# were accepted, and the guard typed /handoff into what may be a draft or a menu.
+for row in 'Context: unsent draft' 'Background tasks: choose a task' \
+           'AUTO-HANDOFF arbitrary draft' 'auto mode on arbitrary draft' '■ arbitrary menu 1/2'; do
+  for off in 6 0; do
+    setup; printf '%s\n' "$off" > "$SB/herdr/offset"
+    { cat "$FX/composer-clear-a.txt"; printf '%s\n' "$row"; } > "$SB/herdr/recent.txt"
+    out=$(send 1 mux_send_line /handoff)
+    assert_eq "offset $off: '$row' under the box refuses" "$out" "3 composer-busy (text)"
+    assert_eq "offset $off: '$row': nothing typed" "$(typed)" ""
+    sandbox_rm
+  done
+done
+# Every real status row still sends: each distinct row under a composer box in
+# the pane fixtures (bar the one fixture whose point is an unknown row), the
+# Context and Background tasks rows of the session-a-menu fixtures, and rows
+# cc-context-bar.sh renders (colour cells read as spaces; NO_COLOR letters).
+real_rows() {
+  python3 -B - "$SKILL_DIR/bin/limit-banner.py" "$FX" <<'PY'
+import importlib.util, pathlib, sys
+spec = importlib.util.spec_from_file_location("banner", sys.argv[1])
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+seen = []
+for p in sorted(pathlib.Path(sys.argv[2]).glob("*.txt")):
+    if p.name == "post-compact-visible-idle-arbitrary-row.txt":
+        continue
+    lines = m.rows(p.read_text())
+    box = m.composer_box(lines)
+    for r in (lines[box[1] + 1:] if box else []):
+        if r.strip() not in seen:
+            seen.append(r.strip())
+print("\n".join(seen))
+PY
+  printf '%s\n' 'Context: [████░░░░░░] 40k / 200k' 'Context: 40k / 200k' 'Background tasks: 1 running' \
+    '                          ╱╱ ■ msgs 142k · ■ mem 9.6k · ■ skills 8.3k · ■ tools 5.2k …  172k/1m' \
+    '                              ■ used 172k  172k/1m · run /context for categories' \
+    'ISMMMMMMMMMMMMMMMMMM........## M msgs 442k · m mem 9.6k · S skills 8.3k · T tools 5.2k …  472k/1m'
+  # Both rows the real cc-statusline.sh draws now (status line with this
+  # checkout's location segment, then the context bar), colour stripped.
+  sandbox_new; : > "$STATE/auto-handoff.armed"; : > "$STATE/context-bar.on"
+  printf '{"session_id":"%s","model":{"display_name":"Opus 4.8 (1M context)"},"workspace":{"current_dir":"%s"},"context_window":{"used_percentage":17,"total_input_tokens":172300,"context_window_size":1000000,"current_usage":{"input_tokens":172300,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}' \
+    "$SID" "$SKILL_DIR" | bash "$SKILL_DIR/bin/cc-statusline.sh" | sed 's/\x1b\[[0-9;]*m//g'
+  sandbox_rm
+}
+real_list=$(real_rows)
+n_real=0
+while IFS= read -r row; do
+  n_real=$(( n_real + 1 ))
+  setup
+  # Another seat's tag under the box is not this seat (the presence check):
+  # the row carries this seat's tag, so only the row's shape is under test.
+  { cat "$FX/composer-clear-a.txt"; printf '%s\n' "${row//⟨cc:*⟩/⟨cc:sess-a⟩}"; } > "$SB/herdr/recent.txt"
+  out=$(send 1 mux_send_line /handoff)
+  assert_eq "a real status row under the box sends: ${row:0:60}" "$out" "0  ()"
+  sandbox_rm
+done <<< "$real_list"
+assert_eq "the real rows were found (12 distinct in the fixtures, 8 more)" "$n_real" 20
+
+echo "== rework r3-2: a menu that opens after the second screen read refuses, at any offset =="
+# herdr says `blocked` on exactly one `pane get` (status-once): the one in the
+# second read's view check, right after its screen read. At the live bottom that
+# get is the last one before the keys go. The check reads that same reply.
+blocked_at_second_view() {
+  eval "$(declare -f _mux_composer_view | sed '1s/_mux_composer_view/_real_composer_view/')"
+  # shellcheck disable=SC2329  # mux-lib.sh's guard calls it by this name
+  _mux_composer_view(){
+    VIEWS=$(( ${VIEWS:-0} + 1 ))
+    [ "$VIEWS" = 2 ] && echo blocked > "$SB/herdr/status-once"
+    _real_composer_view "$@"
+  }
+  mux_send_line "$@"
+}
+for off in 0 6; do
+  setup; printf '%s\n' "$off" > "$SB/herdr/offset"; count_gets
+  out=$(send 1 blocked_at_second_view /handoff)
+  assert_eq "offset $off: blocked on the second read's get refuses" "$out" "3 composer-busy (blocked)"
+  assert_eq "offset $off: blocked on the second read's get: nothing typed" "$(typed)" ""
+  assert_eq "offset $off: the blocked reply was used up by that get" \
+    "$([ -f "$SB/herdr/status-once" ] && echo armed || echo used)" used
+  refused_gets=$(grep -c . "$SB/gets.log")
+  sandbox_rm
+  setup; printf '%s\n' "$off" > "$SB/herdr/offset"; count_gets
+  out=$(send 1 mux_send_line /handoff)
+  assert_eq "control, offset $off: idle on every get, the send goes" "${out%% *}" 0
+  # The refusal stops at the get that saw `blocked`: at the bottom that is the
+  # control's last get, so no herdr call was added; scrolled, one fewer.
+  assert_eq "offset $off: no pane get added" "$refused_gets" \
+    "$(( $(grep -c . "$SB/gets.log") - (off > 0 ? 1 : 0) ))"
+  sandbox_rm
+done
+# Scrolled, `blocked` only on the very last get (the one right before the keys).
+setup; count_gets
+out=$(send 1 late_send 'echo blocked > "$SB/herdr/status-once"' /handoff)
+assert_eq "offset 6: blocked on the final get only still refuses" "$out" "3 composer-busy (changed)"
+assert_eq "offset 6: blocked on the final get only: nothing typed" "$(typed)" ""
+sandbox_rm
 
 echo "== rework 4: the opt-in is never inherited by another sender =="
 # pm-nudge-sweep.sh and session-resume-watch.sh each source mux-lib.sh in their

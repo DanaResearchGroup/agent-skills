@@ -594,10 +594,13 @@ its panes sit in `.../scm-pm2`, and the ticket label on `wH:p28` is what makes `
   events, so two equal reads cannot prove that nobody scrolled, focused, typed and erased, and put
   everything back in between (the at-bottom two-read rule has the same limit); and a scrollback
   read is trusted to be current: the parser requires the composer to be the lowest box, with at
-  most 6 rows under it, each a status row it knows (the status line, the context bar, the mode
-  footer, the update and `/clear` notices), and the seat's tag must sit in the last 12 rows, but a
-  stale read of the same session that meets both would pass. The last read of offset and focus
-  also refuses when herdr reports the pane `blocked` (a menu opened after the second read).
+  most 6 rows under it, each matching the whole shape of a status row it knows (the status line,
+  the context bar, the mode footer, the update and `/clear` notices, the `Context:` and
+  `Background tasks:` rows), never just its start, and the seat's tag must sit in the last 12
+  rows, but a stale read of the same session that meets both would pass. For this watcher, every
+  `pane get` after a screen read refuses when herdr reports the pane `blocked` (a menu opened
+  after the read), at the live bottom as well as scrolled (`composer-busy (blocked)`; the last
+  check of a scrolled pane, right before the keys, logs it as `changed`).
   Nothing pages: a send that one tool has deferred this way for 10 min leaves the seat one line in
   its lane inbox through `session-send`, naming the
   tool, the command and the reason, and sends the same line to the seat's owner: the plane's
