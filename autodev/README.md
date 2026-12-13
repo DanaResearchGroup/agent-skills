@@ -583,9 +583,17 @@ its panes sit in `.../scm-pm2`, and the ticket label on `wH:p28` is what makes `
   the PM-nudger's stage then Enter): between the parts the guard reads once, after a 1 s settle, and
   the composer must hold exactly our text, so one send costs 31 s, not 61 s. Codex's footer is read
   by its fixed shape (model row, keys row, split-off `N% context left`, each at most once), so a
-  draft line that reads like a footer row is still a draft. Nothing pages: a send that one tool has
-  deferred this way for 10 min leaves the seat one line in its lane inbox through `session-send`,
-  naming the tool, the command and the reason. A send that goes through resets the count. The 30 s
+  draft line that reads like a footer row is still a draft. A scrolled pane alone is not a person
+  (I-1023): the auto-handoff watcher (`MUX_SCROLLED_OK=1`) still types its reload, `/handoff` or
+  `/compact` into a scrolled herdr pane when the pane is unfocused, its live bottom was read from
+  the scrollback (never the viewport), and both reads agree on composer, scroll offset and focus. A
+  focused scrolled pane refuses as `scrolled-focused`, and every other sender, and tmux copy mode,
+  still refuses a scrolled pane. Nothing pages: a send that one tool has deferred this way for
+  10 min leaves the seat one line in its lane inbox through `session-send`, naming the tool, the
+  command and the reason, and sends the same line once to the seat's owner: the plane's
+  `.pm/config.json` `persona` for a PM manager seat (its workdir is the plane's primary checkout),
+  `persona:method` for a Persona seat; never Slack, never the PI. A send that goes through resets
+  the count. Tests: `test/test-scrolled-pane.sh`. The 30 s
   wait runs under each caller's lock (the watcher's cycle lock, the resume lock, the PM-nudger's
   cycle lock); every other taker of those locks skips and retries, none blocks on them. Two callers
   cannot wait for their next tick. The resume watcher runs from Stop events, and clearing a draft

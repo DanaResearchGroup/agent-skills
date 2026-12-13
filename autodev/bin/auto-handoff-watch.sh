@@ -36,6 +36,11 @@ mkdir -p "$STATE" "$LOGDIR" 2>/dev/null
 _HERE="$(cd "$(dirname "$0")" && pwd)"
 [ -f "$_HERE/lock-lib.sh" ] && . "$_HERE/lock-lib.sh" || exit 0
 [ -f "$_HERE/mux-lib.sh" ] && . "$_HERE/mux-lib.sh"
+# Every line this watcher types is one it owes the seat (the reload, /handoff,
+# /compact). A scrolled herdr pane alone does not refuse them: an unfocused one
+# whose live bottom reads clear and quiet twice still takes them (I-1023).
+# shellcheck disable=SC2034  # read by mux-lib.sh
+MUX_SCROLLED_OK=1
 [ -f "$_HERE/request-lib.sh" ] && . "$_HERE/request-lib.sh"
 [ -f "$_HERE/threshold-lib.sh" ] && . "$_HERE/threshold-lib.sh" || exit 0
 # limit-lib.sh: whether a session's usage-limit wait is still active (a stale

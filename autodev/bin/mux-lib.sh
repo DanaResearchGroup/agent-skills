@@ -827,9 +827,11 @@ _mux_refuse_if_awaiting(){
 # twice, MUX_QUIET_S apart, on every pane (focused or not, herdr or tmux): a
 # change between the reads is a key the person just pressed. Text in the
 # composer, a placeholder the detector does not know, a screen it cannot read,
-# and a scrolled pane all refuse with reason composer-busy. Callers defer that
+# and a scrolled pane (unless MUX_SCROLLED_OK lets an unfocused one through,
+# I-1023 below) all refuse with reason composer-busy. Callers defer that
 # like a dialog and retry on their next tick; a send deferred that way for
-# MUX_DEFER_NOTICE_S leaves the seat one lane notice (below). MUX_SLEEP and
+# MUX_DEFER_NOTICE_S leaves the seat and its owner one lane notice each
+# (below). MUX_SLEEP and
 # MUX_CLOCK are the clock seams the tests fake; MUX_COMPOSER_WAIT keeps the last
 # wait.
 MUX_QUIET_S=30
@@ -860,8 +862,69 @@ _mux_pane_at_bottom(){
   esac
 }
 
+# --- a scrolled pane (I-1023) --------------------------------------------------
+# A pane left scrolled up is not by itself a person: on 12-13 an idle,
+# unfocused manager seat sat 6 rows up and refused its reload on every sweep
+# until the PI noticed. A sender that sets MUX_SCROLLED_OK=1 (the auto-handoff
+# watcher, for the reload, /handoff and /compact it owes) may pass a scrolled
+# herdr pane when the pane is unfocused and the screen was read from the
+# scrollback (`pane read --source recent-unwrapped`, which carries the live
+# bottom whatever the viewport shows), never from the viewport fallback. The
+# two reads still apply, and they must agree on the scroll offset and the
+# focus too: a pane scrolled or focused during the wait had a person at it. A
+# focused scrolled pane, a pane whose focus cannot be read, and tmux copy mode
+# (keys there go to copy mode, not the composer) refuse as before. Every other
+# sender leaves MUX_SCROLLED_OK unset and keeps the plain refusal.
+
+# Print "<offset_from_bottom> <focused>" from one herdr `pane get`, where
+# <focused> is true, false or unknown (missing or not a boolean); non-zero when
+# the offset is missing or ill-typed.
+_mux_herdr_view(){
+  local info
+  info=$("$MUX_HERDR" pane get "$PANE" 2>/dev/null) || return 1
+  printf '%s\n' "$info" | python3 -c '
+import json
+import sys
+
+try:
+    pane = json.load(sys.stdin)["result"]["pane"]
+    offset = pane["scroll"]["offset_from_bottom"]
+except (json.JSONDecodeError, KeyError, TypeError):
+    sys.exit(1)
+if type(offset) is not int or offset < 0:
+    sys.exit(1)
+focused = pane.get("focused")
+print(offset, str(focused).lower() if type(focused) is bool else "unknown")
+' 2>/dev/null
+}
+
+# 0 = the pane may be read as at its live bottom. Sets MUX_COMPOSER_VIEW, which
+# the second read must match: "0" at the bottom (focus is not part of it there,
+# as before), "<offset> unfocused" for a scrolled pane let through.
+_mux_composer_view(){
+  local view offset focused
+  MUX_COMPOSER_VIEW=""
+  if [ "$MUX" != herdr ] || [ "${MUX_SCROLLED_OK:-0}" != 1 ]; then
+    _mux_pane_at_bottom || return 1
+    MUX_COMPOSER_VIEW=0
+    return 0
+  fi
+  view=$(_mux_herdr_view) || return 1
+  read -r offset focused <<< "$view"
+  if [ "$offset" = 0 ]; then MUX_COMPOSER_VIEW=0; return 0; fi
+  [ "$MUX_SCREEN_SOURCE" != visible ] || return 1
+  if [ "$focused" != false ]; then
+    [ "$focused" = true ] && MUX_COMPOSER_WHY=scrolled-focused
+    return 1
+  fi
+  MUX_COMPOSER_VIEW="$offset unfocused"
+  printf 'mux: pane %s is scrolled %s rows up and unfocused: reading its live bottom from the scrollback\n' \
+    "$PANE" "$offset" >&2
+}
+
 # One read of the composer: 0 when it is empty (or holds exactly $1), with the
-# composer region left in MUX_COMPOSER_REGION; MUX_COMPOSER_WHY says why not.
+# composer region left in MUX_COMPOSER_REGION and the view in MUX_COMPOSER_VIEW;
+# MUX_COMPOSER_WHY says why not.
 _mux_composer_read(){ # [$1 = expected text]
   local screen
   MUX_COMPOSER_REGION=""
@@ -869,7 +932,7 @@ _mux_composer_read(){ # [$1 = expected text]
   mux_read_screen 200 screen || return 1
   [ -n "$(printf '%s' "$screen" | tr -d '[:space:]')" ] || return 1
   MUX_COMPOSER_WHY=scrolled
-  _mux_pane_at_bottom || return 1
+  _mux_composer_view || return 1
   MUX_COMPOSER_WHY=text
   MUX_COMPOSER_REGION=$(printf '%s\n' "$screen" |
     python3 "$MUX_BANNER_PY" --composer-clear --region --harness "$(_mux_harness)" \
@@ -882,10 +945,11 @@ _mux_composer_read(){ # [$1 = expected text]
 # since what it proved before the wait is stale by then. A composer-busy
 # refusal counts toward the long-wait notice; $1 names the send for it.
 _mux_refuse_composer_busy(){ # $1 = what is sent, [$2 = our staged text, expected in the composer]
-  local first
+  local first first_view
   MUX_COMPOSER_WAIT=""
   if _mux_composer_read "${2:-}"; then
     first=$MUX_COMPOSER_REGION
+    first_view=$MUX_COMPOSER_VIEW
     MUX_COMPOSER_WAIT=$MUX_QUIET_S
     "$MUX_SLEEP" "$MUX_COMPOSER_WAIT"
     _mux_refuse_if_awaiting || return 1
@@ -895,7 +959,7 @@ _mux_refuse_composer_busy(){ # $1 = what is sent, [$2 = our staged text, expecte
     if mux_working; then
       MUX_COMPOSER_WHY=turn-started
     elif _mux_composer_read "${2:-}"; then
-      [ "$MUX_COMPOSER_REGION" = "$first" ] && return 0
+      [ "$MUX_COMPOSER_REGION" = "$first" ] && [ "$MUX_COMPOSER_VIEW" = "$first_view" ] && return 0
       MUX_COMPOSER_WHY=changed
     fi
   fi
@@ -1001,31 +1065,88 @@ _mux_defer_notice(){ # $1 what, $2 minutes waited, $3 first refusal epoch
   text="$text ${MUX_REFUSAL_REASON:-composer-busy} (${MUX_COMPOSER_WHY:-unknown}). It types only"
   text="$text when the input line is empty and no key arrived for ${MUX_QUIET_S} s."
   mux_lane_notice "$3" "$text"
+  _mux_defer_owner_notice "$@"
 }
 
-# One line to the seat's lane inbox through session-send, never a raw pane
-# send; nothing pages. $1 seeds the message id, so a retry with the same seed
-# resumes the same message instead of sending a second one. A tmux pane has no
-# lane inbox: the line goes to stderr (the caller's log) only.
-mux_lane_notice(){ # $1 = id seed, $2 = text
-  local cmd=${AUTODEV_LANE_CMD:-} sender mid out rc text=$2
+# --- the owner's copy of the long-wait notice (I-1023) -------------------------
+# The seat's own lane is read by nobody when the seat itself is the one parked:
+# on 12-13 a manager seat sat refused for good and only the PI noticed. So the
+# same episode's notice also goes, once, to the seat's owner, through the same
+# sender (mux_lane_notice with a persona:<name> target). Never Slack, never the
+# PI: the target is always a Persona's lane.
+# mux_seat_owner_lane <sid>: print that target, or nothing.
+#   Persona seat (workdir under $AUTODEV_PERSONA_ROOT/<name>/): the Method
+#     Persona (AUTODEV_ALERT_LANE_TO, default persona:method, the sweep's
+#     stuck-seat route); nothing for the Method seat itself.
+#   PM manager seat (workdir is a plane's primary checkout: it holds
+#     .pm/config.json and a .git folder, where a worktree has a .git file):
+#     persona:<the config's persona>; nothing when the plane names none.
+# A workdir that is not an absolute path (relative, an unexpanded "~"), or that
+# cannot be read, names no owner.
+mux_seat_owner_lane(){ # $1 sid
+  local sid=$1 wd="" name to lib
+  case "$sid" in ""|*[!A-Za-z0-9._-]*|.|..) return 0 ;; esac
+  [ -f "$STATE/$sid.workdir" ] && wd=$(head -n1 "$STATE/$sid.workdir" 2>/dev/null)
+  case "$wd" in /*) ;; *) return 0 ;; esac
+  if ! command -v autodev_persona_name >/dev/null 2>&1; then
+    lib="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/threshold-lib.sh"
+    # shellcheck disable=SC1090,SC1091  # a sibling file, found at run time
+    [ -f "$lib" ] && . "$lib"
+  fi
+  command -v autodev_persona_name >/dev/null 2>&1 || return 0
+  name=$(autodev_persona_name "$wd")
+  if [ -n "$name" ]; then
+    to=${AUTODEV_ALERT_LANE_TO:-persona:method}
+    [ "persona:${name,,}" = "${to,,}" ] || printf '%s\n' "$to"
+    return 0
+  fi
+  [ -f "$wd/.pm/config.json" ] && [ -d "$wd/.git" ] || return 0
+  name=$(jq -r '.persona | select(type == "string")' "$wd/.pm/config.json" 2>/dev/null)
+  case "$name" in ""|*[!A-Za-z0-9_-]*) return 0 ;; esac
+  printf 'persona:%s\n' "$name"
+}
+
+_mux_defer_owner_notice(){ # $1 what, $2 minutes waited, $3 first refusal epoch
+  local to label text
+  [ -n "${MUX_SESSION:-}" ] || return 0
+  to=$(mux_seat_owner_lane "$MUX_SESSION")
+  [ -n "$to" ] || return 0
+  label=$(mux_tab_label 2>/dev/null | tr -d '[:cntrl:]' | cut -c1-80)
+  text="autodev: $(_mux_sender) has waited $2 min to type [$1] into the seat in pane $PANE"
+  text="$text (tab \"${label:-unknown}\"); every try was refused:"
+  text="$text ${MUX_REFUSAL_REASON:-composer-busy} (${MUX_COMPOSER_WHY:-unknown}). It types only"
+  text="$text when the input line is empty and no key arrived for ${MUX_QUIET_S} s; the seat's"
+  text="$text own lane has the same notice."
+  mux_lane_notice "$3" "$text" "$to"
+}
+
+# One line to a lane inbox through session-send, never a raw pane send;
+# nothing pages. The inbox is the seat's own (its pane) unless $3 names another
+# target (persona:<name>). $1 seeds the message id, so a retry with the same
+# seed resumes the same message instead of sending a second one. A tmux pane
+# has no lane inbox: a notice to the seat itself goes to stderr (the caller's
+# log) only.
+mux_lane_notice(){ # $1 = id seed, $2 = text, [$3 = target]
+  local cmd=${AUTODEV_LANE_CMD:-} sender mid out rc text=$2 to=${3:-$PANE}
   sender=$(_mux_sender)
-  if [ "$MUX" != herdr ]; then
+  if [ -z "${3:-}" ] && [ "$MUX" != herdr ]; then
     printf 'mux: %s on pane %s: a tmux pane has no lane inbox, no notice: %s\n' \
       "$sender" "$PANE" "$text" >&2
     return 0
   fi
   [ -n "$cmd" ] || cmd=$(command -v session-send 2>/dev/null) || cmd="$HOME/.local/bin/session-send"
-  mid="m-$(printf '%s:%s:%s' "$PANE" "$sender" "$1" | sha256sum | cut -c1-12)"
+  # The pane stays in the seed for another target: two seats with one owner
+  # must not share a message id.
+  mid="m-$(printf '%s:%s:%s%s' "$PANE" "$sender" "$1" "${3:+:$3}" | sha256sum | cut -c1-12)"
   local -a runner=()
   command -v timeout >/dev/null 2>&1 && runner=(timeout 30)
-  out=$("${runner[@]}" "$cmd" --to "$PANE" --from "autodev-$sender" --id "$mid" --wait 1 \
+  out=$("${runner[@]}" "$cmd" --to "$to" --from "autodev-$sender" --id "$mid" --wait 1 \
     "$text" 2>&1 </dev/null); rc=$?
   [ "$rc" = 75 ] && rc=0
   if [ "$rc" = 0 ]; then
-    printf 'mux: lane notice %s sent to the lane of pane %s (%s)\n' "$mid" "$PANE" "$sender" >&2
+    printf 'mux: lane notice %s about pane %s sent to %s (%s)\n' "$mid" "$PANE" "$to" "$sender" >&2
   else
-    printf 'mux: lane notice %s for pane %s failed rc=%s: %s\n' "$mid" "$PANE" "$rc" \
+    printf 'mux: lane notice %s about pane %s to %s failed rc=%s: %s\n' "$mid" "$PANE" "$to" "$rc" \
       "$(printf '%s' "$out" | head -n 1)" >&2
   fi
   return 0
