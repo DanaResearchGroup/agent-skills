@@ -113,6 +113,9 @@ OPTION = re.compile(r"^\s*❯\s*\d+\.")
 # r3). Any other row under the box (a "❯ draft", output, a dialog) means the
 # box is not the live composer, so composer() refuses.
 _TOK = r"\d+(?:\.\d+)?[km]?"                     # 87.4k, 200k, 1m, 812
+# A repo or worktree name is a folder's basename: words with ".", "+" and "-",
+# single spaces between them ("my repo", "trial+1"; I-1023 r4).
+_NAME = r"[\w.+-]+(?: [\w.+-]+)*"
 # cc-statusline.sh: badge, session tag, AUTODEV, model and tokens, (pct%),
 # cache⌛hh:mm:ss, cc_location's "repo@branch[*] [wt:name]|[primary]|[!primary]",
 # spar:N%, the PM questions badge. A model name is capitalised words with an
@@ -127,7 +130,7 @@ _STATUS_LINE = (
     r"\s+[A-Z][A-Za-z]*(?: [A-Z][A-Za-z]*)?(?: \d+(?:\.\d+)*)? " + _TOK +
     r"(?: \(\d+(?:\.\d+)?%\))?"
     r"(?:\s+cache⌛\d{2}:\d{2}:\d{2})?"
-    r"(?:\s+[\w.-]+@[\w./+-]+\*? \[(?:wt:[\w.-]+|primary|!primary)\])?"
+    r"(?:\s+" + _NAME + r"@[\w./+-]+\*? \[(?:wt:" + _NAME + r"|primary|!primary)\])?"
     r"(?:\s+spar:\d+(?:\.\d+)?%)?"
     r"(?:\s+❓ \d+ Qs(?: — WAITING ON YOU)?)?")
 # cc-context-bar.sh: the bar (colour cells read as spaces; NO_COLOR letters,

@@ -587,7 +587,12 @@ its panes sit in `.../scm-pm2`, and the ticket label on `wH:p28` is what makes `
   (I-1023): the auto-handoff watcher still types its reload, `/handoff` or `/compact` into a
   scrolled herdr pane when the pane is unfocused, its live bottom was read from the scrollback
   (never the viewport), both reads agree on composer, scroll offset and focus, and one more read of
-  offset and focus right before the keys still agrees. Its opt-in (`MUX_SCROLLED_OK=1`) is set after
+  offset and focus right before the keys still agrees. Before that, the pane must have sat
+  unfocused at one scroll offset for 10 min (`MUX_SCROLL_STILL_S`), seen on two reads that far apart
+  (two watcher passes): the first sighting is kept per pane and per agent session in
+  `state/scroll-still/`, and a changed offset, a focus, the live bottom, a new session or an
+  unreadable record starts the clock again. Until then the pane is held
+  (`composer-busy (scrolled-held)`), as before I-1023. Its opt-in (`MUX_SCROLLED_OK=1`) is set after
   it sources `mux-lib.sh`, which drops any inherited copy, so no other sender can inherit it. A
   focused scrolled pane refuses as `scrolled-focused`; every other sender, and tmux copy mode,
   still refuses a scrolled pane. Known limits, held by no check here: herdr reports no input
@@ -601,6 +606,11 @@ its panes sit in `.../scm-pm2`, and the ticket label on `wH:p28` is what makes `
   `pane get` after a screen read refuses when herdr reports the pane `blocked` (a menu opened
   after the read), at the live bottom as well as scrolled (`composer-busy (blocked)`; the last
   check of a scrolled pane, right before the keys, logs it as `changed`).
+  Threat model (Methods order 486.1): the guard protects against accidental drafts, meaning any
+  free text a person types. It does not protect against a draft built to mimic the empty composer
+  or the status rows. Two limits follow, and the row shapes are not narrowed further to chase them:
+  a fake empty box (a rule line, a bare `❯`, a rule line) typed inside a draft reads as the live
+  composer; typed text that fits a status-row shape reads as that status row.
   Nothing pages: a send that one tool has deferred this way for 10 min leaves the seat one line in
   its lane inbox through `session-send`, naming the
   tool, the command and the reason, and sends the same line to the seat's owner: the plane's

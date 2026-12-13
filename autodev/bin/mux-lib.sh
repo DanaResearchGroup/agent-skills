@@ -839,6 +839,16 @@ _mux_refuse_if_awaiting(){
 # (below). MUX_SLEEP and
 # MUX_CLOCK are the clock seams the tests fake; MUX_COMPOSER_WAIT keeps the last
 # wait.
+#
+# Threat model (Methods order 486.1). The guard protects against accidental
+# drafts: any free text a person types into the composer, on one line or many,
+# whatever it says. It does not protect against a draft built to mimic the
+# empty composer or the status rows under it. Two limits follow, and no check
+# here holds them; the row shapes are not narrowed further to chase them:
+#   - a fake empty box typed inside a draft (a rule line, a bare ❯, a rule
+#     line) reads as the live composer, and the draft above it as transcript;
+#   - typed text that fits a status-row shape (limit-banner.py CLAUDE_STATUS)
+#     reads as that status row.
 MUX_QUIET_S=30
 # After our own staged text, let the harness draw it before the first read, so
 # a slow redraw is not taken for the person's key.
@@ -882,6 +892,61 @@ _mux_pane_at_bottom(){
 # scrolled pane, a pane whose focus cannot be read, and tmux copy mode (keys
 # there go to copy mode, not the composer) refuse as before. Every other sender
 # keeps the plain refusal: this file drops an inherited MUX_SCROLLED_OK (top).
+#
+# Still-offset rule (I-1023 r4, Methods order 486.1). Before the two reads may
+# pass a scrolled pane, the pane must also have sat unfocused at the same
+# offset for MUX_SCROLL_STILL_S, seen on two reads that far apart (two watcher
+# passes, 3 min apart each). The first sighting is kept per pane and per agent
+# session in $STATE/scroll-still/<pane>.<session> as "<offset> <epoch>". A
+# changed offset, a focused pane, the live bottom, a `blocked` pane, a pane
+# get that fails, a new session (its own file) or a record that cannot be read
+# starts the clock again. Until the rule holds the pane is held: it refuses as
+# composer-busy (scrolled-held), as a scrolled pane did before I-1023.
+MUX_SCROLL_STILL_S=600   # tests set it after sourcing; the environment cannot
+
+_mux_still_file(){
+  [ -n "${STATE:-}" ] && [ -n "${PANE:-}" ] && [ -n "${MUX_SESSION:-}" ] || return 1
+  printf '%s/scroll-still/%s' "$STATE" \
+    "$(printf '%s.%s' "$PANE" "$MUX_SESSION" | tr -c 'A-Za-z0-9._-' '_')"
+}
+
+# Something other than "unfocused at one offset" was seen: the clock restarts.
+_mux_still_reset(){
+  local f
+  f=$(_mux_still_file) || return 0
+  rm -f "$f" 2>/dev/null
+  return 0
+}
+
+# 0 = the pane has sat unfocused at offset $1 for MUX_SCROLL_STILL_S. Otherwise
+# record this sighting (a first one, a changed offset, or an unreadable record
+# restarts the clock) and refuse.
+_mux_scroll_still(){ # $1 = the offset just read, the pane unfocused
+  local f now seen="" since="" extra=""
+  f=$(_mux_still_file) || return 1
+  now=$(_mux_now) || return 1
+  case "$now" in ''|*[!0-9]*) return 1 ;; esac
+  [ -f "$f" ] && read -r seen since extra < "$f" 2>/dev/null
+  if [ "$seen" = "$1" ] && [ -z "$extra" ] && [[ "$since" =~ ^[0-9]{1,12}$ ]] &&
+     [ "$since" -le "$now" ]; then
+    [ $(( now - since )) -ge "$MUX_SCROLL_STILL_S" ] && return 0
+    printf 'mux: pane %s held: %s rows up, unfocused, still for %ss of %ss\n' \
+      "$PANE" "$1" $(( now - since )) "$MUX_SCROLL_STILL_S" >&2
+    return 1
+  fi
+  # Whatever sits at the record's name goes first: mv would move the record
+  # INTO a directory or a link to one there, and the clock would never run.
+  rm -f "$f" 2>/dev/null
+  if [ ! -e "$f" ] && [ ! -L "$f" ] && mkdir -p "${f%/*}" 2>/dev/null &&
+     printf '%s %s\n' "$1" "$now" > "$f.tmp.$$" 2>/dev/null && mv -f "$f.tmp.$$" "$f" 2>/dev/null; then
+    printf 'mux: pane %s held: %s rows up, unfocused, first seen at this offset\n' \
+      "$PANE" "$1" >&2
+  else
+    rm -f "$f.tmp.$$" 2>/dev/null
+    printf 'mux: cannot record the scroll offset in %s; the scrolled pane stays held\n' "$f" >&2
+  fi
+  return 1
+}
 
 # Print "<offset_from_bottom> <focused> <agent_status>" from one herdr `pane
 # get`, where <focused> is true, false or unknown (missing or not a boolean) and
@@ -922,15 +987,17 @@ _mux_composer_view(){
     MUX_COMPOSER_VIEW=0
     return 0
   fi
-  view=$(_mux_herdr_view) || return 1
+  view=$(_mux_herdr_view) || { _mux_still_reset; return 1; }
   read -r offset focused status <<< "$view"
-  if [ "$status" = blocked ]; then MUX_COMPOSER_WHY=blocked; return 1; fi
-  if [ "$offset" = 0 ]; then MUX_COMPOSER_VIEW=0; return 0; fi
-  [ "$MUX_SCREEN_SOURCE" != visible ] || return 1
+  if [ "$status" = blocked ]; then _mux_still_reset; MUX_COMPOSER_WHY=blocked; return 1; fi
+  if [ "$offset" = 0 ]; then _mux_still_reset; MUX_COMPOSER_VIEW=0; return 0; fi
   if [ "$focused" != false ]; then
+    _mux_still_reset
     [ "$focused" = true ] && MUX_COMPOSER_WHY=scrolled-focused
     return 1
   fi
+  [ "$MUX_SCREEN_SOURCE" != visible ] || return 1
+  if ! _mux_scroll_still "$offset"; then MUX_COMPOSER_WHY=scrolled-held; return 1; fi
   MUX_COMPOSER_VIEW="$offset unfocused"
   printf 'mux: pane %s is scrolled %s rows up and unfocused: reading its live bottom from the scrollback\n' \
     "$PANE" "$offset" >&2
@@ -945,9 +1012,11 @@ _mux_composer_view(){
 _mux_view_held(){ # $1 = the view both reads agreed on
   local view offset focused status
   [ "$1" = 0 ] && return 0
-  view=$(_mux_herdr_view) || return 1
+  view=$(_mux_herdr_view) || { _mux_still_reset; return 1; }
   read -r offset focused status <<< "$view"
-  [ "$focused" = false ] && [ "$offset unfocused" = "$1" ] && [ "$status" != blocked ]
+  [ "$focused" = false ] && [ "$offset unfocused" = "$1" ] && [ "$status" != blocked ] && return 0
+  _mux_still_reset   # the still-offset clock restarts too (I-1023 r4)
+  return 1
 }
 
 # One read of the composer: 0 when it is empty (or holds exactly $1), with the

@@ -89,7 +89,19 @@ STUB
   live composer-clear-a
   # The viewport 6 rows up shows transcript only: no composer, no status line.
   head -n 5 "$FX/composer-clear-a.txt" > "$SB/herdr/visible.txt"
+  # A watcher pass 10 min ago saw the pane unfocused at offset 6 (the
+  # still-offset rule, I-1023 r4): the cases before it test the two-read guard
+  # on a pane already held still. The r4 cases remove this and run the clock.
+  still_since 6 600
 }
+# Record the watcher's first sighting of the pane at offset $1, $2 seconds ago,
+# in the library's own record file ($3 = the session, default this seat's).
+still_since() {
+  ( . "$BIN/mux-lib.sh"; MUX=herdr PANE=w1:pX MUX_SESSION=${3:-$SID}
+    f=$(_mux_still_file) && mkdir -p "${f%/*}" &&
+      printf '%s %s\n' "$1" "$(( $(date +%s) - $2 ))" > "$f" )
+}
+still_file() { ( . "$BIN/mux-lib.sh"; MUX=herdr PANE=w1:pX MUX_SESSION=$SID; _mux_still_file ); }
 
 live() { cp "$FX/$1.txt" "$SB/herdr/recent.txt"; }   # the live bottom (scrollback)
 typed() { cat "$SB/typed.log"; }
@@ -167,6 +179,9 @@ out=$(send 1 mux_send_line /handoff)
 assert_eq "focused and scrolled: refused" "$out" "3 composer-busy (scrolled-focused)"
 assert_eq "focused and scrolled: nothing typed" "$(typed)" ""
 printf 'false\n' > "$SB/herdr/focused"
+# The focus restarted the still-offset clock (r4); the control is the same pane
+# once it has sat unfocused for 10 min.
+still_since 6 600
 out=$(send 1 mux_send_line /handoff)
 assert_eq "control: the same pane, unfocused, sends" "${out%% *}" 0
 sandbox_rm
@@ -216,11 +231,12 @@ done
 # A scroll during the wait is a person at the pane too.
 setup; at_wait 'echo 2 > "$SB/herdr/offset"'
 out=$(send 1 mux_send_line /handoff)
-assert_eq "scrolled again during the wait: refused" "$out" "3 composer-busy (changed)"
+# The second read sees a new offset: the still-offset clock restarts and holds it.
+assert_eq "scrolled again during the wait: refused" "$out" "3 composer-busy (scrolled-held)"
 sandbox_rm
 setup; printf '0\n' > "$SB/herdr/offset"; at_wait 'echo 6 > "$SB/herdr/offset"'
 out=$(send 1 mux_send_line /handoff)
-assert_eq "scrolled up during the wait: refused" "$out" "3 composer-busy (changed)"
+assert_eq "scrolled up during the wait: refused" "$out" "3 composer-busy (scrolled-held)"
 sandbox_rm
 
 echo "== the other refusals hold on a scrolled pane =="
@@ -735,6 +751,201 @@ assert_eq "8. a glob that matches nothing, outside the Persona root" \
 assert_eq "the Persona root itself is no seat, however spelled" \
   "$(persona_of "$SB/Persona/grants/..")" ""
 sandbox_rm
+
+echo "== rework r4-2: a scrolled pane passes only after its offset held still 10 min =="
+# The clock is $SB/now (MUX_CLOCK). Each tick is one watcher pass: one send
+# attempt. No record is seeded: the first pass is the first sighting.
+r4_setup() {
+  setup; rm -f "$(still_file)"
+  printf '#!/usr/bin/env bash\ncat "$SB/now"\n' > "$SB/clock"; chmod +x "$SB/clock"
+  export MUX_CLOCK="$SB/clock"
+}
+pass_at() { # $1 = epoch; prints the send's "rc reason (why)"
+  printf '%s\n' "$1" > "$SB/now"; send 1 mux_send_line /handoff
+}
+# The positive control: two reads 10 min apart, unfocused at one offset, an
+# empty composer. It must type the line.
+r4_setup
+assert_eq "first sighting at offset 6: held" "$(pass_at 10000)" "3 composer-busy (scrolled-held)"
+assert_eq "first sighting: nothing typed" "$(typed)" ""
+assert_contains "first sighting: the log says held" "$(cat "$SB/mux.err")" \
+  "pane w1:pX held: 6 rows up, unfocused, first seen at this offset"
+assert_eq "the sighting is recorded per pane and session" "$(cat "$(still_file)")" "6 10000"
+assert_eq "still for 3 min: held" "$(pass_at 10180)" "3 composer-busy (scrolled-held)"
+assert_eq "still for 9 min 59 s: held" "$(pass_at 10599)" "3 composer-busy (scrolled-held)"
+assert_eq "still for under 10 min: nothing typed" "$(typed)" ""
+assert_eq "still for 10 min, read again: the send goes" "$(pass_at 10600)" "0  ()"
+assert_eq "still for 10 min: exactly the line is typed" "$(typed)" "RUN /handoff"
+scrolled_seen "still for 10 min"
+sandbox_rm
+unset MUX_CLOCK
+# The watcher's own passes, on the real clock: the reload is retained until the
+# pane has held still, then delivered.
+reload_setup; rm -f "$(still_file)"
+watch
+assert_file "watcher, first sighting: the reload is retained" "$STATE/$SID.reload-pending"
+assert_eq "watcher, first sighting: nothing typed" "$(typed)" ""
+assert_contains "watcher, first sighting: held" "$(wlog)" "pane w1:pX held: 6 rows up"
+still_since 6 600
+watch
+assert_eq "watcher, 10 min later: the reload is typed" "$(typed)" "RUN $RELOAD"
+assert_no_file "watcher, 10 min later: the marker is cleared" "$STATE/$SID.reload-pending"
+sandbox_rm
+
+# The offset moved between two passes: the clock restarts at the new offset.
+r4_setup
+pass_at 10000 >/dev/null
+printf '4\n' > "$SB/herdr/offset"
+assert_eq "offset moved 6 -> 4 between passes, 10 min on: held" "$(pass_at 10600)" \
+  "3 composer-busy (scrolled-held)"
+assert_eq "offset moved: nothing typed" "$(typed)" ""
+assert_eq "offset moved: the clock restarted at the new offset" "$(cat "$(still_file)")" "4 10600"
+assert_eq "control: still at 4 for 10 more min, the send goes" "$(pass_at 11200)" "0  ()"
+sandbox_rm
+
+# A focus between passes restarts the clock, even once the pane is unfocused again.
+r4_setup
+pass_at 10000 >/dev/null
+printf 'true\n' > "$SB/herdr/focused"
+assert_eq "focused and scrolled: refused" "$(pass_at 10300)" "3 composer-busy (scrolled-focused)"
+assert_no_file "the focus dropped the sighting" "$(still_file)"
+printf 'false\n' > "$SB/herdr/focused"
+assert_eq "unfocused again, 10 min after the first sighting: held" "$(pass_at 10600)" \
+  "3 composer-busy (scrolled-held)"
+assert_eq "focus between passes: nothing typed" "$(typed)" ""
+assert_eq "control: 10 min after the focus left, the send goes" "$(pass_at 11200)" "0  ()"
+sandbox_rm
+
+# Back at the live bottom between passes: a later scroll is a new episode.
+r4_setup
+pass_at 10000 >/dev/null
+printf '0\n' > "$SB/herdr/offset"; pass_at 10300 >/dev/null
+printf '6\n' > "$SB/herdr/offset"; : > "$SB/typed.log"
+assert_eq "scrolled again after the live bottom, 10 min after the first sighting: held" \
+  "$(pass_at 10600)" "3 composer-busy (scrolled-held)"
+assert_eq "after the live bottom: nothing typed" "$(typed)" ""
+sandbox_rm
+
+# A new agent session in the pane: the old session's sighting does not count.
+r4_setup; still_since 6 3600 sess-old
+assert_eq "a sighting under another session: held" "$(pass_at "$(date +%s)")" \
+  "3 composer-busy (scrolled-held)"
+assert_eq "new session: nothing typed" "$(typed)" ""
+sandbox_rm
+
+# A record that cannot be read restarts the clock.
+for bad in 'garbage' '6' '6 10000 extra' '6 -5' '6 99999' ''; do
+  r4_setup; mkdir -p "$(dirname "$(still_file)")"; printf '%s\n' "$bad" > "$(still_file)"
+  assert_eq "record [$bad]: held" "$(pass_at 20000)" "3 composer-busy (scrolled-held)"
+  assert_eq "record [$bad]: the clock restarted" "$(cat "$(still_file)")" "6 20000"
+  sandbox_rm
+done
+r4_setup; rm -rf "$(dirname "$(still_file)")"; : > "$(dirname "$(still_file)")"
+assert_eq "a record folder that cannot be made: held" "$(pass_at 20000)" \
+  "3 composer-busy (scrolled-held)"
+assert_contains "a record that cannot be written says so" "$(cat "$SB/mux.err")" \
+  "cannot record the scroll offset"
+sandbox_rm
+# Odd things at the record's name: a dangling link, a link loop, a link to a
+# folder, a folder. Each is replaced by a real record, and the clock then runs.
+for odd in dangling loop dir-link dir; do
+  r4_setup; f=$(still_file); mkdir -p "${f%/*}" "$SB/elsewhere"
+  case "$odd" in
+    dangling) ln -s "$SB/gone/record" "$f" ;;
+    loop) ln -s "$f.b" "$f"; ln -s "$f" "$f.b" ;;
+    dir-link) ln -s "$SB/elsewhere" "$f" ;;
+    dir) mkdir "$f" ;;
+  esac
+  pass_at 10000 >/dev/null
+  if [ "$odd" = dir ]; then
+    # rm -f cannot remove a folder: no record can be kept, so held for good.
+    assert_eq "$odd at the record: held, never sent" "$(pass_at 10600)" "3 composer-busy (scrolled-held)"
+    assert_contains "$odd at the record: says it cannot record" "$(cat "$SB/mux.err")" \
+      "cannot record the scroll offset"
+  else
+    assert_eq "$odd at the record: replaced by a real record" \
+      "$([ -f "$f" ] && [ ! -L "$f" ] && cat "$f")" "6 10000"
+    assert_eq "$odd at the record: still 10 min, the send goes" "$(pass_at 10600)" "0  ()"
+  fi
+  assert_eq "$odd at the record: nothing written elsewhere" "$(ls -A "$SB/elsewhere")" ""
+  sandbox_rm
+done
+# A record folder the process cannot read: held, never sent.
+r4_setup; f=$(still_file); mkdir -p "${f%/*}"; chmod 000 "${f%/*}"
+if [ -r "${f%/*}" ]; then
+  _pass "unreadable record folder (skipped: running as a user who reads mode-000 folders)"
+else
+  pass_at 10000 >/dev/null
+  assert_eq "an unreadable record folder: held at 10 min" "$(pass_at 10600)" \
+    "3 composer-busy (scrolled-held)"
+fi
+chmod 755 "${f%/*}"
+sandbox_rm
+# A pane id or session id with a space, quotes, a ~, a relative ../ or a glob
+# names one file inside the record folder, never a path outside it.
+setup
+# shellcheck disable=SC2088  # the literal, unexpanded tilde is the case under test
+for id in "it's \"q\" s" '~/x' '../../escape' 'sess-*'; do
+  f=$( . "$BIN/mux-lib.sh"; MUX=herdr PANE='w1:p 1' MUX_SESSION=$id; _mux_still_file )
+  assert_eq "session [$id]: the record stays in scroll-still/" "${f%/*}" "$STATE/scroll-still"
+  assert_not_contains "session [$id]: no / in the name" "${f##*/}" "/"
+  case "${f##*/}" in *[!A-Za-z0-9._-]*) _fail "session [$id]: unsafe name ${f##*/}" ;; *) _pass "session [$id]: a safe name" ;; esac
+done
+sandbox_rm
+# The 10 min is a named constant; the environment cannot shorten it.
+r4_setup; pass_at 10000 >/dev/null
+assert_eq "MUX_SCROLL_STILL_S=1 in the environment: still held at 9 min" \
+  "$(MUX_SCROLL_STILL_S=1 pass_at 10540)" "3 composer-busy (scrolled-held)"
+sandbox_rm
+unset MUX_CLOCK
+
+# A focus seen only on the final check before the keys restarts the clock too.
+setup
+out=$(send 1 late_send 'echo true > "$SB/herdr/focused"' /handoff)
+assert_eq "focused right before the keys: refused" "$out" "3 composer-busy (changed)"
+assert_no_file "focused right before the keys: the sighting is dropped" "$(still_file)"
+sandbox_rm
+
+echo "== rework r4-5: a free-text draft refuses, scrolled or at the bottom =="
+# Several plain lines in the composer, one with a ❯ inside a sentence: the
+# accidental draft the guard is for (the threat model in mux-lib.sh).
+draft_screen() {
+  python3 - "$FX/composer-clear-a.txt" "$SB/herdr/recent.txt" <<'PY'
+import sys
+from pathlib import Path
+s = Path(sys.argv[1]).read_text()
+draft = ("❯ Thanks, two things before you go on:\n"
+         "  first, the table in section 2 is off by one row\n"
+         "  second, when the prompt shows ❯ again, wait for me\n"
+         "  and do not run the migration yet\n")
+assert "❯\n" in s
+Path(sys.argv[2]).write_text(s.replace("❯\n", draft, 1))
+PY
+}
+for off in 6 0; do
+  setup; printf '%s\n' "$off" > "$SB/herdr/offset"; draft_screen
+  out=$(send 1 mux_send_line /handoff)
+  assert_eq "offset $off: a several-line free-text draft refuses" "$out" "3 composer-busy (text)"
+  assert_eq "offset $off: the draft: nothing typed" "$(typed)" ""
+  live composer-clear-a
+  out=$(send 1 mux_send_line /handoff)
+  assert_eq "control, offset $off: the same pane without the draft sends" "${out%% *}" 0
+  sandbox_rm
+done
+
+echo "== rework r4-3: a location with a space or a + in the status row still sends =="
+for loc in 'my repo@main [primary]' 'demo@feature+ok [wt:trial+1]'; do
+  for off in 6 0; do
+    setup; printf '%s\n' "$off" > "$SB/herdr/offset"
+    { cat "$FX/composer-clear-a.txt"
+      printf '   🔴 AUTO-HANDOFF: ARMED  ⟨cc:sess-a⟩  Opus 4.8 172.3k (17.0%%)  %s\n' "$loc"; } \
+      > "$SB/herdr/recent.txt"
+    out=$(send 1 mux_send_line /handoff)
+    assert_eq "offset $off: '$loc' in the status row sends" "$out" "0  ()"
+    assert_eq "offset $off: '$loc': exactly the line is typed" "$(typed)" "RUN /handoff"
+    sandbox_rm
+  done
+done
 
 echo "== rework 11: every pane read named a source the guard must use =="
 assert_eq "no pane read asked for any source but recent-unwrapped or visible" \
