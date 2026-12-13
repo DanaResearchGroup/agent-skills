@@ -42,17 +42,24 @@ alert_record_write(){ # $1 sid; writes al_episode, al_slack, al_lane
 }
 alert_sent(){ case "$1" in 'sent '*|'unposted '*) return 0 ;; esac; return 1; }   # unposted: settled, logged by the poster
 
+# A tab label (stdin) made safe for a lane line, on stdout: the cache badge
+# dropped, and at most 80 characters. The lane refuses control and format
+# characters (an emoji's zero-width joiner is one), and a byte cut could split a
+# character: work in characters. The one label cleaner: mux-lib.sh's owner
+# notice uses it too (I-1023).
+alert_label_clean(){
+  sed -E 's/ (⌛[0-9]+s|•cold)$//' | python3 -c '
+import sys, unicodedata
+s = sys.stdin.buffer.read().decode("utf-8", "replace")
+s = "".join(c for c in s if unicodedata.category(c)[0] != "C" and unicodedata.category(c) not in ("Zl", "Zp"))
+print(s.strip()[:80], end="")' 2>/dev/null
+}
+
 # The seat's name: its herdr tab label (without the cache badge), never a pane id.
 alert_seat_label(){ # $1 sid; needs mux_init
   local l=""
   command -v mux_tab_label >/dev/null 2>&1 && l=$(mux_tab_label 2>/dev/null | head -n1)
-  # The lane refuses control and format characters (an emoji's zero-width
-  # joiner is one), and a byte cut could split a character: work in characters.
-  l=$(printf '%s' "$l" | sed -E 's/ (⌛[0-9]+s|•cold)$//' | python3 -c '
-import sys, unicodedata
-s = sys.stdin.buffer.read().decode("utf-8", "replace")
-s = "".join(c for c in s if unicodedata.category(c)[0] != "C" and unicodedata.category(c) not in ("Zl", "Zp"))
-print(s.strip()[:80], end="")' 2>/dev/null) || l=""
+  l=$(printf '%s' "$l" | alert_label_clean) || l=""
   if [ -n "$l" ]; then printf "'%s'" "$l"; else printf 'an unlabelled seat (session %s)' "${1:0:8}"; fi
 }
 

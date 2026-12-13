@@ -584,16 +584,26 @@ its panes sit in `.../scm-pm2`, and the ticket label on `wH:p28` is what makes `
   the composer must hold exactly our text, so one send costs 31 s, not 61 s. Codex's footer is read
   by its fixed shape (model row, keys row, split-off `N% context left`, each at most once), so a
   draft line that reads like a footer row is still a draft. A scrolled pane alone is not a person
-  (I-1023): the auto-handoff watcher (`MUX_SCROLLED_OK=1`) still types its reload, `/handoff` or
-  `/compact` into a scrolled herdr pane when the pane is unfocused, its live bottom was read from
-  the scrollback (never the viewport), and both reads agree on composer, scroll offset and focus. A
-  focused scrolled pane refuses as `scrolled-focused`, and every other sender, and tmux copy mode,
-  still refuses a scrolled pane. Nothing pages: a send that one tool has deferred this way for
-  10 min leaves the seat one line in its lane inbox through `session-send`, naming the tool, the
-  command and the reason, and sends the same line once to the seat's owner: the plane's
-  `.pm/config.json` `persona` for a PM manager seat (its workdir is the plane's primary checkout),
-  `persona:method` for a Persona seat; never Slack, never the PI. A send that goes through resets
-  the count. Tests: `test/test-scrolled-pane.sh`. The 30 s
+  (I-1023): the auto-handoff watcher still types its reload, `/handoff` or `/compact` into a
+  scrolled herdr pane when the pane is unfocused, its live bottom was read from the scrollback
+  (never the viewport), both reads agree on composer, scroll offset and focus, and one more read of
+  offset and focus right before the keys still agrees. Its opt-in (`MUX_SCROLLED_OK=1`) is set after
+  it sources `mux-lib.sh`, which drops any inherited copy, so no other sender can inherit it. A
+  focused scrolled pane refuses as `scrolled-focused`; every other sender, and tmux copy mode,
+  still refuses a scrolled pane. Known limits, held by no check here: herdr reports no input
+  events, so two equal reads cannot prove that nobody scrolled, focused, typed and erased, and put
+  everything back in between (the at-bottom two-read rule has the same limit); and a scrollback
+  read is trusted to be current: the parser requires the composer to be the lowest box, with at
+  most 6 rows under it, and the seat's tag must sit in the last 12 rows, but a stale read of the
+  same session that meets both would pass. Nothing pages: a send that one tool has deferred this
+  way for 10 min leaves the seat one line in its lane inbox through `session-send`, naming the
+  tool, the command and the reason, and sends the same line to the seat's owner: the plane's
+  `.pm/config.json` `persona` for a PM manager seat (its workdir, symbolic links and `..`
+  resolved, is the plane's primary checkout), `persona:method` for a Persona seat (only a
+  `persona:<name>` value of `AUTODEV_ALERT_LANE_TO` replaces it); never Slack, never the PI. The
+  owner's copy keeps its own flag, set only when the lane answers DELIVERED or QUEUED, so a failed
+  one is tried again at the next refusal. A send that goes through resets the count. Tests:
+  `test/test-scrolled-pane.sh`. The 30 s
   wait runs under each caller's lock (the watcher's cycle lock, the resume lock, the PM-nudger's
   cycle lock); every other taker of those locks skips and retries, none blocks on them. Two callers
   cannot wait for their next tick. The resume watcher runs from Stop events, and clearing a draft

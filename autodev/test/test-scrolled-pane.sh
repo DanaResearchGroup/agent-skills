@@ -7,7 +7,8 @@
 # lane. These cases run the REAL mux-lib.sh (and the real watcher for the
 # reload) against a fake herdr that keeps the viewport and the scrollback
 # apart: `pane read --source visible` serves the scrolled viewport (no
-# composer in it), every other source serves the live bottom, and `pane get`
+# composer in it), `--source recent-unwrapped` serves the live bottom, any other
+# source fails and is recorded (the last case asserts none), and `pane get`
 # reports the scroll offset and the focus from files the test sets. Each case
 # that refuses is paired with the same scrolled pane minus the one thing that
 # refuses, which sends: so no case passes on a pane that was never scrolled, or
@@ -21,6 +22,12 @@ SID=sess-a
 FX="$SKILL_DIR/test/fixtures/panes"
 ORIG_PATH=$PATH
 export AUTODEV_POLL=0.01
+# Every `pane read` with a source other than recent-unwrapped or visible lands
+# here; the last case asserts it stayed empty. Outside the sandboxes, which each
+# case removes.
+BAD_SOURCES=$(mktemp "${TMPDIR:-/tmp}/scrolled-bad-source.XXXXXX")
+export BAD_SOURCES
+trap 'rm -f "$BAD_SOURCES"' EXIT
 
 setup() {
   sandbox_new
@@ -52,7 +59,17 @@ case "${1:-} ${2:-}" in
       printf '%s\n' "$source" >> "$SB/reads.log"
       case "$source" in
         visible) cat "$H/visible.txt" ;;
-        *) [ -f "$H/recent.txt" ] || exit 1; cat "$H/recent.txt" ;;
+        recent-unwrapped)
+          # recent-budget, when set: how many more scrollback reads succeed.
+          if [ -f "$H/recent-budget" ]; then
+            b=$(cat "$H/recent-budget")
+            [ "$b" -gt 0 ] || exit 1
+            echo $(( b - 1 )) > "$H/recent-budget"
+          fi
+          [ -f "$H/recent.txt" ] || exit 1; cat "$H/recent.txt" ;;
+        # Any other source (recent, a typo, none given) is not what the guard
+        # must read: fail loudly, so a wrong source can never pass a case.
+        *) printf 'BAD-SOURCE %s\n' "$source" >> "$BAD_SOURCES"; exit 65 ;;
       esac ;;
   "pane run") printf 'RUN %s\n' "$4" >> "$SB/typed.log" ;;
   "pane send-text") printf 'TEXT %s\n' "$4" >> "$SB/typed.log" ;;
@@ -210,10 +227,20 @@ out=$(send 1 mux_send_line /handoff)
 assert_eq "an open dialog on a scrolled pane refuses" "$out" "3 dialog ()"
 assert_eq "dialog: nothing typed" "$(typed)" ""
 sandbox_rm
-# With no scrollback read the screen comes from the scrolled viewport: refused.
-setup; rm -f "$SB/herdr/recent.txt"; cp "$FX/composer-clear-a.txt" "$SB/herdr/visible.txt"
+# With no scrollback read the screen comes from the scrolled viewport: refused
+# by the composer guard's own viewport rule. The scrollback serves the first two
+# reads (the dialog check and the presence check, which so pass), then fails, so
+# the composer's first read falls back to a viewport that shows a clear
+# composer: only the viewport rule can refuse it, before any quiet wait.
+setup; printf '2\n' > "$SB/herdr/recent-budget"; cp "$FX/composer-clear-a.txt" "$SB/herdr/visible.txt"
 out=$(send 1 mux_send_line /handoff)
-assert_eq "a viewport-only read of a scrolled pane refuses" "${out%% *}" 3
+assert_eq "a viewport-only composer read of a scrolled pane refuses as scrolled" "$out" \
+  "3 composer-busy (scrolled)"
+# reads.log: the dialog and presence reads (served), the composer's scrollback
+# read (failed), then its fallback to the viewport.
+assert_eq "viewport-only: only the composer read fell back to the viewport" \
+  "$(paste -sd' ' "$SB/reads.log")" "recent-unwrapped recent-unwrapped recent-unwrapped visible"
+assert_eq "viewport-only: refused before any quiet wait" "$(cat "$SB/mux-sleeps")" ""
 assert_eq "viewport-only: nothing typed" "$(typed)" ""
 sandbox_rm
 # tmux copy mode takes keys itself: the opt-in never covers it.
@@ -233,6 +260,88 @@ assert_eq "tmux in copy mode refuses even with the opt-in" "$out" "3 (scrolled)"
 assert_eq "tmux copy mode: nothing typed" "$(typed)" ""
 sandbox_rm
 
+echo "== rework 2: the view is read once more, after the second read, right before the send =="
+# A person acts after the second composer read and before the keys go: the
+# fake pane changes as soon as that read returns. $1 = the change to make.
+change_after_second_read() {
+  CHANGE=$1
+  eval "$(declare -f _mux_composer_read | sed '1s/_mux_composer_read/_real_composer_read/')"
+  # shellcheck disable=SC2329  # mux-lib.sh's guard calls it by this name
+  _mux_composer_read(){
+    local rc
+    _real_composer_read "$@"; rc=$?
+    COMPOSER_READS=$(( ${COMPOSER_READS:-0} + 1 ))
+    [ "$COMPOSER_READS" = 2 ] && eval "$CHANGE"
+    return "$rc"
+  }
+}
+late_send() { change_after_second_read "$1"; shift; mux_send_line "$@"; }
+setup
+out=$(send 1 late_send 'echo true > "$SB/herdr/focused"' /handoff)
+assert_eq "focused after the second read: refused as a person" "$out" "3 composer-busy (changed)"
+assert_eq "focused after the second read: nothing typed" "$(typed)" ""
+assert_eq "focused after the second read: both reads ran (one quiet wait)" "$(cat "$SB/mux-sleeps")" 30
+sandbox_rm
+setup
+out=$(send 1 late_send 'echo 2 > "$SB/herdr/offset"' /handoff)
+assert_eq "scrolled after the second read: refused as a person" "$out" "3 composer-busy (changed)"
+assert_eq "scrolled after the second read: nothing typed" "$(typed)" ""
+sandbox_rm
+setup
+out=$(send 1 late_send ':' /handoff)
+assert_eq "control: nothing changes after the second read, the send goes" "${out%% *}" 0
+assert_eq "control: exactly the line is typed" "$(typed)" "RUN /handoff"
+sandbox_rm
+
+echo "== rework 3: the composer must be the last box, with only status rows under it =="
+# A read whose clear composer is not the lowest thing on the screen (more than
+# MAX_STATUS rows under it, or a lower box with a draft) is no clear composer.
+setup
+{ cat "$FX/composer-clear-a.txt"; for i in 1 2 3 4 5 6 7; do printf 'later output row %s\n' "$i"; done; } \
+  > "$SB/herdr/recent.txt"
+out=$(send 1 mux_send_line /handoff)
+assert_eq "a clear box with 9 rows under it refuses" "$out" "3 composer-busy (text)"
+assert_eq "rows under the box: nothing typed" "$(typed)" ""
+sandbox_rm
+setup
+cat "$FX/composer-clear-a.txt" "$FX/composer-typed.txt" > "$SB/herdr/recent.txt"
+out=$(send 1 mux_send_line /handoff)
+assert_eq "a clear box above a lower box with a draft refuses" "$out" "3 composer-busy (text)"
+assert_eq "two boxes: nothing typed" "$(typed)" ""
+sandbox_rm
+
+echo "== rework 4: the opt-in is never inherited by another sender =="
+# pm-nudge-sweep.sh and session-resume-watch.sh each source mux-lib.sh in their
+# own process. An exported MUX_SCROLLED_OK=1 in their environment must not let
+# them through a scrolled pane. Each runs in a fresh bash, as those scripts do.
+other_sender() { # $1 = offset; $2.. = the sender's own call after sourcing
+  local off=$1; shift
+  printf '%s\n' "$off" > "$SB/herdr/offset"
+  MUX_SCROLLED_OK=1 BIN="$BIN" SID="$SID" bash -c '
+    . "$BIN/mux-lib.sh"
+    '"$*"' 2>/dev/null; rc=$?
+    printf "%s %s (%s)" "$rc" "${MUX_REFUSAL_REASON:-}" "${MUX_COMPOSER_WHY:-}"'
+}
+setup
+# pm-nudge-sweep.sh's own send: MUX/PANE set inline, no mux_init.
+out=$(other_sender 6 'MUX=herdr PANE=w1:pX mux_stage_text "nudge text"')
+assert_eq "pm-nudge send path, opt-in exported: a scrolled pane refuses" "$out" \
+  "3 composer-busy (scrolled)"
+assert_eq "pm-nudge, opt-in exported: nothing typed" "$(typed)" ""
+out=$(other_sender 0 'MUX=herdr PANE=w1:pX mux_stage_text "nudge text"')
+assert_eq "control: the same pm-nudge send at the live bottom goes" "${out%% *}" 0
+: > "$SB/typed.log"
+# session-resume-watch.sh's send: mux_init, then mux_send_line.
+out=$(other_sender 6 'mux_init "$SID"; mux_send_line continue')
+assert_eq "resume watcher, opt-in exported: a scrolled pane refuses" "$out" \
+  "3 composer-busy (scrolled)"
+assert_eq "resume watcher, opt-in exported: nothing typed" "$(typed)" ""
+# The watcher sets it after sourcing: its children never see it.
+out=$(MUX_SCROLLED_OK=1 bash -c '. "$1/mux-lib.sh"; MUX_SCROLLED_OK=1
+  printf "%s/%s" "$MUX_SCROLLED_OK" "$(bash -c "printf %s \"\${MUX_SCROLLED_OK-unset}\"")"' _ "$BIN")
+assert_eq "the watcher's own opt-in holds in its shell and is not exported" "$out" "1/unset"
+sandbox_rm
+
 echo "== G-b: the 10-min notice also reaches the seat's owner, once per episode =="
 # The clock is $SB/now (MUX_CLOCK); session-send is faked by AUTODEV_LANE_CMD,
 # which logs each call to lane.log and answers QUEUED (75). The Slack command
@@ -240,7 +349,23 @@ echo "== G-b: the 10-min notice also reaches the seat's owner, once per episode 
 gb_setup() { # $1 = the seat's workdir, under the new sandbox
   setup; printf '0\n' > "$SB/herdr/offset"; live composer-typed
   printf '#!/usr/bin/env bash\ncat "$SB/now"\n' > "$SB/clock"
-  printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >> "$SB/lane.log"\nexit 75\n' > "$SB/fake-lane"
+  cat > "$SB/fake-lane" <<'STUB'
+#!/usr/bin/env bash
+# The real lane refuses control and format characters (an emoji's zero-width
+# joiner is one): such a line is REFUSED, not delivered.
+if printf '%s' "$*" | LC_ALL=C grep -qF $'\xe2\x80\x8d'; then
+  printf 'REFUSED %s\n' "$*" >> "$SB/lane.log"; exit 2
+fi
+# lane-fail-owner: the next notice to a Persona fails once (a lane outage).
+case "$*" in
+  *"--to persona:"*)
+    if [ -f "$SB/lane-fail-owner" ]; then
+      rm -f "$SB/lane-fail-owner"; printf 'FAILED %s\n' "$*" >> "$SB/lane.log"; exit 1
+    fi ;;
+esac
+printf '%s\n' "$*" >> "$SB/lane.log"
+exit 75
+STUB
   chmod +x "$SB/clock" "$SB/fake-lane"
   : > "$SB/lane.log"
   export MUX_CLOCK="$SB/clock" AUTODEV_LANE_CMD="$SB/fake-lane" MUX_SENDER=auto-handoff-watch
@@ -252,7 +377,8 @@ plane() { # $1 = dir, $2 = persona JSON value; a plane's primary checkout
   printf '{"persona": %s, "slug": "demo"}\n' "$2" > "$1/.pm/config.json"
 }
 ticks() { local t; for t in "$@"; do printf '%s\n' "$t" > "$SB/now"; send 1 mux_send_line /handoff >/dev/null; done; }
-to_lines() { grep -o -- '--to [^ ]*' "$SB/lane.log"; }
+# The lines the lane took (not REFUSED or FAILED).
+to_lines() { grep -v -e '^REFUSED ' -e '^FAILED ' "$SB/lane.log" | grep -o -- '--to [^ ]*'; }
 no_page() {
   assert_no_file "$1: nothing paged (no Slack, no PI)" "$SB/real-send-attempt"
   assert_not_contains "$1: no lane line to anyone but the seat and its owner" \
@@ -307,6 +433,57 @@ for case in worktree null plain; do
   assert_eq "$case: only the seat's own lane" "$(to_lines)" "--to w1:pX"
   sandbox_rm
 done
+
+echo "== rework 5: the owner target from AUTODEV_ALERT_LANE_TO must be a Persona =="
+gb_setup Persona/grants/work; mkdir -p "$SB/Persona/grants/work"
+AUTODEV_ALERT_LANE_TO=w1:pPI ticks 1000 1300 1600 1900
+assert_eq "a raw pane id as the Methods route: no owner notice, only the seat's lane" \
+  "$(to_lines)" "--to w1:pX"
+assert_contains "the refusal says why" "$(cat "$SB/mux.err")" \
+  "AUTODEV_ALERT_LANE_TO=w1:pPI is not persona:<name>"
+sandbox_rm
+gb_setup Persona/grants/work; mkdir -p "$SB/Persona/grants/work"
+AUTODEV_ALERT_LANE_TO=persona:methods-two ticks 1000 1300 1600
+assert_eq "control: a persona:<name> route is taken" "$(to_lines)" \
+  "$(printf -- '--to w1:pX\n--to persona:methods-two')"
+sandbox_rm
+
+echo "== rework 7: a failed owner notice is tried again, once it is taken no more =="
+gb_setup Code/demo-pm; plane "$SB/Code/demo-pm" '"teacher"'; : > "$SB/lane-fail-owner"
+ticks 1000 1300 1600
+assert_eq "10 min, the owner's lane fails: the seat's notice went" "$(to_lines)" "--to w1:pX"
+assert_eq "10 min: the owner notice was tried once" "$(grep -c '^FAILED ' "$SB/lane.log")" 1
+ticks 1780
+assert_eq "the next tick sends the owner notice once" "$(to_lines)" \
+  "$(printf -- '--to w1:pX\n--to persona:teacher')"
+ticks 1960 2140
+assert_eq "later ticks send nothing more" "$(grep -c . "$SB/lane.log")" 3
+ids=$(grep -- '--to persona:teacher' "$SB/lane.log" | grep -o -- '--id m-[0-9a-f]*' | sort -u | grep -c .)
+assert_eq "the retry keeps the failed try's message id" "$ids" 1
+sandbox_rm
+
+echo "== rework 8: two seats with one owner never share a message id =="
+# Two herdr servers can each hold a pane w1:p1: same pane id, same sender,
+# same first refusal second, same owner. Only the agent session differs.
+gb_setup Code/demo-pm
+for s in sess-a sess-b; do
+  ( . "$BIN/mux-lib.sh"; MUX=herdr PANE=w1:p1 MUX_SESSION=$s
+    mux_lane_notice 1000 "a notice" persona:teacher 2>/dev/null )
+done
+assert_eq "one owner notice per seat, each with its own id" \
+  "$(grep -o -- '--id m-[0-9a-f]*' "$SB/lane.log" | sort -u | grep -c .)" 2
+sandbox_rm
+
+echo "== rework 10: a tab label the lane would refuse still delivers =="
+gb_setup Code/demo-pm; plane "$SB/Code/demo-pm" '"teacher"'
+printf 'dev \xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x92\xbb seat\n' > "$SB/herdr/tab-label"
+ticks 1000 1300 1600
+assert_eq "a label holding a zero-width joiner: the owner notice is delivered" "$(to_lines)" \
+  "$(printf -- '--to w1:pX\n--to persona:teacher')"
+assert_eq "nothing was refused by the lane" "$(grep -c '^REFUSED ' "$SB/lane.log")" 0
+assert_contains "the label keeps its visible characters" "$(grep -- '--to persona:' "$SB/lane.log")" \
+  "(tab \"dev $(printf '\xf0\x9f\x91\xa9\xf0\x9f\x92\xbb') seat\")"
+sandbox_rm
 unset MUX_CLOCK MUX_SENDER AUTODEV_PERSONA_ROOT
 
 echo "== G-b: the owner lookup on odd workdirs =="
@@ -344,6 +521,60 @@ chmod 755 "$SB/locked"
 assert_eq "8. a glob that matches nothing" "$(owner_of "$SB/Code/*-nomatch")" "rc=0"
 assert_eq "a malformed persona value names no one" \
   "$(plane "$P" '"te acher"'; owner_of "$P")" "rc=0"
+
+echo "== rework 9: the plane's persona is read strictly =="
+plane "$P" '"teacher\n"'
+assert_eq "a persona with a trailing newline names no one" "$(owner_of "$P")" "rc=0"
+printf '{"persona": "teacher"}}\n' > "$P/.pm/config.json"
+assert_eq "malformed JSON after a valid value names no one" "$(owner_of "$P")" "rc=0"
+printf '{"persona": "teacher"}\n{"persona": "engineer"}\n' > "$P/.pm/config.json"
+assert_eq "two JSON documents name no one" "$(owner_of "$P")" "rc=0"
+plane "$P" '"teacher"'
+assert_eq "control: the same plane, well formed, names its Persona" "$(owner_of "$P")" \
+  "$(printf 'persona:teacher\nrc=0')"
+
+echo "== rework 6: the workdir's spelling cannot change its owner =="
+mkdir -p "$SB/Persona/method" "$SB/Persona/grants/work"
+assert_eq "Persona/method/../grants is the grants seat: Methods owns it" \
+  "$(owner_of "$SB/Persona/method/../grants/work")" "$(printf 'persona:method\nrc=0')"
+assert_eq "Persona/grants/../method is the Method seat itself: no owner" \
+  "$(owner_of "$SB/Persona/grants/../method")" "rc=0"
+ln -s "$SB/Persona/grants" "$SB/into-grants"
+assert_eq "3. a symbolic link into a Persona folder is that Persona: Methods owns it" \
+  "$(owner_of "$SB/into-grants/work")" "$(printf 'persona:method\nrc=0')"
+ln -s "$SB/Persona/method" "$SB/into-method"
+assert_eq "3. a symbolic link to the Method folder is the Method seat: no owner" \
+  "$(owner_of "$SB/into-method")" "rc=0"
+# The other input forms, against autodev_persona_name (threshold-lib.sh), which
+# the token line and the owner lookup share.
+persona_of() ( . "$BIN/threshold-lib.sh"; AUTODEV_PERSONA_ROOT="$SB/Persona" autodev_persona_name "$1" )
+ln -s "$SB/Persona/grants/gone" "$SB/dangling-grants"
+assert_eq "1. a dangling link into a Persona folder resolves to that Persona" \
+  "$(persona_of "$SB/dangling-grants")" grants
+ln -s "$SB/Persona/grants/loop-b" "$SB/Persona/grants/loop-a"
+ln -s "$SB/Persona/grants/loop-a" "$SB/Persona/grants/loop-b"
+assert_eq "2. a link loop under a Persona folder does not resolve: no Persona" \
+  "$(persona_of "$SB/Persona/grants/loop-a")" ""
+assert_eq "3. a link to a Persona folder" "$(persona_of "$SB/into-grants")" grants
+# shellcheck disable=SC2088  # the literal, unexpanded tilde is the case under test
+assert_eq "4. an unexpanded ~ is no Persona" "$(persona_of '~/Persona/grants')" ""
+assert_eq "5. a relative path is no Persona" \
+  "$(cd "$SB" && persona_of 'Persona/grants')" ""
+mkdir -p "$SB/Persona/it's \"q\" x/w"
+assert_eq "6. spaces and quotes in a Persona name" "$(persona_of "$SB/Persona/it's \"q\" x/w")" \
+  "it's \"q\" x"
+mkdir -p "$SB/Persona/grants/locked/inner"; chmod 000 "$SB/Persona/grants/locked"
+assert_eq "7. an unreadable parent inside a Persona folder" \
+  "$(persona_of "$SB/Persona/grants/locked/inner")" grants
+chmod 755 "$SB/Persona/grants/locked"
+assert_eq "8. a glob that matches nothing, outside the Persona root" \
+  "$(persona_of "$SB/Code/*-nomatch")" ""
+assert_eq "the Persona root itself is no seat, however spelled" \
+  "$(persona_of "$SB/Persona/grants/..")" ""
 sandbox_rm
+
+echo "== rework 11: every pane read named a source the guard must use =="
+assert_eq "no pane read asked for any source but recent-unwrapped or visible" \
+  "$(cat "$BAD_SOURCES")" ""
 
 finish

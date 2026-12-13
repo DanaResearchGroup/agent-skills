@@ -39,6 +39,8 @@ _HERE="$(cd "$(dirname "$0")" && pwd)"
 # Every line this watcher types is one it owes the seat (the reload, /handoff,
 # /compact). A scrolled herdr pane alone does not refuse them: an unfocused one
 # whose live bottom reads clear and quiet twice still takes them (I-1023).
+# Set after sourcing mux-lib.sh (which drops any inherited copy) and never
+# exported: no child of this watcher inherits the opt-in.
 # shellcheck disable=SC2034  # read by mux-lib.sh
 MUX_SCROLLED_OK=1
 [ -f "$_HERE/request-lib.sh" ] && . "$_HERE/request-lib.sh"
