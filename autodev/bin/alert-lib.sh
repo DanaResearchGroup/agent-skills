@@ -42,17 +42,25 @@ alert_record_write(){ # $1 sid; writes al_episode, al_slack, al_lane
 }
 alert_sent(){ case "$1" in 'sent '*|'unposted '*) return 0 ;; esac; return 1; }   # unposted: settled, logged by the poster
 
-# A tab label (stdin) made safe for a lane line, on stdout: the cache badge
-# dropped, and at most 80 characters. The lane refuses control and format
-# characters (an emoji's zero-width joiner is one), and a byte cut could split a
-# character: work in characters. The one label cleaner: mux-lib.sh's owner
-# notice uses it too (I-1023).
-alert_label_clean(){
-  sed -E 's/ (⌛[0-9]+s|•cold)$//' | python3 -c '
+# Text (stdin) made safe for a lane line, on stdout, at most $1 characters
+# (default 200). The lane refuses control and format characters (Cc, Cf, Zl,
+# Zp; an emoji's zero-width joiner is one): every C* and Zl/Zp character is
+# dropped, the rest kept. A byte cut could split a character: work in
+# characters. The one copy of the rule: the label cleaner below and mux-lib.sh's
+# long-wait notices (the label, and the text a tool waits to type) use it
+# (I-1023 r7).
+alert_lane_clean(){ # [$1 = max characters]
+  python3 -c '
 import sys, unicodedata
 s = sys.stdin.buffer.read().decode("utf-8", "replace")
 s = "".join(c for c in s if unicodedata.category(c)[0] != "C" and unicodedata.category(c) not in ("Zl", "Zp"))
-print(s.strip()[:80], end="")' 2>/dev/null
+print(s.strip()[:int(sys.argv[1])], end="")' "${1:-200}" 2>/dev/null
+}
+
+# A tab label (stdin) made safe for a lane line, on stdout: the cache badge
+# dropped, and at most 80 characters (I-1023).
+alert_label_clean(){
+  sed -E 's/ (⌛[0-9]+s|•cold)$//' | alert_lane_clean 80
 }
 
 # The seat's name: its herdr tab label (without the cache badge), never a pane id.

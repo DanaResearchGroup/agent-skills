@@ -224,6 +224,9 @@ _mux_claim_herdr(){ # $1 sid; uses the resolved MUX/PANE
 mux_init(){ # $1 = sid
   local sid="$1" v
   MUX=""; PANE=""; TAB=""; MUX_SESSION="$sid"; MUX_SERVER_TAG=""
+  # No pane get of this seat's pane yet: a terminal read for another seat must
+  # not name the record a still-offset reset clears (I-1023 r7).
+  MUX_VIEW_TERM=""; MUX_VIEW_ASESS=""
   [ -s "$STATE/$sid.herdr-tab" ] && TAB=$(cat "$STATE/$sid.herdr-tab" 2>/dev/null)
   if [ -s "$STATE/$sid.herdr-pane" ]; then
     v=$(cat "$STATE/$sid.herdr-pane" 2>/dev/null)
@@ -917,9 +920,11 @@ _mux_pane_at_bottom(){
 # the live bottom, a `blocked` pane, a pane get that fails, a new terminal or
 # session, a record that cannot be read, and any refusal on the way to the keys
 # other than this hold itself (a dialog, a presence refusal, an unreadable
-# screen, a draft, the watcher's busy gate) start the clock again. A record
-# that cannot be removed leaves a mark in $STATE/scroll-still-reset/, and the
-# pane is held until a later reset succeeds. Until the rule holds the pane is
+# screen, a draft, the watcher's busy gate) start the clock again, for this
+# pane's record only: never the record of another server's pane of the same id
+# (I-1023 r7). A record that cannot be removed leaves a mark in
+# $STATE/scroll-still-reset/<pane>.<our session>, and this seat's pane is held
+# until a later reset succeeds. Until the rule holds the pane is
 # held: it refuses as composer-busy (scrolled-held), as a scrolled pane did
 # before I-1023.
 MUX_SCROLL_STILL_S=600   # tests set it after sourcing; the environment cannot
@@ -957,20 +962,36 @@ _mux_still_key(){
   printf '%s/%s' "${MUX_SESSION:-}" "${MUX_VIEW_ASESS:-}" | tr -c 'A-Za-z0-9._-' '_'
 }
 
-# Something other than "unfocused at one offset" was seen: the clock restarts,
-# on every terminal this pane id has a record for. Non-zero when a record may
-# be left (a folder that cannot be written or listed, a folder at the record's
-# name): a mark then holds the pane until a later reset succeeds.
+# Something other than "unfocused at one offset" was seen: the clock restarts
+# for this pane only (I-1023 r7). Another herdr server can hold a pane of the
+# same id, and its record is its own. With the terminal known (MUX_VIEW_TERM,
+# set by the pane get) the reset clears that one record, <pane>.<terminal>.
+# With none known yet (a refusal before any pane get) it clears this pane's
+# records that carry our session in their key: another seat on another server
+# has another session. A record that cannot be read is skipped: it is never
+# trusted either (_mux_scroll_still restarts on it). Non-zero when a record
+# may be left (a folder that cannot be written or listed, a folder at the
+# record's name): a mark, kept per pane and per our session, then holds this
+# seat's pane until a later reset succeeds.
+_mux_still_sess(){ printf '%s' "${MUX_SESSION:-}" | tr -c 'A-Za-z0-9._-' '_'; }
 _mux_still_reset(){
-  local p f d left=0 mark
+  local p f d s left=0 mark skey
   p=$(_mux_still_pane) || return 0
+  s=$(_mux_still_sess)
   d="$STATE/scroll-still"
-  mark="$STATE/scroll-still-reset/$p"
+  mark="$STATE/scroll-still-reset/$p.$s"
   if [ -e "$d" ] && { [ ! -r "$d" ] || [ ! -x "$d" ]; }; then
     left=1   # its records cannot be listed, so none can be shown gone
+  elif [ -n "${MUX_VIEW_TERM:-}" ] && [ "$MUX_VIEW_TERM" != unknown ]; then
+    f=$(_mux_still_file) || return 1
+    rm -f "$f" 2>/dev/null
+    if [ -e "$f" ] || [ -L "$f" ]; then left=1; fi
   else
     for f in "$d/$p".*; do   # a glob that matches nothing stays literal: skipped
       [ -e "$f" ] || [ -L "$f" ] || continue
+      skey=""
+      [ -f "$f" ] && [ -r "$f" ] && read -r _ _ _ skey < "$f" 2>/dev/null
+      case "$skey" in "${s}_"*) ;; *) continue ;; esac
       rm -f "$f" 2>/dev/null
       if [ -e "$f" ] || [ -L "$f" ]; then left=1; fi
     done
@@ -995,7 +1016,7 @@ _mux_still_reset(){
 _mux_scroll_still(){ # $1 = the offset just read, the pane unfocused
   local f now boot key seen="" sboot="" since="" skey="" extra=""
   f=$(_mux_still_file) || return 1
-  if [ -e "$STATE/scroll-still-reset/$(_mux_still_pane)" ] && ! _mux_still_reset; then
+  if [ -e "$STATE/scroll-still-reset/$(_mux_still_pane).$(_mux_still_sess)" ] && ! _mux_still_reset; then
     return 1
   fi
   if ! read -r boot now < <(_mux_mono) || [ -z "${now:-}" ]; then
@@ -1203,6 +1224,25 @@ MUX_DEFER_NOTICE_S=600
 MUX_DEFER_GAP_S=420
 
 _mux_now(){ if [ -n "${MUX_CLOCK:-}" ]; then "$MUX_CLOCK"; else date +%s; fi; }
+# alert-lib.sh, the sibling file that holds the lane's text rule, once.
+_mux_alert_lib(){
+  local lib
+  command -v alert_lane_clean >/dev/null 2>&1 && return 0
+  lib="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/alert-lib.sh"
+  # shellcheck disable=SC1090,SC1091  # a sibling file, found at run time
+  [ -f "$lib" ] && . "$lib"
+}
+# Text (stdin) as the lane takes it, at most $1 characters: alert-lib.sh's
+# alert_lane_clean, the one copy of the rule; printable ASCII alone when that
+# file cannot be found, which the rule takes too.
+_mux_lane_clean(){ # $1 = max characters
+  _mux_alert_lib
+  if command -v alert_lane_clean >/dev/null 2>&1; then
+    alert_lane_clean "$1"
+  else
+    LC_ALL=C tr -cd ' -~' | cut -c1-"$1"
+  fi
+}
 _mux_sender(){ local s=${MUX_SENDER:-${0##*/}}; printf '%s' "${s%.sh}"; }
 # The session is in the name when the caller knows it: herdr recycles pane ids,
 # and a new session in the pane must not inherit the old one's count.
@@ -1227,7 +1267,9 @@ _mux_defer_note(){ # $1 = what the tool waits to type
   f=$(_mux_defer_file) || return 0
   now=$(_mux_now) || return 0
   case "$now" in ''|*[!0-9]*) return 0 ;; esac
-  what=$(printf '%s' "${1:-?}" | tr -d '[:cntrl:]' | cut -c1-200)
+  # It goes into both notices, so it takes the lane's text rule (I-1023 r7).
+  what=$(printf '%s' "${1:-?}" | _mux_lane_clean 200)
+  what=${what:-?}
   [ -f "$f" ] && read -r first last notified < "$f" 2>/dev/null
   case "$first:$last:$notified" in
     *[!0-9:]*|:*|*::*|*:) first=$now notified=0 ;;   # no record, or a malformed one
@@ -1333,17 +1375,13 @@ mux_seat_owner_lane(){ # $1 sid
 # 0 only when the owner's lane took the notice (DELIVERED or QUEUED); 1 when
 # there is no owner or the send failed, so the caller tries again next refusal.
 _mux_defer_owner_notice(){ # $1 what, $2 minutes waited, $3 first refusal epoch
-  local to label text lib
+  local to label text
   [ -n "${MUX_SESSION:-}" ] || return 1
   to=$(mux_seat_owner_lane "$MUX_SESSION")
   [ -n "$to" ] || return 1
   # The lane refuses control and format characters (an emoji's zero-width
   # joiner is one): alert-lib.sh's label cleaner, the one copy, drops them.
-  if ! command -v alert_label_clean >/dev/null 2>&1; then
-    lib="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/alert-lib.sh"
-    # shellcheck disable=SC1090,SC1091  # a sibling file, found at run time
-    [ -f "$lib" ] && . "$lib"
-  fi
+  _mux_alert_lib
   if command -v alert_label_clean >/dev/null 2>&1; then
     label=$(mux_tab_label 2>/dev/null | head -n1 | alert_label_clean)
   else

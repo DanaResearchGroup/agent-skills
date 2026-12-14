@@ -623,6 +623,10 @@ its panes sit in `.../scm-pm2`, and the ticket label on `wH:p28` is what makes `
   menu can open; herdr has no conditional send, and the upstream request covers it. At the live
   bottom a focused pane takes the line, as on `main`: this change does not alter the
   focused-at-bottom rule.
+  A status row's location takes any folder name `cc_location` renders on one row (`my [repo]`,
+  `trial  1`; I-1023 r7). One more limit is named: `cc_location` prints names through `printf %b`,
+  so a folder name holding `\n`, `\r`, `\b` or `\c` does not render on one row, and that status row
+  is refused. The guard then holds the send; it never types.
   Nothing pages: a send that one tool has deferred this way for 10 min leaves the seat one line in
   its lane inbox through `session-send`, naming the
   tool, the command and the reason, and sends the same line to the seat's owner: the plane's

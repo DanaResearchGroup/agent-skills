@@ -126,12 +126,16 @@ _TOK = r"\d+(?:\.\d+)?[km]?"                     # 87.4k, 200k, 1m, 812
 # branches; "*" after one is cc_location's dirty mark.
 _REF_CHAR = r"[^\s~^:?*\[\\\x00-\x1f\x7f]"
 _BRANCH = r"(?:" + _REF_CHAR + r"+|\?)"
-# A repo or worktree name is a folder's basename; a worktree's folder is named
-# from its branch, so a name takes the branch's characters but "/", in words
-# with single spaces between them ("my repo", "trial+1"; I-1023 r4). A name with
-# a character git refuses ("[", ":", a run of spaces) is refused: no status row.
-_NAME_CHAR = r"[^\s~^:?*\[\\/\x00-\x1f\x7f]"
-_NAME = _NAME_CHAR + r"+(?: " + _NAME_CHAR + r"+)*"
+# A repo or worktree name is a folder's basename, printed as it is: a folder
+# may hold any character but "/" and NUL, so "my [repo]", "trial  1" (two
+# spaces) and " x ][" are all names cc_location renders (I-1023 r7). A name
+# therefore takes any run of characters on the row; the "@", the branch and
+# the bracketed marker after it, and the head of the row before it, still
+# have to be there. Named limit: a name holding a backslash escape that
+# cc_location's `printf %b` turns into a row break, a cursor move or a stop
+# (`\n`, `\r`, `\b`, `\c`) does not render on one row, so its status row is
+# refused (the guard holds the send; it never types).
+_NAME = r".+"
 # cc-statusline.sh: badge, session tag, AUTODEV, model and tokens, (pct%),
 # cache⌛hh:mm:ss, cc_location's "repo@branch[*] [wt:name]|[primary]|[!primary]",
 # spar:N%, the PM questions badge. A model name is capitalised words with an
@@ -150,12 +154,15 @@ _STATUS_LINE = (
     r"(?:\s+spar:\d+(?:\.\d+)?%)?"
     r"(?:\s+❓ \d+ Qs(?: — WAITING ON YOU)?)?")
 # cc-context-bar.sh: the bar (colour cells read as spaces; NO_COLOR letters,
-# "." free, "#"/"╱" buffer), then up to four "■ name size" legend items, an
-# ellipsis, "used/window" and the no-snapshot hint.
+# "." free, "#"/"╱" buffer), then up to four "■ name size" legend items (with an
+# ellipsis after them), "used/window" and the no-snapshot hint. It draws a
+# legend item only for a category above zero, so at zero tokens the row is
+# the bar and "0/200k · run /context for categories" alone (I-1023 r7).
 _BAR_ITEM = r"(?:■|[MmSTPIAO]) [a-z0-9_-]+ " + _TOK
 _CONTEXT_BAR = (
-    r"(?:(?:[MmSTPIAO.#]+|╱+)\s+)?" + _BAR_ITEM + r"(?: · " + _BAR_ITEM + r"){0,3}"
-    r"(?: …)?\s+" + _TOK + "/" + _TOK + r"(?: · run /context for categories)?")
+    r"(?:(?:[MmSTPIAO.#]+|╱+)\s+)?"
+    r"(?:" + _BAR_ITEM + r"(?: · " + _BAR_ITEM + r"){0,3}(?: …)?\s+)?"
+    + _TOK + "/" + _TOK + r"(?: · run /context for categories)?")
 CLAUDE_STATUS = tuple(re.compile(p) for p in (
     _STATUS_LINE,
     _CONTEXT_BAR,

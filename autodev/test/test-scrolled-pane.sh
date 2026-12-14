@@ -15,6 +15,7 @@
 # on a refusal that came from somewhere else.
 # shellcheck disable=SC2034  # MUX/PANE/MUX_SESSION are read by the sourced library
 # shellcheck disable=SC2016  # the stubs' $SB expands when they run, not here
+# shellcheck disable=SC1091  # the sourced libraries are copies under $SB, found at run time
 
 . "$(dirname "$0")/lib.sh"
 
@@ -1114,7 +1115,7 @@ for mode in 555 000; do
     "3 composer-busy (scrolled-focused)"
   assert_contains "folder mode $mode: the failed reset is logged" "$(cat "$SB/mux.err")" \
     "cannot reset the scroll record of pane w1:pX"
-  assert_file "folder mode $mode: the failed reset is marked" "$STATE/scroll-still-reset/w1_pX"
+  assert_file "folder mode $mode: the failed reset is marked" "$STATE/scroll-still-reset/w1_pX.sess-a"
   printf 'false\n' > "$SB/herdr/focused"
   assert_eq "folder mode $mode, unfocused at T+600: held" "$(pass_at 10600)" \
     "3 composer-busy (scrolled-held)"
@@ -1126,7 +1127,7 @@ for mode in 555 000; do
   assert_eq "folder mode $mode: the new record starts at T+700" "$(cat "$(still_file)")" \
     "6 boot-a 10700 $KEY"
   assert_no_file "folder mode $mode: the mark is gone once a reset succeeds" \
-    "$STATE/scroll-still-reset/w1_pX"
+    "$STATE/scroll-still-reset/w1_pX.sess-a"
   assert_eq "folder mode $mode: nothing typed" "$(typed)" ""
   assert_eq "folder mode $mode, control: 10 min after the restart the send goes" \
     "$(pass_at 11300)" "0  ()"
@@ -1139,7 +1140,7 @@ unset MUX_CLOCK
 setup; rm -f "$(still_file)"
 assert_eq "a reset with no record: succeeds" \
   "$( . "$BIN/mux-lib.sh"; MUX=herdr PANE=w1:pX MUX_SESSION=$SID; _mux_still_reset; echo $?)" 0
-assert_no_file "a reset with no record: no mark" "$STATE/scroll-still-reset/w1_pX"
+assert_no_file "a reset with no record: no mark" "$STATE/scroll-still-reset/w1_pX.sess-a"
 sandbox_rm
 
 echo "== rework r5-4: the 10 min is monotonic time, not the wall clock =="
@@ -1253,11 +1254,153 @@ status_loc() { # $1 = the location; prints the parser's exit code
 for loc in 'demo@fix#123 [primary]' 'demo@feat=foo [wt:demo-feat=foo]'; do
   assert_eq "parser: '$loc' reads as a status row" "$(status_loc "$loc")" 0
 done
+# (A worktree folder "a  b" is a name cc_location renders: rework r7-1 below.)
 for loc in 'demo@fix 123 [primary]' 'demo@a:b [primary]' 'demo@a[b] [primary]' \
            'demo@main [primary] and an unsent draft' 'demo@main  [primary]' \
-           'demo@main [wt:a  b]' 'demo@main [primary'; do
+           'demo@main [primary'; do
   assert_eq "parser: '$loc' is no status row: refused" "$(status_loc "$loc")" 1
 done
+
+echo "== rework r7-1: every folder name cc_location renders still sends =="
+# A repo or worktree name is a folder's basename, and a folder may hold any
+# character but "/" and NUL: "[", "]", a run of spaces. Each row here is what
+# the real cc_location prints for real git checkouts so named (colour
+# stripped), under the box, scrolled and at the bottom.
+real_loc() { # $1 = the checkout; prints cc_location's text, colour stripped
+  ( . "$SKILL_DIR/../bin/lib/cc-statusline-lib.sh"; cc_location "$1" ) | sed 's/\x1b\[[0-9;]*m//g'
+}
+loc_git() { GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -c user.name=t -c user.email=t@t "$@"; }
+locs_setup() { # real checkouts under $SB/loc; prints one location per line
+  local r
+  for r in 'my [repo]' 'trial  1' ' x ]['; do
+    loc_git init -q -b main "$SB/loc/$r" && loc_git -C "$SB/loc/$r" commit -q --allow-empty -m x
+    real_loc "$SB/loc/$r"; echo
+  done
+  loc_git -C "$SB/loc/my [repo]" worktree add -q -b feat "$SB/loc/trial  2 [wt]" >/dev/null 2>&1
+  real_loc "$SB/loc/trial  2 [wt]"; echo
+}
+sandbox_new; r7_locs=$(locs_setup); sandbox_rm
+assert_eq "the real locations were rendered" "$r7_locs" "$(printf '%s\n' \
+  '  my [repo]@main [primary]' '  trial  1@main [primary]' '   x ][@main [primary]' \
+  '  my [repo]@feat [wt:trial  2 [wt]]')"
+while IFS= read -r loc; do
+  for off in 6 0; do
+    setup; printf '%s\n' "$off" > "$SB/herdr/offset"
+    { cat "$FX/composer-clear-a.txt"
+      printf '   🔴 AUTO-HANDOFF: ARMED  ⟨cc:sess-a⟩  Opus 4.8 172.3k (17.0%%)%s  spar:12%%\n' "$loc"; } \
+      > "$SB/herdr/recent.txt"
+    out=$(send 1 mux_send_line /handoff)
+    assert_eq "offset $off: '${loc#  }' in the status row sends" "$out" "0  ()"
+    assert_eq "offset $off: '${loc#  }': exactly the line is typed" "$(typed)" "RUN /handoff"
+    sandbox_rm
+  done
+  assert_eq "parser: '${loc#  }' reads as a status row" "$(status_loc "${loc#  }")" 0
+done <<< "$r7_locs"
+assert_eq "parser: a worktree folder 'a  b' reads as a status row" \
+  "$(status_loc 'demo@main [wt:a  b]')" 0
+# Still not anything after the tokens: a branch git cannot hold, or text after
+# the marker, refuses (the r6-2 cases above), and so does a free-text draft line
+# with no status-row head.
+assert_eq "parser: a draft line naming a location is no status row" \
+  "$( { cat "$FX/composer-clear-a.txt"; printf '%s\n' 'please look at my [repo]@main [primary]'; } |
+      lb --exact-spaces)" 1
+
+echo "== rework r7-2: the context bar at zero tokens still sends =="
+# cc-context-bar.sh with no /context snapshot and 0 tokens used draws no legend
+# item: the bar, then "0/200k · run /context for categories". The rows here
+# are its real output, in colour (cells read as spaces) and with NO_COLOR.
+zero_bar() { # $1 = NO_COLOR value
+  mkdir -p "$SB/cbar"
+  printf '{"context_window":{"current_usage":{"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0},"context_window_size":200000}}' |
+    NO_COLOR=$1 bash "$SKILL_DIR/bin/cc-context-bar.sh" "$SB/cbar" sid-zero "" | sed 's/\x1b\[[0-9;]*m//g'
+}
+for nc in '' 1; do
+  sandbox_new; bar=$(zero_bar "$nc"); sandbox_rm
+  assert_contains "NO_COLOR=[$nc]: the real bar has no legend item" "$bar" \
+    "   0/200k · run /context for categories"
+  for off in 6 0; do
+    setup; printf '%s\n' "$off" > "$SB/herdr/offset"
+    { cat "$FX/composer-clear-a.txt"; printf '%s\n' "$bar"; } > "$SB/herdr/recent.txt"
+    out=$(send 1 mux_send_line /handoff)
+    assert_eq "NO_COLOR=[$nc], offset $off: the zero-token bar under the box sends" "$out" "0  ()"
+    assert_eq "NO_COLOR=[$nc], offset $off: exactly the line is typed" "$(typed)" "RUN /handoff"
+    sandbox_rm
+  done
+  assert_eq "parser, NO_COLOR=[$nc]: the zero-token bar reads as a status row" \
+    "$( { cat "$FX/composer-clear-a.txt"; printf '%s\n' "$bar"; } | lb --exact-spaces)" 0
+done
+assert_eq "parser: a bare '0/200k' with a typed tail is no status row" \
+  "$( { cat "$FX/composer-clear-a.txt"; printf '%s\n' '0/200k and then some'; } | lb --exact-spaces)" 1
+
+echo "== rework r7-3: a reset clears only its own pane's record =="
+# Two herdr servers each hold a pane w1:pX (terminals term-a and term-b). Our
+# seat's pane on term-a has sat still for 10 min; the other server's pane is
+# focused, which resets its own clock. Ours must still send.
+r4_setup; pass_at 10000 >/dev/null
+rec_a=$(still_file)
+printf 'term-b\n' > "$SB/herdr/terminal"; printf 'true\n' > "$SB/herdr/focused"
+assert_eq "term-b focused: refused" "$(pass_at 10300)" "3 composer-busy (scrolled-focused)"
+assert_file "term-b's reset leaves term-a's record" "$rec_a"
+printf 'term-a\n' > "$SB/herdr/terminal"; printf 'false\n' > "$SB/herdr/focused"
+assert_eq "term-a, still 10 min on: the send goes" "$(pass_at 10600)" "0  ()"
+assert_eq "term-a: exactly the line is typed" "$(typed)" "RUN /handoff"
+sandbox_rm
+# A reset with no terminal known (a refusal before any pane get) by another
+# seat leaves our record; our own such reset clears it (the r5-2 cases).
+r4_setup; pass_at 10000 >/dev/null
+rec_a=$(still_file)
+( . "$BIN/mux-lib.sh"; MUX=herdr PANE=w1:pX MUX_SESSION=sess-other MUX_VIEW_TERM=; _mux_still_reset )
+assert_file "another seat's reset with no terminal leaves our record" "$rec_a"
+assert_eq "control: still 10 min on, the send goes" "$(pass_at 10600)" "0  ()"
+sandbox_rm
+r4_setup; pass_at 10000 >/dev/null
+rec_a=$(still_file)
+( . "$BIN/mux-lib.sh"; MUX=herdr PANE=w1:pX MUX_SESSION=$SID MUX_VIEW_TERM=; _mux_still_reset )
+assert_no_file "our own reset with no terminal clears our record" "$rec_a"
+assert_eq "control: after our own reset, 10 min on: held" "$(pass_at 10600)" \
+  "3 composer-busy (scrolled-held)"
+sandbox_rm
+# The other server's record cannot be removed (a non-empty folder at its
+# name): its failed reset holds only its own seat, never ours.
+r4_setup; pass_at 10000 >/dev/null
+rec_a=$(still_file); mkdir -p "${rec_a%.*}.term-b/x"
+( . "$BIN/mux-lib.sh"; MUX=herdr PANE=w1:pX MUX_SESSION=sess-other MUX_VIEW_TERM=term-b
+  _mux_still_reset 2>/dev/null; echo "rc=$?" ) > "$SB/other-reset"
+assert_eq "the other seat's reset fails" "$(cat "$SB/other-reset")" "rc=1"
+assert_file "our record is left" "$rec_a"
+assert_file "the failed reset marks the other seat" "$STATE/scroll-still-reset/w1_pX.sess-other"
+assert_no_file "and not ours" "$STATE/scroll-still-reset/w1_pX.sess-a"
+assert_eq "control: our pane, still 10 min on, the send goes" "$(pass_at 10600)" "0  ()"
+sandbox_rm
+unset MUX_CLOCK
+
+echo "== rework r7-4: a reload path holding a zero-width joiner still reaches both lanes =="
+# The lane refuses a line holding any Cc, Cf, Zl or Zp character (session-lane
+# lane.py, check_text). The fake lane here applies that rule whole.
+gb_setup Code/demo-pm; plane "$SB/Code/demo-pm" '"teacher"'
+cat > "$SB/fake-lane" <<'STUB'
+#!/usr/bin/env bash
+if ! python3 -c '
+import sys, unicodedata
+sys.exit(any(unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp") for c in " ".join(sys.argv[1:])))' "$@"; then
+  printf 'REFUSED %s\n' "$*" >> "$SB/lane.log"; exit 2
+fi
+printf '%s\n' "$*" >> "$SB/lane.log"
+exit 75
+STUB
+chmod +x "$SB/fake-lane"
+zwj_path=$(printf 'Read the handoff at "/h/dev \xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x92\xbb/x.md" and continue.')
+for t in 1000 1300 1600; do
+  printf '%s\n' "$t" > "$SB/now"; send 1 mux_send_line "$zwj_path" >/dev/null
+done
+assert_eq "a joiner in the reload path: nothing refused by the lane" "$(grep -c '^REFUSED ' "$SB/lane.log")" 0
+assert_eq "a joiner in the reload path: the seat and its owner each get the notice" "$(to_lines)" \
+  "$(printf -- '--to w1:pX\n--to persona:teacher')"
+assert_contains "the path keeps its visible characters" "$(grep -- '--to persona:' "$SB/lane.log")" \
+  "[Read the handoff at \"/h/dev $(printf '\xf0\x9f\x91\xa9\xf0\x9f\x92\xbb')/x.md\" and continue.]"
+assert_eq "nothing was typed into the pane" "$(typed)" ""
+sandbox_rm
+unset MUX_CLOCK MUX_SENDER AUTODEV_PERSONA_ROOT
 
 echo "== rework 11: every pane read named a source the guard must use =="
 assert_eq "no pane read asked for any source but recent-unwrapped or visible" \
