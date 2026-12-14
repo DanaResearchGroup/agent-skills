@@ -1199,6 +1199,66 @@ for bad in 'term x' ''; do
 done
 unset MUX_CLOCK
 
+echo "== rework r6-1: a Codex draft of newlines, or of spaces and newlines, refuses =="
+# Codex draws one blank gap row between its prompt row and its footer; a
+# newline typed into the composer adds a row (Codex indents it two spaces,
+# which herdr's read trims). The placeholder goes once the composer holds
+# anything, so the prompt row reads as a bare "›".
+codex_draft() { # $1 = the rows that replace the placeholder row
+  ROWS=$1 python3 -c 'import os,sys; s=open(sys.argv[1]).read(); assert "› Ask Codex to do anything\n" in s; print(s.replace("› Ask Codex to do anything\n", os.environ["ROWS"]+"\n", 1), end="")' \
+    "$FX/codex-idle.txt"
+}
+for h in codex any; do
+  for x in --exact-spaces ''; do
+    assert_eq "codex ($h ${x:-no-exact}): a newline-only draft refuses" \
+      "$(codex_draft $'›\n' | lb $x --harness "$h")" 1
+    assert_eq "codex ($h ${x:-no-exact}): a draft of two newlines refuses" \
+      "$(codex_draft $'›\n\n' | lb $x --harness "$h")" 1
+    assert_eq "codex ($h ${x:-no-exact}): a draft of spaces and newlines refuses" \
+      "$(codex_draft $'›\n     \n  ' | lb $x --harness "$h")" 1
+    assert_eq "codex control ($h ${x:-no-exact}): the bare prompt row with its one gap reads empty" \
+      "$(codex_draft '›' | lb $x --harness "$h")" 0
+    assert_eq "codex control ($h ${x:-no-exact}): the placeholder with its one gap reads empty" \
+      "$(lb $x --harness "$h" < "$FX/codex-idle.txt")" 0
+  done
+done
+assert_eq "codex control: the old footer's one gap still reads empty" \
+  "$(lb --exact-spaces --harness codex < "$FX/codex-old-footer.txt")" 0
+assert_eq "codex control: the notice footer's one gap still reads empty" \
+  "$(lb --exact-spaces --harness codex < "$FX/codex-idle-notice.txt")" 0
+
+echo "== rework r6-2: a location cc_location renders with # or = still sends =="
+# cc_location prints the branch as git names it (symbolic-ref --short), and a
+# worktree's folder carries its branch's name: git allows "#" and "=" in both.
+for loc in 'demo@fix#123 [primary]' 'demo@feat=foo [wt:demo-feat=foo]' \
+           'demo@fix#123* [wt:demo-fix#123]' 'demo@a1b2c3d [!primary]' 'demo@? [primary]'; do
+  for off in 6 0; do
+    setup; printf '%s\n' "$off" > "$SB/herdr/offset"
+    { cat "$FX/composer-clear-a.txt"
+      printf '   🔴 AUTO-HANDOFF: ARMED  ⟨cc:sess-a⟩  Opus 4.8 172.3k (17.0%%)  %s\n' "$loc"; } \
+      > "$SB/herdr/recent.txt"
+    out=$(send 1 mux_send_line /handoff)
+    assert_eq "offset $off: '$loc' in the status row sends" "$out" "0  ()"
+    assert_eq "offset $off: '$loc': exactly the line is typed" "$(typed)" "RUN /handoff"
+    sandbox_rm
+  done
+done
+# Not anything goes: what git cannot hold in a branch, or a draft after the
+# location, still refuses.
+status_loc() { # $1 = the location; prints the parser's exit code
+  { cat "$FX/composer-clear-a.txt"
+    printf '   🔴 AUTO-HANDOFF: ARMED  ⟨cc:sess-a⟩  Opus 4.8 172.3k (17.0%%)  %s\n' "$1"; } |
+    lb --exact-spaces
+}
+for loc in 'demo@fix#123 [primary]' 'demo@feat=foo [wt:demo-feat=foo]'; do
+  assert_eq "parser: '$loc' reads as a status row" "$(status_loc "$loc")" 0
+done
+for loc in 'demo@fix 123 [primary]' 'demo@a:b [primary]' 'demo@a[b] [primary]' \
+           'demo@main [primary] and an unsent draft' 'demo@main  [primary]' \
+           'demo@main [wt:a  b]' 'demo@main [primary'; do
+  assert_eq "parser: '$loc' is no status row: refused" "$(status_loc "$loc")" 1
+done
+
 echo "== rework 11: every pane read named a source the guard must use =="
 assert_eq "no pane read asked for any source but recent-unwrapped or visible" \
   "$(cat "$BAD_SOURCES")" ""

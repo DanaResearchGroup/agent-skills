@@ -60,6 +60,8 @@ Other modes:
                      blank row, a tab or a U+3000 inside the box refuses, and
                      --exact-spaces (a herdr read, whose rows carry no
                      padding) also refuses a space beyond the one after "❯".
+                     Under Codex's prompt row, a blank row beyond its one gap
+                     row above the footer is a typed newline (I-1023 r6).
   --describe         print "key=<Escape|Ctrl-C> screen=<one line>": what the
                      bottom of the screen shows and the key that would clear it
   --evidence         after the one line above, a second line for the log-only
@@ -117,9 +119,19 @@ OPTION = re.compile(r"^\s*❯\s*\d+\.")
 # r3). Any other row under the box (a "❯ draft", output, a dialog) means the
 # box is not the live composer, so composer() refuses.
 _TOK = r"\d+(?:\.\d+)?[km]?"                     # 87.4k, 200k, 1m, 812
-# A repo or worktree name is a folder's basename: words with ".", "+" and "-",
-# single spaces between them ("my repo", "trial+1"; I-1023 r4).
-_NAME = r"[\w.+-]+(?: [\w.+-]+)*"
+# cc_location prints the branch as git names it (`symbolic-ref --short`), the
+# short SHA when detached, or "?" (I-1023 r6). So a branch takes every character
+# git allows in a ref name: none of the ASCII controls, space, "~", "^", ":",
+# "?", "*", "[" or a backslash (git-check-ref-format). "fix#123", "feat=foo" are
+# branches; "*" after one is cc_location's dirty mark.
+_REF_CHAR = r"[^\s~^:?*\[\\\x00-\x1f\x7f]"
+_BRANCH = r"(?:" + _REF_CHAR + r"+|\?)"
+# A repo or worktree name is a folder's basename; a worktree's folder is named
+# from its branch, so a name takes the branch's characters but "/", in words
+# with single spaces between them ("my repo", "trial+1"; I-1023 r4). A name with
+# a character git refuses ("[", ":", a run of spaces) is refused: no status row.
+_NAME_CHAR = r"[^\s~^:?*\[\\/\x00-\x1f\x7f]"
+_NAME = _NAME_CHAR + r"+(?: " + _NAME_CHAR + r"+)*"
 # cc-statusline.sh: badge, session tag, AUTODEV, model and tokens, (pct%),
 # cache⌛hh:mm:ss, cc_location's "repo@branch[*] [wt:name]|[primary]|[!primary]",
 # spar:N%, the PM questions badge. A model name is capitalised words with an
@@ -134,7 +146,7 @@ _STATUS_LINE = (
     r"\s+[A-Z][A-Za-z]*(?: [A-Z][A-Za-z]*)?(?: \d+(?:\.\d+)*)? " + _TOK +
     r"(?: \(\d+(?:\.\d+)?%\))?"
     r"(?:\s+cache⌛\d{2}:\d{2}:\d{2})?"
-    r"(?:\s+" + _NAME + r"@[\w./+-]+\*? \[(?:wt:" + _NAME + r"|primary|!primary)\])?"
+    r"(?:\s+" + _NAME + r"@" + _BRANCH + r"\*? \[(?:wt:" + _NAME + r"|primary|!primary)\])?"
     r"(?:\s+spar:\d+(?:\.\d+)?%)?"
     r"(?:\s+❓ \d+ Qs(?: — WAITING ON YOU)?)?")
 # cc-context-bar.sh: the bar (colour cells read as spaces; NO_COLOR letters,
@@ -321,7 +333,13 @@ def composer(lines, harness, expect=None, segs=None, idx=None, exact=False):
     body = squeeze("".join(lines[found[0]:found[1]]))[1:]
     if segs is not None:
         raw = [segs[i] for i in idx[found[0]:found[1]]]
-        if any(ODD_SPACE.search(r) for r in raw):
+        # Every raw row from the prompt row down to the footer, blank ones too:
+        # Codex draws ONE blank gap row above its footer, so a second blank
+        # row is a newline typed into the composer (I-1023 r6).
+        span = segs[idx[found[0]]:idx[found[1]]]
+        if any(ODD_SPACE.search(r) for r in span):
+            return None
+        if sum(1 for r in span if not r.strip()) > 1:
             return None
         if exact and expect is None and body == "" and not re.fullmatch(r" *› ?", raw[0]):
             return None
