@@ -62,6 +62,10 @@ Other modes:
                      padding) also refuses a space beyond the one after "❯".
                      Under Codex's prompt row, a blank row beyond its one gap
                      row above the footer is a typed newline (I-1023 r6).
+                     A refusal writes one stderr line, "composer-clear: refused
+                     class=<no-box|status-row|box-text|box-space> len=<n>": the
+                     kind of row read as text and its length, never the text
+                     (I-1046). The send guard logs it.
   --describe         print "key=<Escape|Ctrl-C> screen=<one line>": what the
                      bottom of the screen shows and the key that would clear it
   --evidence         after the one line above, a second line for the log-only
@@ -136,6 +140,9 @@ _BRANCH = r"(?:" + _REF_CHAR + r"+|\?)"
 # (`\n`, `\r`, `\b`, `\c`) does not render on one row, so its status row is
 # refused (the guard holds the send; it never types).
 _NAME = r".+"
+# Claude Code's own /goal marker, drawn at the right end of the status row
+# (I-495).
+_GOAL = r"◎ /goal (?:active|paused)(?: \(\d+[smhdw]\))?"
 # cc-statusline.sh: badge, session tag, AUTODEV, model and tokens, (pct%),
 # cache⌛hh:mm:ss, cc_location's "repo@branch[*] [wt:name]|[primary]|[!primary]",
 # spar:N%, the PM questions badge. A model name is capitalised words with an
@@ -153,8 +160,8 @@ _STATUS_LINE = (
     r"(?:\s+" + _NAME + r"@" + _BRANCH + r"\*? \[(?:wt:" + _NAME + r"|primary|!primary)\])?"
     r"(?:\s+spar:\d+(?:\.\d+)?%)?"
     r"(?:\s+❓ \d+ Qs(?: — WAITING ON YOU)?)?"
-    # Claude Code's own /goal marker, right-aligned on the same row (I-495).
-    r"(?:\s+◎ /goal (?:active|paused)(?: \(\d+[smhdw]\))?)?")
+    # the /goal marker, right-aligned on the same row (I-495)
+    r"(?:\s+" + _GOAL + r")?")
 # cc-context-bar.sh: the bar (colour cells read as spaces; NO_COLOR letters,
 # "." free, "#"/"╱" buffer), then up to four "■ name size" legend items (with an
 # ellipsis after them), "used/window" and the no-snapshot hint. It draws a
@@ -174,11 +181,13 @@ CLAUDE_STATUS = tuple(re.compile(p) for p in (
     r"| · \d+ shells? · ↓ to manage)",
     r"\? for shortcuts",
     r"✔ Update installed · Restart to apply",
-    r"new task\? /clear to save \d+(?:\.\d+)?k tokens",
+    # the notice, split off the status row; with a /goal running, the marker
+    # follows it on the same split-off row, joined by " · " (I-1046)
+    r"new task\? /clear to save \d+(?:\.\d+)?k tokens(?: · " + _GOAL + r")?",
     r"Context: (?:\[[█░]+\] )?" + _TOK + r" / " + _TOK,
     r"Background tasks: \d+ running",
     # the /goal marker split off its status row by a long padding run (I-495)
-    r"◎ /goal (?:active|paused)(?: \(\d+[smhdw]\))?",
+    _GOAL,
 ))
 
 # herdr's unwrapped read can glue a full-width row to the next one, so the
@@ -222,6 +231,12 @@ TAIL_RULE = re.compile(r"(?<=[^─\s])(─{20,}\s*)$")
 # Whitespace other than a plain space (a tab, U+3000, a no-break space): the
 # harness draws none inside its composer box, so it is typed (I-1023 r5).
 ODD_SPACE = re.compile(r"[^\S ]")
+# The one exception: the separator Claude Code draws right after the prompt
+# glyph. It was a plain space; Claude Code 2.1.332 draws a no-break space
+# (U+00A0) there, on the empty prompt row and under a draft alike, and herdr
+# returns it as drawn (I-1046). That one character is chrome and reads as the
+# plain space; any whitespace after it is still typed.
+PROMPT_SEP = re.compile(r"^( *❯)\u00a0")
 
 
 def segments(text):
@@ -256,18 +271,31 @@ def raw_rows(text):
     return [segs[i].rstrip() for i in idx], segs, idx
 
 
-def box_raw_clear(raw, expect, exact):
-    """True when the raw rows inside Claude's composer box hold no draft made
-    of whitespace alone (I-1023 r5): no blank row (a typed newline), no tab or
-    U+3000, and, for an empty composer, the one prompt row "❯" with at most the
-    one space the harness draws after it when `exact` (herdr trims the row's
-    padding, so any further space was typed). Without `exact` (tmux, whose read
-    may keep padding) trailing plain spaces cannot be judged."""
-    if any(not r.strip() or ODD_SPACE.search(r) for r in raw):
-        return False
+def box_space_draft(raw, expect, exact):
+    """The raw row inside Claude's composer box that holds a draft made of
+    whitespace alone (I-1023 r5), else None: a blank row (a typed newline), a
+    tab or U+3000, and, for an empty composer, anything but the one prompt row
+    "❯" with at most the one separator the harness draws after it when `exact`
+    (herdr trims the row's padding, so any further space was typed). Without
+    `exact` (tmux, whose read may keep padding) trailing plain spaces cannot be
+    judged. The separator may be U+00A0 (PROMPT_SEP)."""
+    if not raw:
+        return ""
+    seen = [PROMPT_SEP.sub(r"\1 ", raw[0], count=1)] + raw[1:]
+    for r, shown in zip(raw, seen):
+        if not shown.strip() or ODD_SPACE.search(shown):
+            return r
     if expect is None:
-        return len(raw) == 1 and re.fullmatch(r" *❯ ?" if exact else r" *❯ *", raw[0]) is not None
-    return not (exact and raw[-1].endswith("  "))
+        empty = re.fullmatch(r" *❯ ?" if exact else r" *❯ *", seen[0])
+        return None if len(seen) == 1 and empty else raw[0]
+    return raw[-1] if exact and seen[-1].endswith("  ") else None
+
+
+def typed_length(rows_, glyph):
+    """Length of the text on composer rows `rows_` after the prompt glyph: the
+    size of what a refusal read as text, logged in place of the text."""
+    text = "\n".join(rows_).strip()
+    return len(text[len(glyph):].strip() if text.startswith(glyph) else text)
 
 
 def composer_box(lines):
@@ -322,45 +350,57 @@ def squeeze(text):
 
 
 def composer(lines, harness, expect=None, segs=None, idx=None, exact=False):
-    """The composer region rows when the composer is empty (or holds exactly
-    `expect`), else None. An unreadable layout is None too. `segs` and `idx`
-    (raw_rows) add the whitespace-only draft checks of box_raw_clear and, for
-    Codex, of its prompt row."""
+    """(region, None): the composer region rows when the composer is empty (or
+    holds exactly `expect`). Else (None, (class, length)), naming what was read
+    as text, for the log, which never gets the text itself:
+      no-box      no composer of the harness found (an unknown layout, a dialog)
+      status-row  a row under Claude's box that is none of its status rows
+      box-text    text in the composer (not `expect`)
+      box-space   a draft of whitespace alone (box_space_draft; Codex's rows)
+    with the length of that row, or of the text (0 for no-box). `segs` and
+    `idx` (raw_rows) add the whitespace-only draft checks."""
     if harness in ("claude", "any"):
         box = composer_box(lines)
         if box:
-            if not all(claude_status_row(r) for r in lines[box[1] + 1:]):
-                return None
-            if segs is not None and not box_raw_clear(
-                    segs[idx[box[0]] + 1:idx[box[1]]], expect, exact):
-                return None
-            body = squeeze("".join(lines[box[0] + 1:box[1]]))
-            if body.startswith("❯") and body[1:] == squeeze(expect or ""):
-                return lines[box[0]:]
-            return None
+            bad = next((r for r in lines[box[1] + 1:] if not claude_status_row(r)), None)
+            if bad is not None:
+                return None, ("status-row", len(bad.strip()))
+            inside = lines[box[0] + 1:box[1]]
+            body = squeeze("".join(inside))
+            if not (body.startswith("❯") and body[1:] == squeeze(expect or "")):
+                return None, ("box-text", typed_length(inside, "❯"))
+            if segs is not None:
+                r = box_space_draft(segs[idx[box[0]] + 1:idx[box[1]]], expect, exact)
+                if r is not None:
+                    return None, ("box-space", len(r))
+            return lines[box[0]:], None
         if harness == "claude":
-            return None
+            return None, ("no-box", 0)
     found = codex_composer(lines)
     if not found:
-        return None
-    body = squeeze("".join(lines[found[0]:found[1]]))[1:]
+        return None, ("no-box", 0)
+    inside = lines[found[0]:found[1]]
+    body = squeeze("".join(inside))[1:]
+    if expect is None:
+        empty = body == "" or body in (squeeze(p) for p in CODEX_PLACEHOLDERS)
+    else:
+        empty = body == squeeze(expect)
+    if not empty:
+        return None, ("box-text", typed_length(inside, "›"))
     if segs is not None:
         raw = [segs[i] for i in idx[found[0]:found[1]]]
         # Every raw row from the prompt row down to the footer, blank ones too:
         # Codex draws ONE blank gap row above its footer, so a second blank
         # row is a newline typed into the composer (I-1023 r6).
         span = segs[idx[found[0]]:idx[found[1]]]
-        if any(ODD_SPACE.search(r) for r in span):
-            return None
+        odd = next((r for r in span if ODD_SPACE.search(r)), None)
+        if odd is not None:
+            return None, ("box-space", len(odd))
         if sum(1 for r in span if not r.strip()) > 1:
-            return None
+            return None, ("box-space", 0)
         if exact and expect is None and body == "" and not re.fullmatch(r" *› ?", raw[0]):
-            return None
-    if expect is None:
-        empty = body == "" or body in (squeeze(p) for p in CODEX_PLACEHOLDERS)
-    else:
-        empty = body == squeeze(expect)
-    return lines[found[0]:] if empty else None
+            return None, ("box-space", len(raw[0]))
+    return lines[found[0]:], None
 
 
 def live_banner(lines, extra=()):
@@ -498,8 +538,9 @@ def main(argv=None):
         return 0
     if a.composer_clear:
         lines, segs, idx = raw_rows(text)
-        region = composer(lines, a.harness, a.expect, segs, idx, a.exact_spaces)
+        region, why = composer(lines, a.harness, a.expect, segs, idx, a.exact_spaces)
         if region is None:
+            print("composer-clear: refused class=%s len=%d" % why, file=sys.stderr)
             return 1
         if a.region:
             # Blank rows stay in: the guard compares two reads by this text,

@@ -29,6 +29,7 @@ status lines; `test-limit-resume.sh` reads the `limit-*` screens.
 | `limit-login-picker.txt`                                                                  | a login picker covering the composer under a limit banner (a covered screen; the watcher no longer types the command that opened it)                                            | assembled from a real capture |
 | `composer-clear-a.txt`, `composer-typed.txt`                                              | Claude Code composer empty, and holding unsent text (`test-composer-guard.sh`)                                                                                                  | synthetic                     |
 | `composer-clear-titled.txt`, `composer-typed-titled.txt`                                  | the same on a renamed seat, whose title sits inside the composer's upper rule                                                                                                   | assembled from a real capture |
+| `composer-live-*.txt`                                                                     | an empty composer on seats the guard refused (I-1046), prompt row `❯` + U+00A0; twins built in the test                                                                         | real capture                  |
 | `composer-unknown-layout.txt`                                                             | a box the composer detector has never seen                                                                                                                                      | synthetic                     |
 | `codex-idle.txt`, `codex-typed.txt`                                                       | Codex prompt row with its placeholder, and with unsent text                                                                                                                     | assembled from a real capture |
 | `codex-idle-notice.txt`                                                                   | Codex idle with a right-aligned notice split off its footer row                                                                                                                 | assembled from a real capture |
@@ -43,3 +44,10 @@ spacing. The assembled files follow the question view in the installed Claude Co
 draws one shared footer (`Enter to select · … to navigate · Esc to cancel`) under both the
 single-select and multi-select lists, and draws multi-select rows as `[ ]`/`[✔]`. No live
 capture of these states existed on disk.
+
+The `composer-live-*.txt` screens are `herdr pane read --source recent-unwrapped --lines 200`,
+the read the send guard makes. Every letter and digit above the composer's upper rule was replaced
+by filler, keeping each row's length, spacing and symbols. From the upper rule down the rows are
+byte for byte, except seat names and the session tag, which were replaced by synthetic values of
+the same width (`⟨cc:sess-a⟩`, two spaces shorter, gives those two spaces back to the row's
+padding run).
