@@ -731,10 +731,15 @@ defer_awaiting(){ # $1 = where
   else
     : > "$STATE/$sid.deferred" 2>/dev/null   # the sweeper pages on a long-pending, only-deferred request
   fi
+  local why=""
+  # A composer refusal names why, and for text the class of the row read as
+  # text and its length (never the text), so the next cause shows here (I-1046).
+  [ "$guard" = composer-busy ] &&
+    why=" why=${MUX_COMPOSER_WHY:-unknown}${MUX_COMPOSER_CLASS:+ $MUX_COMPOSER_CLASS}"
   if [ "$guard" = dialog ]; then
     log "DEFER awaiting-human ($1): pane shows an open question/permission prompt pct=$pct — retry next sweep$kept"
   else
-    log "DEFER $guard ($1): send guard refused pct=$pct — retry next sweep$kept"
+    log "DEFER $guard ($1): send guard refused$why pct=$pct — retry next sweep$kept"
   fi
   exit 0
 }

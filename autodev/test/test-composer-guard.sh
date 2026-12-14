@@ -77,6 +77,9 @@ typed() { cat "$SB/typed.log"; }
 # Change the screen at the next wait: a key that arrives during the quiet wait.
 screen_at_wait() {
   cp "$FX/$1.txt" "$SB/herdr/later.txt"
+  later_at_wait
+}
+later_at_wait() { # the screen becomes $SB/herdr/later.txt at the next wait
   printf '#!/usr/bin/env bash\ncp "$SB/herdr/later.txt" "$SB/herdr/screen.txt"\n' > "$SB/on-sleep"
   chmod +x "$SB/on-sleep"
 }
@@ -336,6 +339,158 @@ for case in "codex codex-idle" "codex codex-old-footer" "codex codex-idle-notice
   assert_eq "$1/$2: an empty composer over this footer sends" "${out%% *}" 0
   sandbox_rm
 done
+
+echo "== G10: the real screens of seats refused after #155 (I-1046) =="
+# Claude Code draws a no-break space (U+00A0) after the prompt glyph, and herdr
+# returns it as drawn. The guard read it as typed whitespace, so every empty
+# composer refused as text and seven seats never got /compact. The fixtures
+# are those seats' screens, with the conversation above the composer replaced
+# by filler. Each must send; its typed twin (a draft on that prompt row) must
+# refuse. composer-live-goal-notice came from the first-use run of the fix: the
+# same seat later drew its "new task?" notice and its /goal marker joined by
+# " · " on one split-off row, which the refusal log named as a status-row.
+LIVE="composer-live-qs-notice composer-live-notice composer-live-goal composer-live-shell
+      composer-live-titled composer-live-goal-notice"
+lb() { python3 "$SKILL_DIR/bin/limit-banner.py" --composer-clear "$@" >/dev/null 2>&1; echo $?; }
+lb_err() { { python3 "$SKILL_DIR/bin/limit-banner.py" --composer-clear "$@" >/dev/null; } 2>&1; }  # stderr only
+twin() { # $1 = fixture, $2 = what follows "❯" and its U+00A0 on the prompt row
+  DRAFT=$2 python3 -c '
+import os, sys
+s = open(sys.argv[1], encoding="utf-8").read()
+row = "\n\u276f\u00a0\n"
+i = s.rindex(row)
+sys.stdout.write(s[:i] + "\n\u276f\u00a0" + os.environ["DRAFT"] + "\n" + s[i + len(row):])' "$FX/$1.txt"
+}
+DRAFT="half a sentence the owner has not sent yet"
+NBSP=$'\xc2\xa0'   # U+00A0, as UTF-8 bytes
+for fx in $LIVE; do
+  # twin finds the prompt row: with no draft it gives back the screen byte for
+  # byte, so a refusal below is the draft's, never an unbuilt (empty) screen.
+  assert_eq "$fx: the twin is built on its prompt row" \
+    "$(twin "$fx" "" | cmp -s - "$FX/$fx.txt"; echo $?)" 0
+  assert_eq "$fx: the real screen reads empty" "$(lb --region --exact-spaces < "$FX/$fx.txt")" 0
+  assert_eq "$fx: its typed twin refuses" "$(twin "$fx" "$DRAFT" | lb --region --exact-spaces)" 1
+  setup claude; screen "$fx"
+  out=$(send herdr mux_send_line /handoff)
+  assert_eq "$fx: the empty composer takes /handoff" "${out%% *}" 0
+  assert_eq "$fx: exactly the line is typed" "$(typed)" "RUN /handoff"
+  sandbox_rm
+  setup claude; twin "$fx" "$DRAFT" > "$SB/herdr/screen.txt"
+  out=$(send herdr mux_send_line /handoff)
+  assert_eq "$fx twin: the draft refuses /handoff" "${out%% *}" 3
+  assert_contains "$fx twin: the refusal names the composer" "$out" composer-busy
+  assert_eq "$fx twin: nothing typed" "$(typed)" ""
+  sandbox_rm
+  setup claude; screen "$fx"; twin "$fx" "$DRAFT" > "$SB/herdr/later.txt"; later_at_wait
+  out=$(send herdr mux_send_line /handoff)
+  assert_eq "$fx: a draft typed during the quiet wait refuses" "${out%% *}" 3
+  assert_eq "$fx: typed in the wait, nothing typed" "$(typed)" ""
+  sandbox_rm
+done
+# The one U+00A0 after the glyph is chrome; whitespace typed after it is not.
+fx=composer-live-qs-notice
+assert_eq "a typed U+00A0 after the drawn one refuses" \
+  "$(twin $fx "$NBSP" | lb --exact-spaces)" 1
+assert_eq "a typed space after the drawn U+00A0 refuses (herdr read)" \
+  "$(twin $fx ' ' | lb --exact-spaces)" 1
+assert_eq "a typed tab after the drawn U+00A0 refuses" "$(twin $fx $'\t' | lb --exact-spaces)" 1
+assert_eq "no --exact-spaces (tmux keeps padding): trailing spaces still read empty" \
+  "$(twin $fx '   ' | lb)" 0
+assert_eq "no --exact-spaces: a typed U+00A0 still refuses" "$(twin $fx "$NBSP" | lb)" 1
+assert_eq "expect: our staged text on the U+00A0 row reads as ours" \
+  "$(twin $fx /compact | lb --exact-spaces --expect /compact)" 0
+assert_eq "expect: our text plus typed spaces refuses" \
+  "$(twin $fx '/compact  ' | lb --exact-spaces --expect /compact)" 1
+assert_eq "a U+00A0 anywhere but right after the glyph refuses" \
+  "$(twin $fx "draft$NBSP" | lb --exact-spaces --expect draft)" 1
+
+echo "== G11: a refusal names the class of what it read as text, never the text =="
+assert_eq "an empty composer writes nothing to stderr" \
+  "$(lb_err --region --exact-spaces < "$FX/composer-live-goal.txt")" ""
+err=$(twin composer-live-goal "$DRAFT" | lb_err --region --exact-spaces)
+assert_eq "a draft: class box-text and the draft's length" "$err" \
+  "composer-clear: refused class=box-text len=${#DRAFT}"
+err=$({ cat "$FX/composer-clear-a.txt"; printf '%s\n' 'auto mode on arbitrary draft'; } |
+  lb_err --region --exact-spaces)
+assert_eq "an unknown row under the box: class status-row and its length" "$err" \
+  "composer-clear: refused class=status-row len=28"
+assert_eq "whitespace typed alone: class box-space" \
+  "$(twin composer-live-goal "$NBSP" | lb_err --exact-spaces)" \
+  "composer-clear: refused class=box-space len=3"
+assert_eq "no composer box at all: class no-box" "$(lb_err < "$FX/login-screen.txt")" \
+  "composer-clear: refused class=no-box len=0"
+assert_eq "codex, a draft: class box-text" \
+  "$(lb_err --harness codex --exact-spaces < "$FX/codex-typed.txt" | sed 's/ len=.*//')" \
+  "composer-clear: refused class=box-text"
+# The watcher's DEFER line and mux's refusal line carry the class, not the text.
+setup claude; screen composer-typed; arm
+AUTODEV_SETTLE=0 AUTODEV_PRECHECK=1 bash "$BIN/auto-handoff-watch.sh" "$SID" >/dev/null 2>&1
+wlog=$(cat "$AUTODEV_HOME/logs/auto-handoff.log")
+assert_contains "watcher: the DEFER line names the class" "$wlog" \
+  "DEFER composer-busy (refused [/handoff]): send guard refused why=text class=box-text len="
+assert_contains "watcher: mux's refusal line names the class" "$wlog" \
+  "composer is not clear and quiet (text) class=box-text len="
+assert_not_contains "watcher: the draft itself is not logged" "$wlog" "half a sentence"
+sandbox_rm
+# A refusal's class does not outlive it: a later refusal of another kind (the
+# composer changed in the wait, both reads empty) carries no class, in the same
+# shell.
+setup claude; screen composer-typed
+sed 's/auto mode on/plan mode on/' "$FX/composer-clear-a.txt" > "$SB/herdr/later.txt"
+# shellcheck disable=SC1091  # the library under test, sourced as send() does
+out=$( ( . "$BIN/mux-lib.sh"; mux_init "$SID"
+         mux_send_line /handoff 2>/dev/null; a="$? $MUX_COMPOSER_WHY [$MUX_COMPOSER_CLASS]"
+         screen composer-clear-a; later_at_wait
+         mux_send_line /handoff 2>/dev/null
+         printf '%s / %s' "$a" "$? $MUX_COMPOSER_WHY [$MUX_COMPOSER_CLASS]" ) )
+assert_eq "a draft, then a change in the wait: the second refusal has no class" \
+  "$out" "3 text [class=box-text len=42] / 3 changed []"
+assert_eq "neither send typed anything" "$(typed)" ""
+sandbox_rm
+
+echo "== G12: #155's status shapes hold only their own shape (P2, P3) =="
+# Prose before or after the /goal marker or the shells mode row, under an empty
+# box, is a draft-like row the guard has not seen: it refuses. Widening the
+# standalone /goal pattern to "◎ /goal .*" turns the first case red.
+goal_row() { # $1 = sed expression on the status row of composer-clear-goal
+  sed "s|$1|" "$FX/composer-clear-goal.txt"
+}
+for case in '◎ /goal active (5d)$|◎ /goal active (5d) and some prose' \
+            '◎ /goal active (5d)$|some prose ◎ /goal active (5d)' \
+            '\[primary\] *◎|[primary] and some prose ◎' \
+            '◎ /goal active (5d)$|◎ /goal active (5d)  and more' ; do
+  assert_eq "prose with the /goal marker refuses: ${case#*|}" \
+    "$(goal_row "$case" | lb --exact-spaces)" 1
+done
+shell_row() { sed "s|$1|" "$FX/composer-clear-goal-shell.txt"; }
+for case in '↓ to manage$|↓ to manage and some prose' \
+            '⏵⏵ auto mode on · 1 shell|some prose ⏵⏵ auto mode on · 1 shell' \
+            '· 1 shell ·|· 1 shell and prose ·'; do
+  assert_eq "prose with the shells mode row refuses: ${case#*|}" \
+    "$(shell_row "$case" | lb --exact-spaces)" 1
+done
+assert_eq "control: the /goal fixture reads empty" "$(lb --exact-spaces < "$FX/composer-clear-goal.txt")" 0
+assert_eq "control: the shells fixture reads empty" \
+  "$(lb --exact-spaces < "$FX/composer-clear-goal-shell.txt")" 0
+# Pad spaces before the marker: 23 keep it on the status row, 24 split it off
+# (GLUE_SPACES). Each width reads empty, and its typed twin refuses.
+for pad in 1 23 24; do
+  sp=$(printf '%*s' "$pad" '')
+  assert_eq "pad $pad before the /goal marker: empty composer reads empty" \
+    "$(goal_row "\[primary\] *◎|[primary]$sp◎" | lb --exact-spaces)" 0
+  assert_eq "pad $pad before the /goal marker: the typed twin refuses" \
+    "$(goal_row "\[primary\] *◎|[primary]$sp◎" | sed 's/^❯$/❯ half a sentence/' | lb --exact-spaces)" 1
+done
+# The notice and the marker joined on one split-off row (composer-live-goal-notice)
+# hold only that shape: prose on either side, or in the joint, refuses.
+gn="$FX/composer-live-goal-notice.txt"
+for case in 'tokens · ◎|tokens and prose · ◎' '(5d)$|(5d) and prose' \
+            'new task?|some prose new task?' 'tokens · ◎|tokens · · ◎'; do
+  assert_eq "prose with the joined notice and /goal marker refuses: ${case#*|}" \
+    "$(sed "s|$case|" "$gn" | lb --exact-spaces)" 1
+done
+assert_eq "the joined notice alone, without the marker, still reads empty" \
+  "$(sed 's| · ◎ /goal active (5d)$||' "$gn" | lb --exact-spaces)" 0
 
 echo "== V3: with the composer check removed, G1 and G4 fail =="
 # Prove the gates catch the defect: patch the guard out of a sandbox copy and
