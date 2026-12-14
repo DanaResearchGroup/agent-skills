@@ -127,7 +127,9 @@ echo "== G2: a composer that changes between the two reads refuses =="
 # right-aligned notice off its footer. Both are still a clear composer.
 for case in "claude composer-clear-a composer-typed" "codex codex-idle codex-typed" \
             "claude composer-clear-titled composer-typed-titled" \
-            "codex codex-idle-notice codex-typed"; do
+            "codex codex-idle-notice codex-typed" \
+            "claude composer-clear-goal composer-typed-goal" \
+            "claude composer-clear-goal-shell composer-typed-goal-shell"; do
   set -- $case
   setup "$1"; screen "$2"; screen_at_wait "$3"
   out=$(send herdr mux_send_line /handoff)

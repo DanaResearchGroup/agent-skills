@@ -460,7 +460,7 @@ while IFS= read -r row; do
   assert_eq "a real status row under the box sends: ${row:0:60}" "$out" "0  ()"
   sandbox_rm
 done <<< "$real_list"
-assert_eq "the real rows were found (12 distinct in the fixtures, 8 more)" "$n_real" 20
+assert_eq "the real rows were found (15 distinct in the fixtures, 8 more)" "$n_real" 23
 
 echo "== rework r3-2: a menu that opens after the second screen read refuses, at any offset =="
 # herdr says `blocked` on exactly one `pane get` (status-once): the one in the

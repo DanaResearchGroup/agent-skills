@@ -152,7 +152,9 @@ _STATUS_LINE = (
     r"(?:\s+cache⌛\d{2}:\d{2}:\d{2})?"
     r"(?:\s+" + _NAME + r"@" + _BRANCH + r"\*? \[(?:wt:" + _NAME + r"|primary|!primary)\])?"
     r"(?:\s+spar:\d+(?:\.\d+)?%)?"
-    r"(?:\s+❓ \d+ Qs(?: — WAITING ON YOU)?)?")
+    r"(?:\s+❓ \d+ Qs(?: — WAITING ON YOU)?)?"
+    # Claude Code's own /goal marker, right-aligned on the same row (I-495).
+    r"(?:\s+◎ /goal (?:active|paused)(?: \(\d+[smhdw]\))?)?")
 # cc-context-bar.sh: the bar (colour cells read as spaces; NO_COLOR letters,
 # "." free, "#"/"╱" buffer), then up to four "■ name size" legend items (with an
 # ellipsis after them), "used/window" and the no-snapshot hint. It draws a
@@ -167,12 +169,16 @@ CLAUDE_STATUS = tuple(re.compile(p) for p in (
     _STATUS_LINE,
     _CONTEXT_BAR,
     r"(?:[⏵⏸]{1,2} )?(?:auto mode|accept edits|plan mode|bypass permissions) on"
-    r" \(shift\+tab to cycle\)(?: · ← for agents)?",
+    r"(?: \(shift\+tab to cycle\)(?: · ← for agents)?"
+    # with background shells the hint is replaced by their count (I-495)
+    r"| · \d+ shells? · ↓ to manage)",
     r"\? for shortcuts",
     r"✔ Update installed · Restart to apply",
     r"new task\? /clear to save \d+(?:\.\d+)?k tokens",
     r"Context: (?:\[[█░]+\] )?" + _TOK + r" / " + _TOK,
     r"Background tasks: \d+ running",
+    # the /goal marker split off its status row by a long padding run (I-495)
+    r"◎ /goal (?:active|paused)(?: \(\d+[smhdw]\))?",
 ))
 
 # herdr's unwrapped read can glue a full-width row to the next one, so the
