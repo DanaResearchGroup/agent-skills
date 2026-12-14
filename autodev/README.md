@@ -589,12 +589,19 @@ its panes sit in `.../scm-pm2`, and the ticket label on `wH:p28` is what makes `
   (never the viewport), both reads agree on composer, scroll offset and focus, and one more read of
   offset and focus right before the keys still agrees. Before that, the pane must have sat
   unfocused at one scroll offset for 10 min (`MUX_SCROLL_STILL_S`), seen on two reads that far apart
-  (two watcher passes): the first sighting is kept per pane and per agent session in
-  `state/scroll-still/`, and a changed offset, a focus, the live bottom, a new session or an
-  unreadable record starts the clock again. Until then the pane is held
-  (`composer-busy (scrolled-held)`), as before I-1023. Its opt-in (`MUX_SCROLLED_OK=1`) is set after
-  it sources `mux-lib.sh`, which drops any inherited copy, so no other sender can inherit it. A
-  focused scrolled pane refuses as `scrolled-focused`; every other sender, and tmux copy mode,
+  (two watcher passes): the first sighting is kept per pane and per herdr terminal (`terminal_id`)
+  in `state/scroll-still/`, with our session and the pane's agent session in it, and timed by the
+  kernel's uptime under one boot id, not the wall clock (I-1023 r5). A changed offset, a focus,
+  the live bottom, another terminal or session (A, then B, then A again counts), a reboot, an
+  unreadable record, and any refusal on the way to the keys other than this hold (a dialog, a
+  presence refusal, an unreadable screen, a draft, the watcher's busy gate) start the clock again.
+  A record that cannot be removed leaves a mark in `state/scroll-still-reset/`, and the pane stays
+  held until a later reset succeeds. A draft of whitespace alone (blank lines, spaces, a tab,
+  U+3000) is a draft, and a blank line typed between the two reads is a change; on tmux, whose
+  read may keep row padding, trailing spaces alone cannot be judged. Until then the pane is held
+  (`composer-busy (scrolled-held)`), as before I-1023. Its opt-in (`MUX_SCROLLED_OK=1`) is set
+  after it sources `mux-lib.sh`, which drops any inherited copy, so no other sender can inherit
+  it. A focused scrolled pane refuses as `scrolled-focused`; every other sender, and tmux copy mode,
   still refuses a scrolled pane. Known limits, held by no check here: herdr reports no input
   events, so two equal reads cannot prove that nobody scrolled, focused, typed and erased, and put
   everything back in between (the at-bottom two-read rule has the same limit); and a scrollback
@@ -611,6 +618,11 @@ its panes sit in `.../scm-pm2`, and the ticket label on `wH:p28` is what makes `
   or the status rows. Two limits follow, and the row shapes are not narrowed further to chase them:
   a fake empty box (a rule line, a bare `❯`, a rule line) typed inside a draft reads as the live
   composer; typed text that fits a status-row shape reads as that status row.
+  Two more limits are named, not fixed (I-1023 r5). The send is not atomic: between the last `pane
+  get` and the keys there is a short window in which a person can focus the pane and type, or a
+  menu can open; herdr has no conditional send, and the upstream request covers it. At the live
+  bottom a focused pane takes the line, as on `main`: this change does not alter the
+  focused-at-bottom rule.
   Nothing pages: a send that one tool has deferred this way for 10 min leaves the seat one line in
   its lane inbox through `session-send`, naming the
   tool, the command and the reason, and sends the same line to the seat's owner: the plane's

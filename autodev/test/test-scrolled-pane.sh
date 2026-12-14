@@ -39,6 +39,14 @@ setup() {
   printf 'false\n' > "$SB/herdr/focused"
   printf 'idle\n' > "$SB/herdr/status"
   printf 'seat tab\n' > "$SB/herdr/tab-label"
+  printf 'term-a\n' > "$SB/herdr/terminal"
+  printf 'sess-a\n' > "$SB/herdr/asess"
+  # The monotonic clock (I-1023 r5): "<boot id> <seconds since boot>", faked so
+  # no case reads this host's /proc.
+  printf 'boot-a\n' > "$SB/boot"
+  printf '100000\n' > "$SB/mono"
+  printf '#!/usr/bin/env bash\nprintf "%%s %%s\\n" "$(cat "$SB/boot")" "$(cat "$SB/mono")"\n' > "$SB/mono-clock"
+  chmod +x "$SB/mono-clock"
   printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >> "$SB/mux-sleeps"\n[ ! -x "$SB/on-sleep" ] || "$SB/on-sleep"\n' \
     > "$SB/fake-sleep"
   chmod +x "$SB/fake-sleep"
@@ -52,8 +60,8 @@ case "${1:-} ${2:-}" in
       # status-once, when set, answers exactly one get, then status rules again.
       status=$(cat "$H/status")
       if [ -f "$H/status-once" ]; then status=$(cat "$H/status-once"); rm -f "$H/status-once"; fi
-      printf '{"result":{"pane":{"pane_id":"%s","agent_status":"%s","agent_session":{"value":"sess-a"},"scroll":{"max_offset_from_bottom":400,"offset_from_bottom":%s,"viewport_rows":40}%s}}}\n' \
-        "$3" "$status" "$(cat "$H/offset")" "$focused" ;;
+      printf '{"result":{"pane":{"pane_id":"%s","agent_status":"%s","agent_session":{"value":"%s"},"terminal_id":"%s","scroll":{"max_offset_from_bottom":400,"offset_from_bottom":%s,"viewport_rows":40}%s}}}\n' \
+        "$3" "$status" "$(cat "$H/asess")" "$(cat "$H/terminal")" "$(cat "$H/offset")" "$focused" ;;
   "pane read")
       source=recent
       while [ "$#" -gt 0 ]; do
@@ -83,6 +91,7 @@ esac
 STUB
   chmod +x "$SB/fakebin/herdr"
   export PATH="$SB/fakebin:$ORIG_PATH" MUX_HERDR="$SB/fakebin/herdr" MUX_SLEEP="$SB/fake-sleep"
+  export MUX_MONO_CLOCK="$SB/mono-clock"
   session_new "$SID" 15 w1:pX
   printf 'w1:tX\n' > "$STATE/$SID.herdr-tab"
   printf 'claude\n' > "$STATE/$SID.runtime"
@@ -94,14 +103,20 @@ STUB
   # on a pane already held still. The r4 cases remove this and run the clock.
   still_since 6 600
 }
-# Record the watcher's first sighting of the pane at offset $1, $2 seconds ago,
-# in the library's own record file ($3 = the session, default this seat's).
+# Record the watcher's first sighting of the pane at offset $1, $2 monotonic
+# seconds ago, in the library's own record file and format ($3 = our session,
+# default this seat's; the pane's terminal and agent session are the fake's).
 still_since() {
   ( . "$BIN/mux-lib.sh"; MUX=herdr PANE=w1:pX MUX_SESSION=${3:-$SID}
+    MUX_VIEW_TERM=$(cat "$SB/herdr/terminal") MUX_VIEW_ASESS=$(cat "$SB/herdr/asess")
     f=$(_mux_still_file) && mkdir -p "${f%/*}" &&
-      printf '%s %s\n' "$1" "$(( $(date +%s) - $2 ))" > "$f" )
+      printf '%s %s %s %s\n' "$1" "$(cat "$SB/boot")" "$(( $(cat "$SB/mono") - $2 ))" \
+        "$(_mux_still_key)" > "$f" )
 }
-still_file() { ( . "$BIN/mux-lib.sh"; MUX=herdr PANE=w1:pX MUX_SESSION=$SID; _mux_still_file ); }
+still_file() {
+  ( . "$BIN/mux-lib.sh"; MUX=herdr PANE=w1:pX MUX_SESSION=$SID
+    MUX_VIEW_TERM=$(cat "$SB/herdr/terminal"); _mux_still_file )
+}
 
 live() { cp "$FX/$1.txt" "$SB/herdr/recent.txt"; }   # the live bottom (scrollback)
 typed() { cat "$SB/typed.log"; }
@@ -210,7 +225,10 @@ for off in 6 0; do
   out=$(send 1 mux_send_line /handoff)
   assert_eq "offset $off: a draft refuses /handoff" "$out" "3 composer-busy (text)"
   assert_eq "offset $off: nothing typed" "$(typed)" ""
-  live composer-clear-a
+  # The draft restarted the still-offset clock (I-1023 r5); the control is the
+  # same pane once it has sat still again.
+  assert_no_file "offset $off: the draft dropped the sighting" "$(still_file)"
+  live composer-clear-a; still_since 6 600
   out=$(send 1 mux_send_line /handoff)
   assert_eq "control, offset $off: the same pane without the draft sends" "${out%% *}" 0
   sandbox_rm
@@ -223,7 +241,8 @@ for off in 6 0; do
   out=$(send 1 mux_send_line /handoff)
   assert_eq "offset $off: a key in the quiet wait refuses" "$out" "3 composer-busy (changed)"
   assert_eq "offset $off: nothing typed" "$(typed)" ""
-  rm -f "$SB/on-sleep"; live composer-clear-a
+  assert_no_file "offset $off: the key dropped the sighting" "$(still_file)"
+  rm -f "$SB/on-sleep"; live composer-clear-a; still_since 6 600
   out=$(send 1 mux_send_line /handoff)
   assert_eq "control, offset $off: no key in the wait, the send goes" "${out%% *}" 0
   sandbox_rm
@@ -753,16 +772,18 @@ assert_eq "the Persona root itself is no seat, however spelled" \
 sandbox_rm
 
 echo "== rework r4-2: a scrolled pane passes only after its offset held still 10 min =="
-# The clock is $SB/now (MUX_CLOCK). Each tick is one watcher pass: one send
-# attempt. No record is seeded: the first pass is the first sighting.
+# The clocks are $SB/now (MUX_CLOCK, the wall) and $SB/mono (the monotonic
+# seam), moved together here. Each tick is one watcher pass: one send attempt.
+# No record is seeded: the first pass is the first sighting.
 r4_setup() {
   setup; rm -f "$(still_file)"
   printf '#!/usr/bin/env bash\ncat "$SB/now"\n' > "$SB/clock"; chmod +x "$SB/clock"
   export MUX_CLOCK="$SB/clock"
 }
 pass_at() { # $1 = epoch; prints the send's "rc reason (why)"
-  printf '%s\n' "$1" > "$SB/now"; send 1 mux_send_line /handoff
+  printf '%s\n' "$1" > "$SB/now"; printf '%s\n' "$1" > "$SB/mono"; send 1 mux_send_line /handoff
 }
+KEY=sess-a_sess-a   # the record's session key: our session / the pane's agent session
 # The positive control: two reads 10 min apart, unfocused at one offset, an
 # empty composer. It must type the line.
 r4_setup
@@ -770,7 +791,7 @@ assert_eq "first sighting at offset 6: held" "$(pass_at 10000)" "3 composer-busy
 assert_eq "first sighting: nothing typed" "$(typed)" ""
 assert_contains "first sighting: the log says held" "$(cat "$SB/mux.err")" \
   "pane w1:pX held: 6 rows up, unfocused, first seen at this offset"
-assert_eq "the sighting is recorded per pane and session" "$(cat "$(still_file)")" "6 10000"
+assert_eq "the sighting is recorded per pane and session" "$(cat "$(still_file)")" "6 boot-a 10000 $KEY"
 assert_eq "still for 3 min: held" "$(pass_at 10180)" "3 composer-busy (scrolled-held)"
 assert_eq "still for 9 min 59 s: held" "$(pass_at 10599)" "3 composer-busy (scrolled-held)"
 assert_eq "still for under 10 min: nothing typed" "$(typed)" ""
@@ -799,7 +820,7 @@ printf '4\n' > "$SB/herdr/offset"
 assert_eq "offset moved 6 -> 4 between passes, 10 min on: held" "$(pass_at 10600)" \
   "3 composer-busy (scrolled-held)"
 assert_eq "offset moved: nothing typed" "$(typed)" ""
-assert_eq "offset moved: the clock restarted at the new offset" "$(cat "$(still_file)")" "4 10600"
+assert_eq "offset moved: the clock restarted at the new offset" "$(cat "$(still_file)")" "4 boot-a 10600 $KEY"
 assert_eq "control: still at 4 for 10 more min, the send goes" "$(pass_at 11200)" "0  ()"
 sandbox_rm
 
@@ -834,10 +855,11 @@ assert_eq "new session: nothing typed" "$(typed)" ""
 sandbox_rm
 
 # A record that cannot be read restarts the clock.
-for bad in 'garbage' '6' '6 10000 extra' '6 -5' '6 99999' ''; do
+for bad in 'garbage' '6' "6 boot-a 10000 $KEY extra" "6 boot-a -5 $KEY" "6 boot-a 99999 $KEY" \
+           "6 10000" "6 boot-a 10000" ''; do
   r4_setup; mkdir -p "$(dirname "$(still_file)")"; printf '%s\n' "$bad" > "$(still_file)"
   assert_eq "record [$bad]: held" "$(pass_at 20000)" "3 composer-busy (scrolled-held)"
-  assert_eq "record [$bad]: the clock restarted" "$(cat "$(still_file)")" "6 20000"
+  assert_eq "record [$bad]: the clock restarted" "$(cat "$(still_file)")" "6 boot-a 20000 $KEY"
   sandbox_rm
 done
 r4_setup; rm -rf "$(dirname "$(still_file)")"; : > "$(dirname "$(still_file)")"
@@ -864,7 +886,7 @@ for odd in dangling loop dir-link dir; do
       "cannot record the scroll offset"
   else
     assert_eq "$odd at the record: replaced by a real record" \
-      "$([ -f "$f" ] && [ ! -L "$f" ] && cat "$f")" "6 10000"
+      "$([ -f "$f" ] && [ ! -L "$f" ] && cat "$f")" "6 boot-a 10000 $KEY"
     assert_eq "$odd at the record: still 10 min, the send goes" "$(pass_at 10600)" "0  ()"
   fi
   assert_eq "$odd at the record: nothing written elsewhere" "$(ls -A "$SB/elsewhere")" ""
@@ -881,12 +903,12 @@ else
 fi
 chmod 755 "${f%/*}"
 sandbox_rm
-# A pane id or session id with a space, quotes, a ~, a relative ../ or a glob
+# A pane id, session id or terminal id with a space, quotes, a ~, a relative ../ or a glob
 # names one file inside the record folder, never a path outside it.
 setup
 # shellcheck disable=SC2088  # the literal, unexpanded tilde is the case under test
 for id in "it's \"q\" s" '~/x' '../../escape' 'sess-*'; do
-  f=$( . "$BIN/mux-lib.sh"; MUX=herdr PANE='w1:p 1' MUX_SESSION=$id; _mux_still_file )
+  f=$( . "$BIN/mux-lib.sh"; MUX=herdr PANE='w1:p 1' MUX_SESSION=$id MUX_VIEW_TERM=$id; _mux_still_file )
   assert_eq "session [$id]: the record stays in scroll-still/" "${f%/*}" "$STATE/scroll-still"
   assert_not_contains "session [$id]: no / in the name" "${f##*/}" "/"
   case "${f##*/}" in *[!A-Za-z0-9._-]*) _fail "session [$id]: unsafe name ${f##*/}" ;; *) _pass "session [$id]: a safe name" ;; esac
@@ -927,7 +949,7 @@ for off in 6 0; do
   out=$(send 1 mux_send_line /handoff)
   assert_eq "offset $off: a several-line free-text draft refuses" "$out" "3 composer-busy (text)"
   assert_eq "offset $off: the draft: nothing typed" "$(typed)" ""
-  live composer-clear-a
+  live composer-clear-a; still_since 6 600   # the draft restarted the clock (r5)
   out=$(send 1 mux_send_line /handoff)
   assert_eq "control, offset $off: the same pane without the draft sends" "${out%% *}" 0
   sandbox_rm
@@ -946,6 +968,236 @@ for loc in 'my repo@main [primary]' 'demo@feature+ok [wt:trial+1]'; do
     sandbox_rm
   done
 done
+
+echo "== rework r5-1: a draft of whitespace alone refuses, scrolled or at the bottom =="
+# The composer gets "❯ " + the draft, as Claude Code draws it; the clean fixture
+# is the control. herdr's read carries no row padding, so a space beyond the one
+# after ❯ was typed.
+blank_draft() { # $1 = the draft text
+  DRAFT=$1 python3 - "$FX/composer-clear-a.txt" "$SB/herdr/recent.txt" <<'PY'
+import os, sys
+from pathlib import Path
+s = Path(sys.argv[1]).read_text()
+assert "❯\n" in s
+Path(sys.argv[2]).write_text(s.replace("❯\n", "❯ " + os.environ["DRAFT"] + "\n", 1))
+PY
+}
+for off in 6 0; do
+  for name in newlines spaces tab ideographic mixed; do
+    case "$name" in
+      newlines) d=$'\n\n' ;;
+      spaces) d='   ' ;;
+      tab) d=$'\t' ;;
+      ideographic) d=$'　' ;;
+      mixed) d=$' \t　\n ' ;;
+    esac
+    setup; printf '%s\n' "$off" > "$SB/herdr/offset"; blank_draft "$d"
+    out=$(send 1 mux_send_line /handoff)
+    assert_eq "offset $off: a draft of $name alone refuses" "$out" "3 composer-busy (text)"
+    assert_eq "offset $off, $name: nothing typed" "$(typed)" ""
+    sandbox_rm
+  done
+  # The control: the harness's own "❯ " (one space, as herdr reads a real pane).
+  setup; printf '%s\n' "$off" > "$SB/herdr/offset"; blank_draft ''
+  assert_eq "control, offset $off: \"❯ \" with its one space sends" \
+    "$(send 1 mux_send_line /handoff)" "0  ()"
+  assert_eq "control, offset $off: exactly the line is typed" "$(typed)" "RUN /handoff"
+  sandbox_rm
+done
+# A blank line typed during the quiet wait is a key between the reads: inside
+# the box, and among the rows under it, which the two reads compare.
+for off in 6 0; do
+  setup; printf '%s\n' "$off" > "$SB/herdr/offset"
+  at_wait 'python3 -c "import sys; p=sys.argv[1]; s=open(p).read(); open(p,\"w\").write(s.replace(\"❯\n\",\"❯\n\n\",1))" "$SB/herdr/recent.txt"'
+  out=$(send 1 mux_send_line /handoff)
+  assert_eq "offset $off: a blank line typed into the box in the wait refuses" "${out%% (*}" "3 composer-busy"
+  assert_eq "offset $off: blank line in the box: nothing typed" "$(typed)" ""
+  sandbox_rm
+  setup; printf '%s\n' "$off" > "$SB/herdr/offset"
+  at_wait 'python3 -c "import sys; p=sys.argv[1]; s=open(p).read(); open(p,\"w\").write(s.replace(\"  ⏵⏵ auto\",\"\n  ⏵⏵ auto\",1))" "$SB/herdr/recent.txt"'
+  out=$(send 1 mux_send_line /handoff)
+  assert_eq "offset $off: a blank line among the rows under the box, in the wait: changed" \
+    "$out" "3 composer-busy (changed)"
+  assert_eq "offset $off: blank line under the box: nothing typed" "$(typed)" ""
+  sandbox_rm
+done
+# The parser itself, on real captures and on our own staged text.
+lb() { python3 "$SKILL_DIR/bin/limit-banner.py" --composer-clear "$@" >/dev/null 2>&1; echo $?; }
+for fx in idle-prompt presence-clear limit-live limit-live-glued composer-clear-a; do
+  assert_eq "real capture $fx: still reads empty with --exact-spaces" \
+    "$(lb --exact-spaces < "$FX/$fx.txt")" 0
+done
+stage_screen() { # $1 = what follows "❯ "
+  DRAFT=$1 python3 -c 'import os,sys; s=open(sys.argv[1]).read(); print(s.replace("❯\n", "❯ "+os.environ["DRAFT"]+"\n", 1), end="")' \
+    "$FX/composer-clear-a.txt"
+}
+assert_eq "expect: our staged text alone reads as ours" \
+  "$(stage_screen '/handoff' | lb --exact-spaces --expect /handoff)" 0
+assert_eq "expect: our text plus a typed blank line refuses" \
+  "$(stage_screen $'/handoff\n' | lb --exact-spaces --expect /handoff)" 1
+assert_eq "expect: our text plus typed spaces refuses" \
+  "$(stage_screen '/handoff   ' | lb --exact-spaces --expect /handoff)" 1
+assert_eq "expect: our text plus a typed U+3000 refuses" \
+  "$(stage_screen $'/handoff　' | lb --exact-spaces --expect /handoff)" 1
+assert_eq "no --exact-spaces (a tmux read keeps padding): trailing spaces still read empty" \
+  "$(stage_screen '      ' | lb)" 0
+assert_eq "no --exact-spaces: a tab still refuses" "$(stage_screen $'\t' | lb)" 1
+assert_eq "no --exact-spaces: a blank row in the box still refuses" "$(stage_screen $'\n' | lb)" 1
+assert_eq "codex: the prompt row with typed spaces and no placeholder refuses" \
+  "$(sed 's/^› Ask Codex to do anything$/›    /' "$FX/codex-idle.txt" | lb --exact-spaces --harness codex)" 1
+assert_eq "codex: a U+3000 on the prompt row refuses" \
+  "$(sed $'s/^› Ask Codex to do anything$/› 　/' "$FX/codex-idle.txt" | lb --harness codex)" 1
+assert_eq "codex control: the placeholder reads empty" \
+  "$(lb --exact-spaces --harness codex < "$FX/codex-idle.txt")" 0
+
+echo "== rework r5-2: an interruption on the way to the keys restarts the clock =="
+# First sight at T, an interruption at T+300, the clean pane again at T+600:
+# held. The interruption dropped the record, so T+600 is a new first sighting,
+# and the control at T+1200 sends.
+interrupt_case() { # $1 = label, $2 = how to interrupt, $3 = how to restore, $4 = the refusal
+  r4_setup
+  assert_eq "$1: first sighting held" "$(pass_at 10000)" "3 composer-busy (scrolled-held)"
+  eval "$2"
+  assert_eq "$1 at T+300: refused" "$(pass_at 10300)" "$4"
+  assert_no_file "$1: the sighting is dropped" "$(still_file)"
+  eval "$3"
+  assert_eq "$1, clean again at T+600: held" "$(pass_at 10600)" "3 composer-busy (scrolled-held)"
+  assert_eq "$1: nothing typed" "$(typed)" ""
+  assert_eq "$1, control: 10 min after the interruption the send goes" "$(pass_at 11200)" "0  ()"
+  sandbox_rm
+}
+interrupt_case "a menu" 'live session-a-menu-notice' 'live composer-clear-a' "3 dialog ()"
+interrupt_case "a presence refusal (another seat's tag at the bottom)" \
+  'sed -i "s/⟨cc:sess-a⟩/⟨cc:sess-b⟩/" "$SB/herdr/recent.txt"' 'live composer-clear-a' \
+  "3 presence ()"
+interrupt_case "an unreadable screen (refused at the presence read)" \
+  'rm -f "$SB/herdr/recent.txt"; : > "$SB/herdr/visible.txt"' 'live composer-clear-a' \
+  "3 presence ()"
+interrupt_case "a blocked pane" 'echo blocked > "$SB/herdr/status"' 'echo idle > "$SB/herdr/status"' \
+  "3 dialog ()"
+unset MUX_CLOCK
+# The watcher's busy gate: a working pane defers before any send, and that
+# deferral restarts the clock too.
+reload_setup; still_since 6 300
+printf 'working\n' > "$SB/herdr/status"
+watch
+assert_contains "watcher, busy: deferred at the busy gate" "$(wlog)" "DEFER reload-pending"
+assert_no_file "watcher, busy: the sighting is dropped" "$(still_file)"
+printf 'idle\n' > "$SB/herdr/status"
+printf '%s\n' $(( $(cat "$SB/mono") + 300 )) > "$SB/mono"
+watch
+assert_eq "watcher, idle again 10 min after the first sighting: nothing typed" "$(typed)" ""
+assert_file "watcher, idle again: the reload is retained" "$STATE/$SID.reload-pending"
+assert_contains "watcher, idle again: a first sighting" "$(wlog)" "first seen at this offset"
+printf '%s\n' $(( $(cat "$SB/mono") + 600 )) > "$SB/mono"
+watch
+assert_eq "watcher, control: 10 min after the busy pass the reload is typed" "$(typed)" "RUN $RELOAD"
+sandbox_rm
+# Another sender's refusal says nothing about the watcher's clock: pm-nudge
+# refuses a scrolled pane plainly, and the record stays.
+setup
+out=$(send 0 mux_send_line /handoff)
+assert_eq "no opt-in: refused as scrolled" "$out" "3 composer-busy (scrolled)"
+assert_file "no opt-in: the watcher's sighting is kept" "$(still_file)"
+sandbox_rm
+
+echo "== rework r5-3: a reset that fails keeps the pane held until one succeeds =="
+for mode in 555 000; do
+  r4_setup; pass_at 10000 >/dev/null
+  d=$(dirname "$(still_file)"); chmod "$mode" "$d"
+  if [ "$mode" = 555 ] && [ -w "$d" ]; then
+    _pass "read-only record folder (skipped: running as a user who writes mode-555 folders)"
+    chmod 755 "$d"; sandbox_rm; continue
+  fi
+  printf 'true\n' > "$SB/herdr/focused"
+  assert_eq "folder mode $mode, focused at T+300: refused" "$(pass_at 10300)" \
+    "3 composer-busy (scrolled-focused)"
+  assert_contains "folder mode $mode: the failed reset is logged" "$(cat "$SB/mux.err")" \
+    "cannot reset the scroll record of pane w1:pX"
+  assert_file "folder mode $mode: the failed reset is marked" "$STATE/scroll-still-reset/w1_pX"
+  printf 'false\n' > "$SB/herdr/focused"
+  assert_eq "folder mode $mode, unfocused at T+600: held" "$(pass_at 10600)" \
+    "3 composer-busy (scrolled-held)"
+  # The folder is writable again, the old record (from before the focus) is
+  # still there: the mark makes the next pass reset it, not trust it.
+  chmod 755 "$d"
+  assert_eq "folder mode $mode, writable again at T+700: held, the clock restarts" \
+    "$(pass_at 10700)" "3 composer-busy (scrolled-held)"
+  assert_eq "folder mode $mode: the new record starts at T+700" "$(cat "$(still_file)")" \
+    "6 boot-a 10700 $KEY"
+  assert_no_file "folder mode $mode: the mark is gone once a reset succeeds" \
+    "$STATE/scroll-still-reset/w1_pX"
+  assert_eq "folder mode $mode: nothing typed" "$(typed)" ""
+  assert_eq "folder mode $mode, control: 10 min after the restart the send goes" \
+    "$(pass_at 11300)" "0  ()"
+  sandbox_rm
+done
+unset MUX_CLOCK
+
+# 8. A reset with no record to remove (its glob matches nothing) succeeds and
+# leaves no mark.
+setup; rm -f "$(still_file)"
+assert_eq "a reset with no record: succeeds" \
+  "$( . "$BIN/mux-lib.sh"; MUX=herdr PANE=w1:pX MUX_SESSION=$SID; _mux_still_reset; echo $?)" 0
+assert_no_file "a reset with no record: no mark" "$STATE/scroll-still-reset/w1_pX"
+sandbox_rm
+
+echo "== rework r5-4: the 10 min is monotonic time, not the wall clock =="
+r4_setup; pass_at 10000 >/dev/null
+printf '10600\n' > "$SB/now"   # the wall clock jumps 10 min; no time passed
+assert_eq "a +600 wall-clock jump alone: held" "$(send 1 mux_send_line /handoff)" \
+  "3 composer-busy (scrolled-held)"
+assert_eq "wall jump: nothing typed" "$(typed)" ""
+printf '10600\n' > "$SB/mono"
+assert_eq "control: 600 monotonic seconds later, the send goes" \
+  "$(send 1 mux_send_line /handoff)" "0  ()"
+sandbox_rm
+# A reboot: a new boot id restarts the clock, whatever the uptime says.
+r4_setup; pass_at 10000 >/dev/null
+printf 'boot-b\n' > "$SB/boot"
+assert_eq "a new boot id: held" "$(pass_at 20000)" "3 composer-busy (scrolled-held)"
+assert_eq "a new boot id: the clock restarted under it" "$(cat "$(still_file)")" \
+  "6 boot-b 20000 $KEY"
+assert_eq "control: 10 min into the new boot, the send goes" "$(pass_at 20600)" "0  ()"
+sandbox_rm
+# A monotonic clock that cannot be read holds the pane.
+r4_setup
+printf '#!/usr/bin/env bash\necho garbage\n' > "$SB/mono-clock"
+assert_eq "an unreadable monotonic clock: held" "$(pass_at 10000)" \
+  "3 composer-busy (scrolled-held)"
+assert_contains "an unreadable monotonic clock is logged" "$(cat "$SB/mux.err")" \
+  "cannot read the monotonic clock"
+sandbox_rm
+unset MUX_CLOCK
+
+echo "== rework r5-5: the record is keyed by herdr's terminal and the agent session =="
+# Another server's pane with the same id is another terminal: its own clock.
+r4_setup; pass_at 10000 >/dev/null
+printf 'term-b\n' > "$SB/herdr/terminal"
+assert_eq "another terminal under the same pane id, 10 min on: held" "$(pass_at 10600)" \
+  "3 composer-busy (scrolled-held)"
+assert_eq "another terminal: nothing typed" "$(typed)" ""
+assert_eq "control: that terminal 10 min later, the send goes" "$(pass_at 11200)" "0  ()"
+sandbox_rm
+# Agent sessions A, then B, then A again in the pane: the clock restarts.
+r4_setup; pass_at 10000 >/dev/null
+printf 'sess-b\n' > "$SB/herdr/asess"
+assert_eq "session B in the pane at T+300: held" "$(pass_at 10300)" "3 composer-busy (scrolled-held)"
+printf 'sess-a\n' > "$SB/herdr/asess"
+assert_eq "session A again at T+600: held" "$(pass_at 10600)" "3 composer-busy (scrolled-held)"
+assert_eq "A -> B -> A: nothing typed" "$(typed)" ""
+assert_eq "control: A 10 min after it came back, the send goes" "$(pass_at 11200)" "0  ()"
+sandbox_rm
+# A terminal or agent session herdr does not name (or names oddly) has no key.
+for bad in 'term x' ''; do
+  r4_setup; still_since 6 600; printf '%s\n' "$bad" > "$SB/herdr/terminal"
+  assert_eq "terminal [$bad]: refused as scrolled" "$(pass_at 10000)" "3 composer-busy (scrolled)"
+  sandbox_rm
+  r4_setup; printf '%s\n' "$bad" > "$SB/herdr/asess"
+  assert_eq "agent session [$bad]: refused as scrolled" "$(pass_at 10000)" "3 composer-busy (scrolled)"
+  sandbox_rm
+done
+unset MUX_CLOCK
 
 echo "== rework 11: every pane read named a source the guard must use =="
 assert_eq "no pane read asked for any source but recent-unwrapped or visible" \

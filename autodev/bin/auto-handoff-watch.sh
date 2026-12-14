@@ -602,7 +602,13 @@ fi
 if [ "$reload_superseded" = 1 ]; then exit 0; fi
 
 # --- idle helpers (pre-send safety gate; avoids queuing into a busy agent) ---
-pane_busy(){ mux_busy; }  # 0 = busy (herdr agent_status, or tmux visible-pane scrape)
+# 0 = busy (herdr agent_status, or tmux visible-pane scrape). A busy pane is no
+# pane sitting still: it restarts the scrolled pane's still-offset clock (I-1023 r5).
+pane_busy(){
+  mux_busy || return 1
+  _mux_still_reset || true
+  return 0
+}
 wait_pane_idle(){ # $1 timeout; 0 when idle (confirmed twice), 1 on timeout
   local deadline=$(( $(date +%s) + $1 ))
   while [ "$(date +%s)" -lt "$deadline" ]; do
@@ -695,6 +701,7 @@ cover_clear(){
 
 defer_awaiting(){ # $1 = where
   local guard=${MUX_REFUSAL_REASON:-dialog}
+  _mux_refused_reset   # a dialog seen here restarts the still-offset clock (I-1023 r5)
   note_last_abort "$guard guard refused ($1)"
   cover_note "$guard"
   if [ "$post_compaction" = 1 ]; then

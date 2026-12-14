@@ -56,6 +56,10 @@ Other modes:
                      the harness's own wrapping cannot fail it). --region also
                      prints the composer region (the composer and every row
                      under it), for the send guard to compare two reads.
+                     Whitespace typed alone is still a draft (I-1023 r5): a
+                     blank row, a tab or a U+3000 inside the box refuses, and
+                     --exact-spaces (a herdr read, whose rows carry no
+                     padding) also refuses a space beyond the one after "❯".
   --describe         print "key=<Escape|Ctrl-C> screen=<one line>": what the
                      bottom of the screen shows and the key that would clear it
   --evidence         after the one line above, a second line for the log-only
@@ -187,15 +191,23 @@ WEEKDAYS = {"mon": 0, "tues": 1, "wednes": 2, "thurs": 3, "fri": 4, "satur": 5, 
 # The multiplexer's unwrapped read glues a full-width row to the row after it:
 # a rule runs straight into the prompt ("────❯ "), and a padded row into the
 # next one's text. Split those back apart before reading the structure.
-GLUE_SPACES = re.compile(r"\s{24,}")
+GLUE_SPACES = re.compile(r"(\s{24,})")
 LEAD_RULE = re.compile(r"^(\s*─{20,})(?=[^─\s])")
 TAIL_RULE = re.compile(r"(?<=[^─\s])(─{20,}\s*)$")
+# Whitespace other than a plain space (a tab, U+3000, a no-break space): the
+# harness draws none inside its composer box, so it is typed (I-1023 r5).
+ODD_SPACE = re.compile(r"[^\S ]")
 
 
-def rows(text):
+def segments(text):
+    """Every row as rows() splits it, raw: the whitespace rows() trims is kept
+    (each glue run stays on the row before it) and blank rows are kept too."""
     out = []
     for raw in text.splitlines():
-        for part in GLUE_SPACES.split(raw.rstrip()):
+        body = raw.rstrip()
+        pieces = GLUE_SPACES.split(body)
+        seps = pieces[1::2] + [raw[len(body):]]
+        for part in (p + s for p, s in zip(pieces[0::2], seps)):
             m = LEAD_RULE.match(part)
             if m:
                 out += [m.group(1), part[m.end():]]
@@ -205,7 +217,32 @@ def rows(text):
                 out += [part[:m.start()], m.group(1)]
                 continue
             out.append(part)
-    return [r.rstrip() for r in out if r.strip()]
+    return out
+
+
+def rows(text):
+    return [r.rstrip() for r in segments(text) if r.strip()]
+
+
+def raw_rows(text):
+    """(rows(text), raw segments, index of each row in the segments)."""
+    segs = segments(text)
+    idx = [i for i, r in enumerate(segs) if r.strip()]
+    return [segs[i].rstrip() for i in idx], segs, idx
+
+
+def box_raw_clear(raw, expect, exact):
+    """True when the raw rows inside Claude's composer box hold no draft made
+    of whitespace alone (I-1023 r5): no blank row (a typed newline), no tab or
+    U+3000, and, for an empty composer, the one prompt row "❯" with at most the
+    one space the harness draws after it when `exact` (herdr trims the row's
+    padding, so any further space was typed). Without `exact` (tmux, whose read
+    may keep padding) trailing plain spaces cannot be judged."""
+    if any(not r.strip() or ODD_SPACE.search(r) for r in raw):
+        return False
+    if expect is None:
+        return len(raw) == 1 and re.fullmatch(r" *❯ ?" if exact else r" *❯ *", raw[0]) is not None
+    return not (exact and raw[-1].endswith("  "))
 
 
 def composer_box(lines):
@@ -259,13 +296,18 @@ def squeeze(text):
     return re.sub(r"\s+", "", text)
 
 
-def composer(lines, harness, expect=None):
+def composer(lines, harness, expect=None, segs=None, idx=None, exact=False):
     """The composer region rows when the composer is empty (or holds exactly
-    `expect`), else None. An unreadable layout is None too."""
+    `expect`), else None. An unreadable layout is None too. `segs` and `idx`
+    (raw_rows) add the whitespace-only draft checks of box_raw_clear and, for
+    Codex, of its prompt row."""
     if harness in ("claude", "any"):
         box = composer_box(lines)
         if box:
             if not all(claude_status_row(r) for r in lines[box[1] + 1:]):
+                return None
+            if segs is not None and not box_raw_clear(
+                    segs[idx[box[0]] + 1:idx[box[1]]], expect, exact):
                 return None
             body = squeeze("".join(lines[box[0] + 1:box[1]]))
             if body.startswith("❯") and body[1:] == squeeze(expect or ""):
@@ -277,6 +319,12 @@ def composer(lines, harness, expect=None):
     if not found:
         return None
     body = squeeze("".join(lines[found[0]:found[1]]))[1:]
+    if segs is not None:
+        raw = [segs[i] for i in idx[found[0]:found[1]]]
+        if any(ODD_SPACE.search(r) for r in raw):
+            return None
+        if exact and expect is None and body == "" and not re.fullmatch(r" *› ?", raw[0]):
+            return None
     if expect is None:
         empty = body == "" or body in (squeeze(p) for p in CODEX_PLACEHOLDERS)
     else:
@@ -406,21 +454,27 @@ def main(argv=None):
     ap.add_argument("--harness", choices=("claude", "codex", "any"), default="claude")
     ap.add_argument("--expect")
     ap.add_argument("--region", action="store_true")
+    ap.add_argument("--exact-spaces", action="store_true")
     ap.add_argument("--describe", action="store_true")
     ap.add_argument("--evidence", action="store_true")
     a = ap.parse_args(argv)
     now = a.now if a.now is not None else time.time()
-    lines = rows(sys.stdin.read())
+    text = sys.stdin.read()
+    lines = rows(text)
 
     if a.describe:
         print(describe(lines))
         return 0
     if a.composer_clear:
-        region = composer(lines, a.harness, a.expect)
+        lines, segs, idx = raw_rows(text)
+        region = composer(lines, a.harness, a.expect, segs, idx, a.exact_spaces)
         if region is None:
             return 1
         if a.region:
-            print("\n".join(region))
+            # Blank rows stay in: the guard compares two reads by this text,
+            # and a blank line typed between them is a change (I-1023 r5).
+            start = idx[len(lines) - len(region)]
+            print("\n".join(r.rstrip() for r in segs[start:]).rstrip("\n"))
         return 0
 
     m, rest = live_banner(lines)
