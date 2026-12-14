@@ -177,6 +177,8 @@ CLAUDE_STATUS = tuple(re.compile(p) for p in (
     r"new task\? /clear to save \d+(?:\.\d+)?k tokens",
     r"Context: (?:\[[█░]+\] )?" + _TOK + r" / " + _TOK,
     r"Background tasks: \d+ running",
+    # the /goal marker split off its status row by a long padding run (I-495)
+    r"◎ /goal (?:active|paused)(?: \(\d+[smhdw]\))?",
 ))
 
 # herdr's unwrapped read can glue a full-width row to the next one, so the
