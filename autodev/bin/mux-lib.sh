@@ -922,7 +922,8 @@ _mux_pane_at_bottom(){
 # other than this hold itself (a dialog, a presence refusal, an unreadable
 # screen, a draft, the watcher's busy gate) start the clock again, for this
 # pane's record only: never the record of another server's pane of the same id
-# (I-1023 r7). A record that cannot be removed leaves a mark in
+# (I-1023 r7). A record that cannot be removed, or with no terminal known
+# cannot be read (I-1037), leaves a mark in
 # $STATE/scroll-still-reset/<pane>.<our session>, and this seat's pane is held
 # until a later reset succeeds. Until the rule holds the pane is
 # held: it refuses as composer-busy (scrolled-held), as a scrolled pane did
@@ -968,11 +969,12 @@ _mux_still_key(){
 # set by the pane get) the reset clears that one record, <pane>.<terminal>.
 # With none known yet (a refusal before any pane get) it clears this pane's
 # records that carry our session in their key: another seat on another server
-# has another session. A record that cannot be read is skipped: it is never
-# trusted either (_mux_scroll_still restarts on it). Non-zero when a record
-# may be left (a folder that cannot be written or listed, a folder at the
-# record's name): a mark, kept per pane and per our session, then holds this
-# seat's pane until a later reset succeeds.
+# has another session. A record that cannot be read may be ours: it is kept,
+# never removed unproven, and counts as left (I-1037), since it may be read
+# again later with its old start. Non-zero when a record may be left (a folder
+# that cannot be written or listed, a folder at the record's name, a record
+# that cannot be read): a mark, kept per pane and per our session, then holds
+# this seat's pane until a later reset succeeds.
 _mux_still_sess(){ printf '%s' "${MUX_SESSION:-}" | tr -c 'A-Za-z0-9._-' '_'; }
 _mux_still_reset(){
   local p f d s left=0 mark skey
@@ -990,7 +992,13 @@ _mux_still_reset(){
     for f in "$d/$p".*; do   # a glob that matches nothing stays literal: skipped
       [ -e "$f" ] || [ -L "$f" ] || continue
       skey=""
-      [ -f "$f" ] && [ -r "$f" ] && read -r _ _ _ skey < "$f" 2>/dev/null
+      # Not a readable regular file (unreadable, a link that leads nowhere or
+      # to a folder, a folder): it may be ours, so it is kept and the reset
+      # fails (I-1037). An open that fails after the checks counts the same.
+      if [ ! -f "$f" ] || [ ! -r "$f" ] ||
+         ! { read -r _ _ _ skey || :; } < "$f" 2>/dev/null; then
+        left=1; continue
+      fi
       case "$skey" in "${s}_"*) ;; *) continue ;; esac
       rm -f "$f" 2>/dev/null
       if [ -e "$f" ] || [ -L "$f" ]; then left=1; fi
