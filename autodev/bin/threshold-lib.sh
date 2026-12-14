@@ -24,15 +24,33 @@
 AUTODEV_PCT_LINE=35
 AUTODEV_PERSONA_TOKENS=200000
 
-# autodev_token_line <workdir>: print the token line for a session working in
-# <workdir>, or nothing when it is not a Persona seat.
-autodev_token_line() {
-  local dir=$1 root=${AUTODEV_PERSONA_ROOT:-$HOME/Persona} rel name n
+# autodev_persona_name <workdir>: print <name> when <workdir> lies under
+# $AUTODEV_PERSONA_ROOT/<name>/, or nothing when it is not a Persona seat.
+# Both paths are resolved first (realpath -m: symbolic links, "." and ".."), so
+# a spelling cannot move a seat: Persona/method/../grants is grants, and a link
+# into a Persona folder is that Persona. A relative <workdir> (an unexpanded
+# "~" included) or one that does not resolve (a link loop) is no Persona seat.
+autodev_persona_name() {
+  local dir=$1 root=${AUTODEV_PERSONA_ROOT:-$HOME/Persona} rel name
+  [ -n "$dir" ] && [ -n "$root" ] || return 0
+  case "$dir" in /*) ;; *) return 0 ;; esac
+  dir=$(realpath -m -- "$dir" 2>/dev/null) || return 0
+  root=$(realpath -m -- "$root" 2>/dev/null) || return 0
   root=${root%/}
   [ -n "$dir" ] && [ -n "$root" ] || return 0
   case "$dir/" in "$root"/?*/*) ;; *) return 0 ;; esac
   rel=${dir#"$root"/}; name=${rel%%/*}
   case "$name" in .|..) return 0 ;; esac
+  printf '%s\n' "$name"
+}
+
+# autodev_token_line <workdir>: print the token line for a session working in
+# <workdir>, or nothing when it is not a Persona seat.
+autodev_token_line() {
+  local root=${AUTODEV_PERSONA_ROOT:-$HOME/Persona} name n
+  root=${root%/}
+  name=$(autodev_persona_name "$1")
+  [ -n "$name" ] || return 0
   # Top-level TOML key only (stop at the first [table]); `200_000` is a valid
   # TOML integer. Anything else leaves n empty and takes the default.
   n=$(awk '

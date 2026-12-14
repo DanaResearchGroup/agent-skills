@@ -19,6 +19,11 @@
 #
 # This file only defines constants + functions. Sourcing it runs nothing and
 # changes no shell options (a library must not impose `set -eu` on its callers).
+# It drops one variable: MUX_SCROLLED_OK, the scrolled-pane opt-in (I-1023),
+# which only the auto-handoff watcher may set, after it sources this file. An
+# exported copy must not reach pm-nudge or the resume watcher, and unset also
+# drops the export flag, so the watcher's own assignment stays in its shell.
+unset MUX_SCROLLED_OK
 
 # CC "busy" markers — while any is on screen, typed input is QUEUED, not run.
 # Used for tmux busy-detection and as the herdr fallback when agent_status is
@@ -219,6 +224,9 @@ _mux_claim_herdr(){ # $1 sid; uses the resolved MUX/PANE
 mux_init(){ # $1 = sid
   local sid="$1" v
   MUX=""; PANE=""; TAB=""; MUX_SESSION="$sid"; MUX_SERVER_TAG=""
+  # No pane get of this seat's pane yet: a terminal read for another seat must
+  # not name the record a still-offset reset clears (I-1023 r7).
+  MUX_VIEW_TERM=""; MUX_VIEW_ASESS=""
   [ -s "$STATE/$sid.herdr-tab" ] && TAB=$(cat "$STATE/$sid.herdr-tab" 2>/dev/null)
   if [ -s "$STATE/$sid.herdr-pane" ]; then
     v=$(cat "$STATE/$sid.herdr-pane" 2>/dev/null)
@@ -827,11 +835,33 @@ _mux_refuse_if_awaiting(){
 # twice, MUX_QUIET_S apart, on every pane (focused or not, herdr or tmux): a
 # change between the reads is a key the person just pressed. Text in the
 # composer, a placeholder the detector does not know, a screen it cannot read,
-# and a scrolled pane all refuse with reason composer-busy. Callers defer that
+# and a scrolled pane (unless MUX_SCROLLED_OK lets an unfocused one through,
+# I-1023 below) all refuse with reason composer-busy. Callers defer that
 # like a dialog and retry on their next tick; a send deferred that way for
-# MUX_DEFER_NOTICE_S leaves the seat one lane notice (below). MUX_SLEEP and
+# MUX_DEFER_NOTICE_S leaves the seat and its owner one lane notice each
+# (below). MUX_SLEEP and
 # MUX_CLOCK are the clock seams the tests fake; MUX_COMPOSER_WAIT keeps the last
 # wait.
+#
+# Threat model (Methods order 486.1). The guard protects against accidental
+# drafts: any free text a person types into the composer, on one line or many,
+# whatever it says. It does not protect against a draft built to mimic the
+# empty composer or the status rows under it. Two limits follow, and no check
+# here holds them; the row shapes are not narrowed further to chase them:
+#   - a fake empty box typed inside a draft (a rule line, a bare ❯, a rule
+#     line) reads as the live composer, and the draft above it as transcript;
+#   - typed text that fits a status-row shape (limit-banner.py CLAUDE_STATUS)
+#     reads as that status row.
+# Two more limits are named, not fixed (I-1023 r5):
+#   - the send is not atomic: between the last `pane get` and the keys there is
+#     a short window in which a person can focus the pane and type, or a menu
+#     can open. herdr has no conditional send; the upstream request covers it.
+#   - at the live bottom a focused pane takes the line, as on main. This change
+#     does not alter the focused-at-bottom rule.
+# A draft of whitespace alone (blank lines, spaces, a tab, U+3000) is a draft
+# too, and a blank line typed between the two reads is a change (I-1023 r5);
+# on tmux, whose read may keep row padding, trailing spaces alone cannot be
+# judged.
 MUX_QUIET_S=30
 # After our own staged text, let the harness draw it before the first read, so
 # a slow redraw is not taken for the person's key.
@@ -860,20 +890,266 @@ _mux_pane_at_bottom(){
   esac
 }
 
+# --- a scrolled pane (I-1023) --------------------------------------------------
+# A pane left scrolled up is not by itself a person: on 12-13 an idle,
+# unfocused manager seat sat 6 rows up and refused its reload on every sweep
+# until the PI noticed. A sender that sets MUX_SCROLLED_OK=1 (the auto-handoff
+# watcher, for the reload, /handoff and /compact it owes) may pass a scrolled
+# herdr pane when the pane is unfocused and the screen was read from the
+# scrollback (`pane read --source recent-unwrapped`, which carries the live
+# bottom whatever the viewport shows), never from the viewport fallback. The
+# two reads still apply, and they must agree on the scroll offset and the
+# focus too: a pane scrolled or focused during the wait had a person at it.
+# The offset and focus are read once more after the second read, right before
+# the keys go (_mux_view_held), under the caller's same lock. A focused
+# scrolled pane, a pane whose focus cannot be read, and tmux copy mode (keys
+# there go to copy mode, not the composer) refuse as before. Every other sender
+# keeps the plain refusal: this file drops an inherited MUX_SCROLLED_OK (top).
+#
+# Still-offset rule (I-1023 r4, Methods order 486.1). Before the two reads may
+# pass a scrolled pane, the pane must also have sat unfocused at the same
+# offset for MUX_SCROLL_STILL_S, seen on two reads that far apart (two watcher
+# passes, 3 min apart each). The first sighting is kept per pane and per herdr
+# terminal (`terminal_id` in `pane get`: another server's pane with the same id
+# is another terminal) in $STATE/scroll-still/<pane>.<terminal>, as
+# "<offset> <boot id> <uptime s> <session key>". The session key joins our
+# session and the agent session herdr reports in the pane, so sessions A, then
+# B, then A again in one pane restart the clock. The elapsed time is monotonic
+# (I-1023 r5): the kernel's uptime under one boot id, so a wall-clock jump does
+# not count and a reboot restarts the clock. A changed offset, a focused pane,
+# the live bottom, a `blocked` pane, a pane get that fails, a new terminal or
+# session, a record that cannot be read, and any refusal on the way to the keys
+# other than this hold itself (a dialog, a presence refusal, an unreadable
+# screen, a draft, the watcher's busy gate) start the clock again, for this
+# pane's record only: never the record of another server's pane of the same id
+# (I-1023 r7). A record that cannot be removed leaves a mark in
+# $STATE/scroll-still-reset/<pane>.<our session>, and this seat's pane is held
+# until a later reset succeeds. Until the rule holds the pane is
+# held: it refuses as composer-busy (scrolled-held), as a scrolled pane did
+# before I-1023.
+MUX_SCROLL_STILL_S=600   # tests set it after sourcing; the environment cannot
+# MUX_MONO_CLOCK, when set, is a command that prints "<boot id> <seconds>": the
+# tests' seam for the monotonic clock, as MUX_CLOCK is for the wall clock.
+
+# "<boot id> <whole seconds since boot>"; non-zero when either is unreadable.
+_mux_mono(){
+  local boot="" up="" rest
+  if [ -n "${MUX_MONO_CLOCK:-}" ]; then
+    read -r boot up rest < <("$MUX_MONO_CLOCK" 2>/dev/null)
+  else
+    read -r boot < /proc/sys/kernel/random/boot_id 2>/dev/null
+    read -r up rest < /proc/uptime 2>/dev/null
+    up=${up%%.*}
+  fi
+  [[ "$boot" =~ ^[A-Za-z0-9-]{1,64}$ ]] && [[ "$up" =~ ^[0-9]{1,12}$ ]] || return 1
+  printf '%s %s\n' "$boot" "$up"
+}
+
+# The pane's part of a record name: one safe word, no glob character.
+_mux_still_pane(){
+  [ -n "${STATE:-}" ] && [ -n "${PANE:-}" ] && [ -n "${MUX_SESSION:-}" ] || return 1
+  printf '%s' "$PANE" | tr -c 'A-Za-z0-9._-' '_'
+}
+# The record of this pane on MUX_VIEW_TERM, the terminal of the last pane get.
+_mux_still_file(){
+  local p
+  p=$(_mux_still_pane) && [ -n "${MUX_VIEW_TERM:-}" ] || return 1
+  printf '%s/scroll-still/%s.%s' "$STATE" "$p" \
+    "$(printf '%s' "$MUX_VIEW_TERM" | tr -c 'A-Za-z0-9._-' '_')"
+}
+# Our session and the pane's agent session (MUX_VIEW_ASESS), as one safe word.
+_mux_still_key(){
+  printf '%s/%s' "${MUX_SESSION:-}" "${MUX_VIEW_ASESS:-}" | tr -c 'A-Za-z0-9._-' '_'
+}
+
+# Something other than "unfocused at one offset" was seen: the clock restarts
+# for this pane only (I-1023 r7). Another herdr server can hold a pane of the
+# same id, and its record is its own. With the terminal known (MUX_VIEW_TERM,
+# set by the pane get) the reset clears that one record, <pane>.<terminal>.
+# With none known yet (a refusal before any pane get) it clears this pane's
+# records that carry our session in their key: another seat on another server
+# has another session. A record that cannot be read is skipped: it is never
+# trusted either (_mux_scroll_still restarts on it). Non-zero when a record
+# may be left (a folder that cannot be written or listed, a folder at the
+# record's name): a mark, kept per pane and per our session, then holds this
+# seat's pane until a later reset succeeds.
+_mux_still_sess(){ printf '%s' "${MUX_SESSION:-}" | tr -c 'A-Za-z0-9._-' '_'; }
+_mux_still_reset(){
+  local p f d s left=0 mark skey
+  p=$(_mux_still_pane) || return 0
+  s=$(_mux_still_sess)
+  d="$STATE/scroll-still"
+  mark="$STATE/scroll-still-reset/$p.$s"
+  if [ -e "$d" ] && { [ ! -r "$d" ] || [ ! -x "$d" ]; }; then
+    left=1   # its records cannot be listed, so none can be shown gone
+  elif [ -n "${MUX_VIEW_TERM:-}" ] && [ "$MUX_VIEW_TERM" != unknown ]; then
+    f=$(_mux_still_file) || return 1
+    rm -f "$f" 2>/dev/null
+    if [ -e "$f" ] || [ -L "$f" ]; then left=1; fi
+  else
+    for f in "$d/$p".*; do   # a glob that matches nothing stays literal: skipped
+      [ -e "$f" ] || [ -L "$f" ] || continue
+      skey=""
+      [ -f "$f" ] && [ -r "$f" ] && read -r _ _ _ skey < "$f" 2>/dev/null
+      case "$skey" in "${s}_"*) ;; *) continue ;; esac
+      rm -f "$f" 2>/dev/null
+      if [ -e "$f" ] || [ -L "$f" ]; then left=1; fi
+    done
+  fi
+  if [ "$left" = 0 ]; then
+    [ ! -e "$mark" ] || rm -f "$mark" 2>/dev/null
+    [ ! -e "$mark" ] && return 0
+    printf 'mux: cannot clear the failed-reset mark %s; pane %s stays held\n' "$mark" "$PANE" >&2
+    return 1
+  fi
+  if ! { mkdir -p "${mark%/*}" 2>/dev/null && : > "$mark" 2>/dev/null; }; then
+    printf 'mux: cannot mark the failed reset in %s either\n' "$mark" >&2
+  fi
+  printf 'mux: cannot reset the scroll record of pane %s in %s; the scrolled pane stays held until a reset succeeds\n' \
+    "$PANE" "$d" >&2
+  return 1
+}
+
+# 0 = the pane has sat unfocused at offset $1 for MUX_SCROLL_STILL_S. Otherwise
+# record this sighting (a first one, a changed offset, or an unreadable record
+# restarts the clock) and refuse.
+_mux_scroll_still(){ # $1 = the offset just read, the pane unfocused
+  local f now boot key seen="" sboot="" since="" skey="" extra=""
+  f=$(_mux_still_file) || return 1
+  if [ -e "$STATE/scroll-still-reset/$(_mux_still_pane).$(_mux_still_sess)" ] && ! _mux_still_reset; then
+    return 1
+  fi
+  if ! read -r boot now < <(_mux_mono) || [ -z "${now:-}" ]; then
+    printf 'mux: cannot read the monotonic clock; pane %s stays held\n' "$PANE" >&2
+    return 1
+  fi
+  key=$(_mux_still_key)
+  [ -f "$f" ] && read -r seen sboot since skey extra < "$f" 2>/dev/null
+  if [ "$seen" = "$1" ] && [ "$sboot" = "$boot" ] && [ "$skey" = "$key" ] && [ -z "$extra" ] &&
+     [[ "$since" =~ ^[0-9]{1,12}$ ]] && [ "$since" -le "$now" ]; then
+    [ $(( now - since )) -ge "$MUX_SCROLL_STILL_S" ] && return 0
+    printf 'mux: pane %s held: %s rows up, unfocused, still for %ss of %ss\n' \
+      "$PANE" "$1" $(( now - since )) "$MUX_SCROLL_STILL_S" >&2
+    return 1
+  fi
+  # Whatever sits at the record's name goes first: mv would move the record
+  # INTO a directory or a link to one there, and the clock would never run.
+  rm -f "$f" 2>/dev/null
+  if [ ! -e "$f" ] && [ ! -L "$f" ] && mkdir -p "${f%/*}" 2>/dev/null &&
+     printf '%s %s %s %s\n' "$1" "$boot" "$now" "$key" > "$f.tmp.$$" 2>/dev/null &&
+     mv -f "$f.tmp.$$" "$f" 2>/dev/null; then
+    printf 'mux: pane %s held: %s rows up, unfocused, first seen at this offset\n' \
+      "$PANE" "$1" >&2
+  else
+    rm -f "$f.tmp.$$" 2>/dev/null
+    printf 'mux: cannot record the scroll offset in %s; the scrolled pane stays held\n' "$f" >&2
+  fi
+  return 1
+}
+
+# Print "<offset_from_bottom> <focused> <agent_status> <terminal_id> <agent
+# session>" from one herdr `pane get`, where <focused> is true, false or
+# unknown (missing or not a boolean), <agent_status> is herdr's word, or
+# unknown, and the last two are herdr's ids, or unknown when missing or not one
+# safe word; non-zero when the offset is missing or ill-typed.
+_mux_herdr_view(){
+  local info
+  info=$("$MUX_HERDR" pane get "$PANE" 2>/dev/null) || return 1
+  printf '%s\n' "$info" | python3 -c '
+import json
+import re
+import sys
+
+try:
+    pane = json.load(sys.stdin)["result"]["pane"]
+    offset = pane["scroll"]["offset_from_bottom"]
+except (json.JSONDecodeError, KeyError, TypeError):
+    sys.exit(1)
+if type(offset) is not int or offset < 0:
+    sys.exit(1)
+focused = pane.get("focused")
+status = pane.get("agent_status")
+if type(status) is not str or not status.isalpha():
+    status = "unknown"
+def word(v):
+    ok = type(v) is str and re.fullmatch(r"[A-Za-z0-9._-]{1,128}", v)
+    return v if ok else "unknown"
+session = pane.get("agent_session")
+session = session.get("value") if type(session) is dict else None
+print(offset, str(focused).lower() if type(focused) is bool else "unknown", status,
+      word(pane.get("terminal_id")), word(session))
+' 2>/dev/null
+}
+
+# 0 = the pane may be read as at its live bottom. Sets MUX_COMPOSER_VIEW, which
+# the second read must match: "0" at the bottom (focus is not part of it there,
+# as before), "<offset> unfocused <terminal> <agent session>" for a scrolled
+# pane let through. A `blocked` pane refuses at any offset (why=blocked), from
+# this same reply: at the live bottom this is the last `pane get` before the
+# keys go (I-1023 r3). A scrolled pane whose terminal or agent session herdr
+# does not name has no record to key: it refuses as scrolled.
+_mux_composer_view(){
+  local view offset focused status
+  MUX_COMPOSER_VIEW=""
+  if [ "$MUX" != herdr ] || [ "${MUX_SCROLLED_OK:-0}" != 1 ]; then
+    _mux_pane_at_bottom || return 1
+    MUX_COMPOSER_VIEW=0
+    return 0
+  fi
+  view=$(_mux_herdr_view) || { _mux_still_reset; return 1; }
+  read -r offset focused status MUX_VIEW_TERM MUX_VIEW_ASESS <<< "$view"
+  if [ "$status" = blocked ]; then _mux_still_reset; MUX_COMPOSER_WHY=blocked; return 1; fi
+  if [ "$offset" = 0 ]; then _mux_still_reset; MUX_COMPOSER_VIEW=0; return 0; fi
+  if [ "$focused" != false ]; then
+    _mux_still_reset
+    [ "$focused" = true ] && MUX_COMPOSER_WHY=scrolled-focused
+    return 1
+  fi
+  if [ "$MUX_SCREEN_SOURCE" = visible ] || [ "$MUX_VIEW_TERM" = unknown ] ||
+     [ "$MUX_VIEW_ASESS" = unknown ]; then
+    _mux_still_reset
+    return 1
+  fi
+  if ! _mux_scroll_still "$offset"; then MUX_COMPOSER_WHY=scrolled-held; return 1; fi
+  MUX_COMPOSER_VIEW="$offset unfocused $MUX_VIEW_TERM $MUX_VIEW_ASESS"
+  printf 'mux: pane %s is scrolled %s rows up and unfocused: reading its live bottom from the scrollback\n' \
+    "$PANE" "$offset" >&2
+}
+
+# 0 = the view $1 (a MUX_COMPOSER_VIEW) still holds now. A pane at its live
+# bottom ("0") passes as before; a scrolled one is read once more, after the
+# second screen read and right before the send, and must be at the same offset,
+# still unfocused, and not `blocked` (a menu or dialog opened since the reads;
+# the same reply, no further call). Any change (focus, scroll, a dialog, an
+# unreadable pane) refuses as a person at the pane.
+_mux_view_held(){ # $1 = the view both reads agreed on
+  local view offset focused status term asess
+  [ "$1" = 0 ] && return 0
+  view=$(_mux_herdr_view) || { _mux_still_reset; return 1; }
+  read -r offset focused status term asess <<< "$view"
+  [ "$focused" = false ] && [ "$offset unfocused $term $asess" = "$1" ] &&
+    [ "$status" != blocked ] && return 0
+  _mux_still_reset   # the still-offset clock restarts too (I-1023 r4)
+  return 1
+}
+
 # One read of the composer: 0 when it is empty (or holds exactly $1), with the
-# composer region left in MUX_COMPOSER_REGION; MUX_COMPOSER_WHY says why not.
+# composer region left in MUX_COMPOSER_REGION and the view in MUX_COMPOSER_VIEW;
+# MUX_COMPOSER_WHY says why not.
 _mux_composer_read(){ # [$1 = expected text]
-  local screen
+  local screen exact=()
+  # herdr's read carries no row padding: a space past the one after ❯ was typed.
+  [ "$MUX" = herdr ] && exact=(--exact-spaces)
   MUX_COMPOSER_REGION=""
   MUX_COMPOSER_WHY=unreadable
   mux_read_screen 200 screen || return 1
   [ -n "$(printf '%s' "$screen" | tr -d '[:space:]')" ] || return 1
   MUX_COMPOSER_WHY=scrolled
-  _mux_pane_at_bottom || return 1
+  _mux_composer_view || return 1
   MUX_COMPOSER_WHY=text
   MUX_COMPOSER_REGION=$(printf '%s\n' "$screen" |
     python3 "$MUX_BANNER_PY" --composer-clear --region --harness "$(_mux_harness)" \
-      ${1:+--expect "$1"} 2>/dev/null) || return 1
+      ${1:+--expect "$1"} "${exact[@]}" 2>/dev/null) || return 1
   MUX_COMPOSER_WHY=""
 }
 
@@ -882,10 +1158,11 @@ _mux_composer_read(){ # [$1 = expected text]
 # since what it proved before the wait is stale by then. A composer-busy
 # refusal counts toward the long-wait notice; $1 names the send for it.
 _mux_refuse_composer_busy(){ # $1 = what is sent, [$2 = our staged text, expected in the composer]
-  local first
+  local first first_view
   MUX_COMPOSER_WAIT=""
   if _mux_composer_read "${2:-}"; then
     first=$MUX_COMPOSER_REGION
+    first_view=$MUX_COMPOSER_VIEW
     MUX_COMPOSER_WAIT=$MUX_QUIET_S
     "$MUX_SLEEP" "$MUX_COMPOSER_WAIT"
     _mux_refuse_if_awaiting || return 1
@@ -895,7 +1172,8 @@ _mux_refuse_composer_busy(){ # $1 = what is sent, [$2 = our staged text, expecte
     if mux_working; then
       MUX_COMPOSER_WHY=turn-started
     elif _mux_composer_read "${2:-}"; then
-      [ "$MUX_COMPOSER_REGION" = "$first" ] && return 0
+      [ "$MUX_COMPOSER_REGION" = "$first" ] && [ "$MUX_COMPOSER_VIEW" = "$first_view" ] &&
+        _mux_view_held "$first_view" && return 0
       MUX_COMPOSER_WHY=changed
     fi
   fi
@@ -932,6 +1210,10 @@ _mux_composer_refused(){ # $1 = what is sent
 # $STATE/composer-defer/<pane>[.<session>].<sender> as two lines:
 #   <first refusal epoch> <last refusal epoch> <notified 0|1>
 #   <what the tool waits to type>
+# The owner's copy of the notice (I-1023, below) keeps its own flag beside it,
+# <file>.owner, holding the episode's first refusal epoch. It is written only
+# once session-send answers DELIVERED or QUEUED, so a failed owner notice is
+# tried again on the next refusal of the same episode, and only then.
 # A send that goes through removes the file, so the next deferral starts at 0.
 # A refusal more than MUX_DEFER_GAP_S after the previous one starts at 0 too:
 # the tool stopped trying in between (the timers tick every 3 min), so it was
@@ -942,6 +1224,25 @@ MUX_DEFER_NOTICE_S=600
 MUX_DEFER_GAP_S=420
 
 _mux_now(){ if [ -n "${MUX_CLOCK:-}" ]; then "$MUX_CLOCK"; else date +%s; fi; }
+# alert-lib.sh, the sibling file that holds the lane's text rule, once.
+_mux_alert_lib(){
+  local lib
+  command -v alert_lane_clean >/dev/null 2>&1 && return 0
+  lib="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/alert-lib.sh"
+  # shellcheck disable=SC1090,SC1091  # a sibling file, found at run time
+  [ -f "$lib" ] && . "$lib"
+}
+# Text (stdin) as the lane takes it, at most $1 characters: alert-lib.sh's
+# alert_lane_clean, the one copy of the rule; printable ASCII alone when that
+# file cannot be found, which the rule takes too.
+_mux_lane_clean(){ # $1 = max characters
+  _mux_alert_lib
+  if command -v alert_lane_clean >/dev/null 2>&1; then
+    alert_lane_clean "$1"
+  else
+    LC_ALL=C tr -cd ' -~' | cut -c1-"$1"
+  fi
+}
 _mux_sender(){ local s=${MUX_SENDER:-${0##*/}}; printf '%s' "${s%.sh}"; }
 # The session is in the name when the caller knows it: herdr recycles pane ids,
 # and a new session in the pane must not inherit the old one's count.
@@ -956,7 +1257,7 @@ _mux_defer_file(){
 _mux_defer_clear(){
   local f
   f=$(_mux_defer_file) || return 0
-  rm -f "$f" 2>/dev/null
+  rm -f "$f" "$f.owner" 2>/dev/null
   return 0
 }
 
@@ -966,7 +1267,9 @@ _mux_defer_note(){ # $1 = what the tool waits to type
   f=$(_mux_defer_file) || return 0
   now=$(_mux_now) || return 0
   case "$now" in ''|*[!0-9]*) return 0 ;; esac
-  what=$(printf '%s' "${1:-?}" | tr -d '[:cntrl:]' | cut -c1-200)
+  # It goes into both notices, so it takes the lane's text rule (I-1023 r7).
+  what=$(printf '%s' "${1:-?}" | _mux_lane_clean 200)
+  what=${what:-?}
   [ -f "$f" ] && read -r first last notified < "$f" 2>/dev/null
   case "$first:$last:$notified" in
     *[!0-9:]*|:*|*::*|*:) first=$now notified=0 ;;   # no record, or a malformed one
@@ -982,6 +1285,13 @@ _mux_defer_note(){ # $1 = what the tool waits to type
   else
     _mux_defer_write "$f" "$first" "$now" "$notified" "$what" || return 0
   fi
+  # The owner's copy: due with the seat's, retried until the lane takes it.
+  [ "$notified" = 1 ] || [ $(( now - first )) -ge "$MUX_DEFER_NOTICE_S" ] || return 0
+  [ "$(head -n1 "$f.owner" 2>/dev/null)" = "$first" ] && return 0
+  _mux_defer_owner_notice "$what" $(( (now - first) / 60 )) "$first" || return 0
+  printf '%s\n' "$first" > "$f.owner" 2>/dev/null ||
+    printf 'mux: cannot record the owner notice in %s.owner; the lane id keeps it single\n' "$f" >&2
+  return 0
 }
 
 _mux_defer_write(){ # $1 file, $2 first, $3 last, $4 notified, $5 what
@@ -1003,32 +1313,131 @@ _mux_defer_notice(){ # $1 what, $2 minutes waited, $3 first refusal epoch
   mux_lane_notice "$3" "$text"
 }
 
-# One line to the seat's lane inbox through session-send, never a raw pane
-# send; nothing pages. $1 seeds the message id, so a retry with the same seed
-# resumes the same message instead of sending a second one. A tmux pane has no
-# lane inbox: the line goes to stderr (the caller's log) only.
-mux_lane_notice(){ # $1 = id seed, $2 = text
-  local cmd=${AUTODEV_LANE_CMD:-} sender mid out rc text=$2
+# --- the owner's copy of the long-wait notice (I-1023) -------------------------
+# The seat's own lane is read by nobody when the seat itself is the one parked:
+# on 12-13 a manager seat sat refused for good and only the PI noticed. So the
+# same episode's notice also goes, once, to the seat's owner, through the same
+# sender (mux_lane_notice with a persona:<name> target). Never Slack, never the
+# PI: the target is always a Persona's lane.
+# mux_seat_owner_lane <sid>: print that target, or nothing.
+#   Persona seat (workdir under $AUTODEV_PERSONA_ROOT/<name>/): the Method
+#     Persona (AUTODEV_ALERT_LANE_TO, default persona:method, the sweep's
+#     stuck-seat route); nothing for the Method seat itself. Only a
+#     persona:<name> value is taken from AUTODEV_ALERT_LANE_TO: any other form
+#     (a raw pane id could be the PI's) names no owner, and stderr says why.
+#   PM manager seat (workdir is a plane's primary checkout: it holds
+#     .pm/config.json and a .git folder, where a worktree has a .git file):
+#     persona:<the config's persona>; nothing when the plane names none, when
+#     the config is not exactly one JSON object, or when the name is not plain
+#     [A-Za-z0-9_-] (a trailing newline included).
+# The workdir is resolved first (realpath -m: symbolic links, "..") so its
+# spelling cannot change the owner. A workdir that is not an absolute path
+# (relative, an unexpanded "~"), that does not resolve (a link loop), or that
+# cannot be read, names no owner.
+mux_seat_owner_lane(){ # $1 sid
+  local sid=$1 wd="" name to lib
+  case "$sid" in ""|*[!A-Za-z0-9._-]*|.|..) return 0 ;; esac
+  [ -f "$STATE/$sid.workdir" ] && wd=$(head -n1 "$STATE/$sid.workdir" 2>/dev/null)
+  case "$wd" in /*) ;; *) return 0 ;; esac
+  wd=$(realpath -m -- "$wd" 2>/dev/null) && [ -n "$wd" ] || return 0
+  if ! command -v autodev_persona_name >/dev/null 2>&1; then
+    lib="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/threshold-lib.sh"
+    # shellcheck disable=SC1090,SC1091  # a sibling file, found at run time
+    [ -f "$lib" ] && . "$lib"
+  fi
+  command -v autodev_persona_name >/dev/null 2>&1 || return 0
+  name=$(autodev_persona_name "$wd")
+  if [ -n "$name" ]; then
+    to=${AUTODEV_ALERT_LANE_TO:-persona:method}
+    case "$to" in
+      persona:*[!A-Za-z0-9_-]*|persona:) ;;
+      persona:*) [ "persona:${name,,}" = "${to,,}" ] || printf '%s\n' "$to"
+                 return 0 ;;
+    esac
+    printf 'mux: no owner notice for seat %s: AUTODEV_ALERT_LANE_TO=%s is not persona:<name>\n' \
+      "$sid" "$to" >&2
+    return 0
+  fi
+  [ -f "$wd/.pm/config.json" ] && [ -d "$wd/.git" ] || return 0
+  # -j prints the name as is (no newline added, none stripped by the $( ) below,
+  # thanks to the "." sentinel); -s makes a second document or trailing junk
+  # fail the whole read rather than print a first value. The name is checked
+  # inside jq too: Bash's $( ) drops a NUL, so "teac\u0000her" would reach the
+  # case below as "teacher".
+  name=$(jq -j -s 'if length == 1 and (.[0].persona | type) == "string"
+      and (.[0].persona | test("\\A[A-Za-z0-9_-]+\\z")) then .[0].persona else empty end' \
+    "$wd/.pm/config.json" 2>/dev/null && printf .) || return 0
+  name=${name%.}
+  case "$name" in ""|*[!A-Za-z0-9_-]*) return 0 ;; esac
+  printf 'persona:%s\n' "$name"
+}
+
+# 0 only when the owner's lane took the notice (DELIVERED or QUEUED); 1 when
+# there is no owner or the send failed, so the caller tries again next refusal.
+_mux_defer_owner_notice(){ # $1 what, $2 minutes waited, $3 first refusal epoch
+  local to label text
+  [ -n "${MUX_SESSION:-}" ] || return 1
+  to=$(mux_seat_owner_lane "$MUX_SESSION")
+  [ -n "$to" ] || return 1
+  # The lane refuses control and format characters (an emoji's zero-width
+  # joiner is one): alert-lib.sh's label cleaner, the one copy, drops them.
+  _mux_alert_lib
+  if command -v alert_label_clean >/dev/null 2>&1; then
+    label=$(mux_tab_label 2>/dev/null | head -n1 | alert_label_clean)
+  else
+    label=""
+  fi
+  text="autodev: $(_mux_sender) has waited $2 min to type [$1] into the seat in pane $PANE"
+  text="$text (tab \"${label:-unknown}\"); every try was refused:"
+  text="$text ${MUX_REFUSAL_REASON:-composer-busy} (${MUX_COMPOSER_WHY:-unknown}). It types only"
+  text="$text when the input line is empty and no key arrived for ${MUX_QUIET_S} s; the seat's"
+  text="$text own lane has the same notice."
+  mux_lane_notice "$3" "$text" "$to"
+}
+
+# One line to a lane inbox through session-send, never a raw pane send;
+# nothing pages. The inbox is the seat's own (its pane) unless $3 names another
+# target (persona:<name>). $1 seeds the message id, so a retry with the same
+# seed resumes the same message instead of sending a second one. A tmux pane
+# has no lane inbox: a notice to the seat itself goes to stderr (the caller's
+# log) only. 0 = the lane took it (DELIVERED or QUEUED), or a tmux seat's line
+# was logged; 1 = the send failed.
+mux_lane_notice(){ # $1 = id seed, $2 = text, [$3 = target]
+  local cmd=${AUTODEV_LANE_CMD:-} sender mid out rc text=$2 to=${3:-$PANE}
   sender=$(_mux_sender)
-  if [ "$MUX" != herdr ]; then
+  if [ -z "${3:-}" ] && [ "$MUX" != herdr ]; then
     printf 'mux: %s on pane %s: a tmux pane has no lane inbox, no notice: %s\n' \
       "$sender" "$PANE" "$text" >&2
     return 0
   fi
   [ -n "$cmd" ] || cmd=$(command -v session-send 2>/dev/null) || cmd="$HOME/.local/bin/session-send"
-  mid="m-$(printf '%s:%s:%s' "$PANE" "$sender" "$1" | sha256sum | cut -c1-12)"
+  # For another target the seed also holds the pane and the agent session: two
+  # seats with one owner must not share a message id, even when two herdr
+  # servers each have a pane of that id.
+  mid="m-$(printf '%s:%s:%s%s' "$PANE" "$sender" "$1" "${3:+:${MUX_SESSION:-}:$3}" | sha256sum | cut -c1-12)"
   local -a runner=()
   command -v timeout >/dev/null 2>&1 && runner=(timeout 30)
-  out=$("${runner[@]}" "$cmd" --to "$PANE" --from "autodev-$sender" --id "$mid" --wait 1 \
+  out=$("${runner[@]}" "$cmd" --to "$to" --from "autodev-$sender" --id "$mid" --wait 1 \
     "$text" 2>&1 </dev/null); rc=$?
   [ "$rc" = 75 ] && rc=0
   if [ "$rc" = 0 ]; then
-    printf 'mux: lane notice %s sent to the lane of pane %s (%s)\n' "$mid" "$PANE" "$sender" >&2
+    printf 'mux: lane notice %s about pane %s sent to %s (%s)\n' "$mid" "$PANE" "$to" "$sender" >&2
   else
-    printf 'mux: lane notice %s for pane %s failed rc=%s: %s\n' "$mid" "$PANE" "$rc" \
+    printf 'mux: lane notice %s about pane %s to %s failed rc=%s: %s\n' "$mid" "$PANE" "$to" "$rc" \
       "$(printf '%s' "$out" | head -n 1)" >&2
+    return 1
   fi
   return 0
+}
+
+# A refusal on the way to the keys restarts the still-offset clock (I-1023 r5),
+# unless it is that hold itself: a dialog, a presence refusal, an unreadable
+# screen or a draft seen in between is not a pane sitting still. Only for the
+# sender that may pass a scrolled pane; another sender's refusal (a plain
+# `scrolled` from pm-nudge) says nothing about the watcher's clock.
+_mux_refused_reset(){
+  [ "${MUX_SCROLLED_OK:-0}" = 1 ] && [ "${MUX_COMPOSER_WHY:-}" != scrolled-held ] || return 0
+  _mux_still_reset || true
 }
 
 # Send one literal line followed by Enter (the /handoff, /compact, continue text).
@@ -1044,15 +1453,16 @@ mux_send_line(){ # $1 = text
   # left text in the input line.
   MUX_LINE_STAGED=0
   MUX_REFUSAL_REASON=""
+  MUX_COMPOSER_WHY=""
   MUX_STAGED_PANE=""
-  _mux_refuse_staged_attempt && return "$MUX_REFUSED"
-  _mux_refuse_if_awaiting || return "$MUX_REFUSED"
-  _mux_refuse_composer_busy "$1" || return "$MUX_REFUSED"
+  _mux_refuse_staged_attempt && { _mux_refused_reset; return "$MUX_REFUSED"; }
+  _mux_refuse_if_awaiting || { _mux_refused_reset; return "$MUX_REFUSED"; }
+  _mux_refuse_composer_busy "$1" || { _mux_refused_reset; return "$MUX_REFUSED"; }
   case "$MUX" in
     tmux)  MUX_LINE_STAGED=1
            tmux send-keys -t "$PANE" -l "$1" || return 1
-           _mux_refuse_if_awaiting || return "$MUX_REFUSED"
-           _mux_refuse_composer_changed "$1" "$1" || return "$MUX_REFUSED"
+           _mux_refuse_if_awaiting || { _mux_refused_reset; return "$MUX_REFUSED"; }
+           _mux_refuse_composer_changed "$1" "$1" || { _mux_refused_reset; return "$MUX_REFUSED"; }
            tmux send-keys -t "$PANE" Enter || return 1 ;;
     herdr) "$MUX_HERDR" pane run "$PANE" "$1" >/dev/null 2>&1 || return 1 ;;
     *) return 1 ;;
@@ -1066,10 +1476,11 @@ mux_send_line(){ # $1 = text
 # so the Enter that follows it expects that text, and only it, in the composer.
 mux_stage_text(){ # $1 = text
   MUX_REFUSAL_REASON=""
+  MUX_COMPOSER_WHY=""
   MUX_STAGED_PANE=""
-  _mux_refuse_staged_attempt && return "$MUX_REFUSED"
-  _mux_refuse_if_awaiting || return "$MUX_REFUSED"
-  _mux_refuse_composer_busy "$1" || return "$MUX_REFUSED"
+  _mux_refuse_staged_attempt && { _mux_refused_reset; return "$MUX_REFUSED"; }
+  _mux_refuse_if_awaiting || { _mux_refused_reset; return "$MUX_REFUSED"; }
+  _mux_refuse_composer_busy "$1" || { _mux_refused_reset; return "$MUX_REFUSED"; }
   case "$MUX" in
     tmux)  tmux send-keys -t "$PANE" -l "$1" || return 1 ;;
     herdr) "$MUX_HERDR" pane send-text "$PANE" "$1" >/dev/null 2>&1 || return 1 ;;
@@ -1086,21 +1497,22 @@ mux_stage_text(){ # $1 = text
 mux_send_key(){ # [--own-prompt] $1 = key
   local expect="" now
   MUX_REFUSAL_REASON=""
-  _mux_refuse_staged_attempt && return "$MUX_REFUSED"
+  MUX_COMPOSER_WHY=""
+  _mux_refuse_staged_attempt && { _mux_refused_reset; return "$MUX_REFUSED"; }
   case "${1:-}" in
     --own-prompt)
-      _mux_refuse_unowned || return "$MUX_REFUSED"
+      _mux_refuse_unowned || { _mux_refused_reset; return "$MUX_REFUSED"; }
       shift ;;
     *) [ -n "${MUX_STAGED_PANE:-}" ] && [ "$MUX_STAGED_PANE" = "$PANE" ] && expect=$MUX_STAGED_TEXT
        MUX_STAGED_PANE=""
-       _mux_refuse_if_awaiting || return "$MUX_REFUSED"
+       _mux_refuse_if_awaiting || { _mux_refused_reset; return "$MUX_REFUSED"; }
        now=$(_mux_now)
        if [ -n "$expect" ] && [ $(( now - ${MUX_STAGED_AT:-0} )) -le "$MUX_PAIR_GAP_S" ] 2>/dev/null; then
-         _mux_refuse_composer_changed "$expect" "$expect" || return "$MUX_REFUSED"
+         _mux_refuse_composer_changed "$expect" "$expect" || { _mux_refused_reset; return "$MUX_REFUSED"; }
        elif [ -n "$expect" ]; then
-         _mux_refuse_composer_busy "$expect" "$expect" || return "$MUX_REFUSED"
+         _mux_refuse_composer_busy "$expect" "$expect" || { _mux_refused_reset; return "$MUX_REFUSED"; }
        else
-         _mux_refuse_composer_busy "$1" || return "$MUX_REFUSED"
+         _mux_refuse_composer_busy "$1" || { _mux_refused_reset; return "$MUX_REFUSED"; }
        fi ;;
   esac
   case "$MUX" in

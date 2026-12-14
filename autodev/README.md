@@ -583,9 +583,59 @@ its panes sit in `.../scm-pm2`, and the ticket label on `wH:p28` is what makes `
   the PM-nudger's stage then Enter): between the parts the guard reads once, after a 1 s settle, and
   the composer must hold exactly our text, so one send costs 31 s, not 61 s. Codex's footer is read
   by its fixed shape (model row, keys row, split-off `N% context left`, each at most once), so a
-  draft line that reads like a footer row is still a draft. Nothing pages: a send that one tool has
-  deferred this way for 10 min leaves the seat one line in its lane inbox through `session-send`,
-  naming the tool, the command and the reason. A send that goes through resets the count. The 30 s
+  draft line that reads like a footer row is still a draft. A scrolled pane alone is not a person
+  (I-1023): the auto-handoff watcher still types its reload, `/handoff` or `/compact` into a
+  scrolled herdr pane when the pane is unfocused, its live bottom was read from the scrollback
+  (never the viewport), both reads agree on composer, scroll offset and focus, and one more read of
+  offset and focus right before the keys still agrees. Before that, the pane must have sat
+  unfocused at one scroll offset for 10 min (`MUX_SCROLL_STILL_S`), seen on two reads that far apart
+  (two watcher passes): the first sighting is kept per pane and per herdr terminal (`terminal_id`)
+  in `state/scroll-still/`, with our session and the pane's agent session in it, and timed by the
+  kernel's uptime under one boot id, not the wall clock (I-1023 r5). A changed offset, a focus,
+  the live bottom, another terminal or session (A, then B, then A again counts), a reboot, an
+  unreadable record, and any refusal on the way to the keys other than this hold (a dialog, a
+  presence refusal, an unreadable screen, a draft, the watcher's busy gate) start the clock again.
+  A record that cannot be removed leaves a mark in `state/scroll-still-reset/`, and the pane stays
+  held until a later reset succeeds. A draft of whitespace alone (blank lines, spaces, a tab,
+  U+3000) is a draft, and a blank line typed between the two reads is a change; on tmux, whose
+  read may keep row padding, trailing spaces alone cannot be judged. Until then the pane is held
+  (`composer-busy (scrolled-held)`), as before I-1023. Its opt-in (`MUX_SCROLLED_OK=1`) is set
+  after it sources `mux-lib.sh`, which drops any inherited copy, so no other sender can inherit
+  it. A focused scrolled pane refuses as `scrolled-focused`; every other sender, and tmux copy mode,
+  still refuses a scrolled pane. Known limits, held by no check here: herdr reports no input
+  events, so two equal reads cannot prove that nobody scrolled, focused, typed and erased, and put
+  everything back in between (the at-bottom two-read rule has the same limit); and a scrollback
+  read is trusted to be current: the parser requires the composer to be the lowest box, with at
+  most 6 rows under it, each matching the whole shape of a status row it knows (the status line,
+  the context bar, the mode footer, the update and `/clear` notices, the `Context:` and
+  `Background tasks:` rows), never just its start, and the seat's tag must sit in the last 12
+  rows, but a stale read of the same session that meets both would pass. For this watcher, every
+  `pane get` after a screen read refuses when herdr reports the pane `blocked` (a menu opened
+  after the read), at the live bottom as well as scrolled (`composer-busy (blocked)`; the last
+  check of a scrolled pane, right before the keys, logs it as `changed`).
+  Threat model (Methods order 486.1): the guard protects against accidental drafts, meaning any
+  free text a person types. It does not protect against a draft built to mimic the empty composer
+  or the status rows. Two limits follow, and the row shapes are not narrowed further to chase them:
+  a fake empty box (a rule line, a bare `❯`, a rule line) typed inside a draft reads as the live
+  composer; typed text that fits a status-row shape reads as that status row.
+  Two more limits are named, not fixed (I-1023 r5). The send is not atomic: between the last `pane
+  get` and the keys there is a short window in which a person can focus the pane and type, or a
+  menu can open; herdr has no conditional send, and the upstream request covers it. At the live
+  bottom a focused pane takes the line, as on `main`: this change does not alter the
+  focused-at-bottom rule.
+  A status row's location takes any folder name `cc_location` renders on one row (`my [repo]`,
+  `trial  1`; I-1023 r7). One more limit is named: `cc_location` prints names through `printf %b`,
+  so a folder name holding `\n`, `\r`, `\b` or `\c` does not render on one row, and that status row
+  is refused. The guard then holds the send; it never types.
+  Nothing pages: a send that one tool has deferred this way for 10 min leaves the seat one line in
+  its lane inbox through `session-send`, naming the
+  tool, the command and the reason, and sends the same line to the seat's owner: the plane's
+  `.pm/config.json` `persona` for a PM manager seat (its workdir, symbolic links and `..`
+  resolved, is the plane's primary checkout), `persona:method` for a Persona seat (only a
+  `persona:<name>` value of `AUTODEV_ALERT_LANE_TO` replaces it); never Slack, never the PI. The
+  owner's copy keeps its own flag, set only when the lane answers DELIVERED or QUEUED, so a failed
+  one is tried again at the next refusal. A send that goes through resets the count. Tests:
+  `test/test-scrolled-pane.sh`. The 30 s
   wait runs under each caller's lock (the watcher's cycle lock, the resume lock, the PM-nudger's
   cycle lock); every other taker of those locks skips and retries, none blocks on them. Two callers
   cannot wait for their next tick. The resume watcher runs from Stop events, and clearing a draft

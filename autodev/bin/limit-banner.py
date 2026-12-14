@@ -56,6 +56,12 @@ Other modes:
                      the harness's own wrapping cannot fail it). --region also
                      prints the composer region (the composer and every row
                      under it), for the send guard to compare two reads.
+                     Whitespace typed alone is still a draft (I-1023 r5): a
+                     blank row, a tab or a U+3000 inside the box refuses, and
+                     --exact-spaces (a herdr read, whose rows carry no
+                     padding) also refuses a space beyond the one after "❯".
+                     Under Codex's prompt row, a blank row beyond its one gap
+                     row above the footer is a typed newline (I-1023 r6).
   --describe         print "key=<Escape|Ctrl-C> screen=<one line>": what the
                      bottom of the screen shows and the key that would clear it
   --evidence         after the one line above, a second line for the log-only
@@ -105,6 +111,69 @@ CODEX_STATUS = re.compile("|".join(r.pattern for r in CODEX_FOOTER))
 CODEX_PLACEHOLDERS = ("Ask Codex to do anything", "Ask a follow-up question")
 PROMPT = re.compile(r"^\s*❯(\s|$)")
 OPTION = re.compile(r"^\s*❯\s*\d+\.")
+# The rows Claude Code draws under its composer box. Each is matched WHOLE on
+# the stripped row (fullmatch: anchored at both ends), and only the parts the
+# harness fills in vary: numbers, a percent, a clock time, a model name, a
+# repo, a branch, a worktree name. A row that merely starts like one of them
+# ("Context: unsent draft", "AUTO-HANDOFF arbitrary draft") is not one (I-1023
+# r3). Any other row under the box (a "❯ draft", output, a dialog) means the
+# box is not the live composer, so composer() refuses.
+_TOK = r"\d+(?:\.\d+)?[km]?"                     # 87.4k, 200k, 1m, 812
+# cc_location prints the branch as git names it (`symbolic-ref --short`), the
+# short SHA when detached, or "?" (I-1023 r6). So a branch takes every character
+# git allows in a ref name: none of the ASCII controls, space, "~", "^", ":",
+# "?", "*", "[" or a backslash (git-check-ref-format). "fix#123", "feat=foo" are
+# branches; "*" after one is cc_location's dirty mark.
+_REF_CHAR = r"[^\s~^:?*\[\\\x00-\x1f\x7f]"
+_BRANCH = r"(?:" + _REF_CHAR + r"+|\?)"
+# A repo or worktree name is a folder's basename, printed as it is: a folder
+# may hold any character but "/" and NUL, so "my [repo]", "trial  1" (two
+# spaces) and " x ][" are all names cc_location renders (I-1023 r7). A name
+# therefore takes any run of characters on the row; the "@", the branch and
+# the bracketed marker after it, and the head of the row before it, still
+# have to be there. Named limit: a name holding a backslash escape that
+# cc_location's `printf %b` turns into a row break, a cursor move or a stop
+# (`\n`, `\r`, `\b`, `\c`) does not render on one row, so its status row is
+# refused (the guard holds the send; it never types).
+_NAME = r".+"
+# cc-statusline.sh: badge, session tag, AUTODEV, model and tokens, (pct%),
+# cache⌛hh:mm:ss, cc_location's "repo@branch[*] [wt:name]|[primary]|[!primary]",
+# spar:N%, the PM questions badge. A model name is capitalised words with an
+# optional version ("Opus 4.8", "Claude").
+_STATUS_LINE = (
+    r"[^\w\s❯]{1,3}\s+"
+    r"(?:AUTO-HANDOFF: (?:ARMED|DRY-RUN|OFF|NO PANE|UNREACHABLE)"
+    r"|AUTO-HANDOFF STUCK — /compact yourself"
+    r"|AUTO-RESUME @ (?:reset|(?:[A-Z][a-z]{2}\d{1,2} )?\d{1,2}(?::\d{2})?[ap]m))"
+    r"(?:\s+⟨cc:[A-Za-z0-9._-]+⟩)?"
+    r"(?:\s+AUTODEV)?"
+    r"\s+[A-Z][A-Za-z]*(?: [A-Z][A-Za-z]*)?(?: \d+(?:\.\d+)*)? " + _TOK +
+    r"(?: \(\d+(?:\.\d+)?%\))?"
+    r"(?:\s+cache⌛\d{2}:\d{2}:\d{2})?"
+    r"(?:\s+" + _NAME + r"@" + _BRANCH + r"\*? \[(?:wt:" + _NAME + r"|primary|!primary)\])?"
+    r"(?:\s+spar:\d+(?:\.\d+)?%)?"
+    r"(?:\s+❓ \d+ Qs(?: — WAITING ON YOU)?)?")
+# cc-context-bar.sh: the bar (colour cells read as spaces; NO_COLOR letters,
+# "." free, "#"/"╱" buffer), then up to four "■ name size" legend items (with an
+# ellipsis after them), "used/window" and the no-snapshot hint. It draws a
+# legend item only for a category above zero, so at zero tokens the row is
+# the bar and "0/200k · run /context for categories" alone (I-1023 r7).
+_BAR_ITEM = r"(?:■|[MmSTPIAO]) [a-z0-9_-]+ " + _TOK
+_CONTEXT_BAR = (
+    r"(?:(?:[MmSTPIAO.#]+|╱+)\s+)?"
+    r"(?:" + _BAR_ITEM + r"(?: · " + _BAR_ITEM + r"){0,3}(?: …)?\s+)?"
+    + _TOK + "/" + _TOK + r"(?: · run /context for categories)?")
+CLAUDE_STATUS = tuple(re.compile(p) for p in (
+    _STATUS_LINE,
+    _CONTEXT_BAR,
+    r"(?:[⏵⏸]{1,2} )?(?:auto mode|accept edits|plan mode|bypass permissions) on"
+    r" \(shift\+tab to cycle\)(?: · ← for agents)?",
+    r"\? for shortcuts",
+    r"✔ Update installed · Restart to apply",
+    r"new task\? /clear to save \d+(?:\.\d+)?k tokens",
+    r"Context: (?:\[[█░]+\] )?" + _TOK + r" / " + _TOK,
+    r"Background tasks: \d+ running",
+))
 
 # herdr's unwrapped read can glue a full-width row to the next one, so the
 # banner may follow a long run of padding on its row. Anything else before the
@@ -141,15 +210,23 @@ WEEKDAYS = {"mon": 0, "tues": 1, "wednes": 2, "thurs": 3, "fri": 4, "satur": 5, 
 # The multiplexer's unwrapped read glues a full-width row to the row after it:
 # a rule runs straight into the prompt ("────❯ "), and a padded row into the
 # next one's text. Split those back apart before reading the structure.
-GLUE_SPACES = re.compile(r"\s{24,}")
+GLUE_SPACES = re.compile(r"(\s{24,})")
 LEAD_RULE = re.compile(r"^(\s*─{20,})(?=[^─\s])")
 TAIL_RULE = re.compile(r"(?<=[^─\s])(─{20,}\s*)$")
+# Whitespace other than a plain space (a tab, U+3000, a no-break space): the
+# harness draws none inside its composer box, so it is typed (I-1023 r5).
+ODD_SPACE = re.compile(r"[^\S ]")
 
 
-def rows(text):
+def segments(text):
+    """Every row as rows() splits it, raw: the whitespace rows() trims is kept
+    (each glue run stays on the row before it) and blank rows are kept too."""
     out = []
     for raw in text.splitlines():
-        for part in GLUE_SPACES.split(raw.rstrip()):
+        body = raw.rstrip()
+        pieces = GLUE_SPACES.split(body)
+        seps = pieces[1::2] + [raw[len(body):]]
+        for part in (p + s for p, s in zip(pieces[0::2], seps)):
             m = LEAD_RULE.match(part)
             if m:
                 out += [m.group(1), part[m.end():]]
@@ -159,7 +236,32 @@ def rows(text):
                 out += [part[:m.start()], m.group(1)]
                 continue
             out.append(part)
-    return [r.rstrip() for r in out if r.strip()]
+    return out
+
+
+def rows(text):
+    return [r.rstrip() for r in segments(text) if r.strip()]
+
+
+def raw_rows(text):
+    """(rows(text), raw segments, index of each row in the segments)."""
+    segs = segments(text)
+    idx = [i for i, r in enumerate(segs) if r.strip()]
+    return [segs[i].rstrip() for i in idx], segs, idx
+
+
+def box_raw_clear(raw, expect, exact):
+    """True when the raw rows inside Claude's composer box hold no draft made
+    of whitespace alone (I-1023 r5): no blank row (a typed newline), no tab or
+    U+3000, and, for an empty composer, the one prompt row "❯" with at most the
+    one space the harness draws after it when `exact` (herdr trims the row's
+    padding, so any further space was typed). Without `exact` (tmux, whose read
+    may keep padding) trailing plain spaces cannot be judged."""
+    if any(not r.strip() or ODD_SPACE.search(r) for r in raw):
+        return False
+    if expect is None:
+        return len(raw) == 1 and re.fullmatch(r" *❯ ?" if exact else r" *❯ *", raw[0]) is not None
+    return not (exact and raw[-1].endswith("  "))
 
 
 def composer_box(lines):
@@ -203,16 +305,29 @@ def codex_composer(lines):
     return None
 
 
+def claude_status_row(row):
+    """True when `row`, a row under Claude's composer box, is one of its status rows."""
+    s = row.strip()
+    return not PROMPT.match(s) and any(r.fullmatch(s) for r in CLAUDE_STATUS)
+
+
 def squeeze(text):
     return re.sub(r"\s+", "", text)
 
 
-def composer(lines, harness, expect=None):
+def composer(lines, harness, expect=None, segs=None, idx=None, exact=False):
     """The composer region rows when the composer is empty (or holds exactly
-    `expect`), else None. An unreadable layout is None too."""
+    `expect`), else None. An unreadable layout is None too. `segs` and `idx`
+    (raw_rows) add the whitespace-only draft checks of box_raw_clear and, for
+    Codex, of its prompt row."""
     if harness in ("claude", "any"):
         box = composer_box(lines)
         if box:
+            if not all(claude_status_row(r) for r in lines[box[1] + 1:]):
+                return None
+            if segs is not None and not box_raw_clear(
+                    segs[idx[box[0]] + 1:idx[box[1]]], expect, exact):
+                return None
             body = squeeze("".join(lines[box[0] + 1:box[1]]))
             if body.startswith("❯") and body[1:] == squeeze(expect or ""):
                 return lines[box[0]:]
@@ -223,6 +338,18 @@ def composer(lines, harness, expect=None):
     if not found:
         return None
     body = squeeze("".join(lines[found[0]:found[1]]))[1:]
+    if segs is not None:
+        raw = [segs[i] for i in idx[found[0]:found[1]]]
+        # Every raw row from the prompt row down to the footer, blank ones too:
+        # Codex draws ONE blank gap row above its footer, so a second blank
+        # row is a newline typed into the composer (I-1023 r6).
+        span = segs[idx[found[0]]:idx[found[1]]]
+        if any(ODD_SPACE.search(r) for r in span):
+            return None
+        if sum(1 for r in span if not r.strip()) > 1:
+            return None
+        if exact and expect is None and body == "" and not re.fullmatch(r" *› ?", raw[0]):
+            return None
     if expect is None:
         empty = body == "" or body in (squeeze(p) for p in CODEX_PLACEHOLDERS)
     else:
@@ -352,21 +479,27 @@ def main(argv=None):
     ap.add_argument("--harness", choices=("claude", "codex", "any"), default="claude")
     ap.add_argument("--expect")
     ap.add_argument("--region", action="store_true")
+    ap.add_argument("--exact-spaces", action="store_true")
     ap.add_argument("--describe", action="store_true")
     ap.add_argument("--evidence", action="store_true")
     a = ap.parse_args(argv)
     now = a.now if a.now is not None else time.time()
-    lines = rows(sys.stdin.read())
+    text = sys.stdin.read()
+    lines = rows(text)
 
     if a.describe:
         print(describe(lines))
         return 0
     if a.composer_clear:
-        region = composer(lines, a.harness, a.expect)
+        lines, segs, idx = raw_rows(text)
+        region = composer(lines, a.harness, a.expect, segs, idx, a.exact_spaces)
         if region is None:
             return 1
         if a.region:
-            print("\n".join(region))
+            # Blank rows stay in: the guard compares two reads by this text,
+            # and a blank line typed between them is a change (I-1023 r5).
+            start = idx[len(lines) - len(region)]
+            print("\n".join(r.rstrip() for r in segs[start:]).rstrip("\n"))
         return 0
 
     m, rest = live_banner(lines)
