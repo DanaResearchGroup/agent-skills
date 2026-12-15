@@ -998,10 +998,13 @@ _mux_still_reset(){
       # Not a readable regular file (unreadable, a link that leads nowhere or
       # to a folder, a folder): it may be ours, so it is kept and the reset
       # fails (I-1037). An open that fails after the checks counts the same.
-      if [ ! -f "$f" ] || [ ! -r "$f" ] ||
-         ! { read -r _ _ _ skey || :; } < "$f" 2>/dev/null; then
+      if [ ! -f "$f" ] || [ ! -r "$f" ]; then
         left=1; continue
       fi
+      # Not `! { ...; } < "$f"`: bash skips the `!` when the redirect of a
+      # compound command fails, so that form never refuses. 2>/dev/null goes
+      # first: redirects run left to right, and the open's error is quiet.
+      { read -r _ _ _ skey || :; } 2>/dev/null < "$f" || { left=1; continue; }
       case "$skey" in "${s}_"*) ;; *) continue ;; esac
       rm -f "$f" 2>/dev/null
       if [ -e "$f" ] || [ -L "$f" ]; then left=1; fi

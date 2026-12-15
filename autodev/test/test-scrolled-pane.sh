@@ -1438,6 +1438,45 @@ if unreadable "$rec"; then
   assert_eq "readable again (no terminal): the clock restarts" "$(cat "$rec")" "6 boot-a 10600 $KEY"
 fi
 chmod 644 "$rec" 2>/dev/null; sandbox_rm
+# 2c. The record passes the -f and -r checks but its open fails (it changed
+# between the check and the open). A `[` function says -r of that one path is
+# true; every other test is the builtin. Only the failed open can refuse it.
+open_fails_reset() { # $1 = the record whose -r test lies; prints "rc=N"
+  ( . "$BIN/mux-lib.sh"; MUX=herdr PANE=w1:pX MUX_SESSION=$SID MUX_VIEW_TERM=
+    export LIE=$1
+    # Defined through eval: shellcheck cannot parse a function named `[`.
+    eval '[() {
+      if builtin [ "$#" = 4 ] && builtin [ "$1" = ! ] && builtin [ "$2" = -r ] &&
+         builtin [ "$3" = "$LIE" ]; then
+        : >> "$SB/lied"; return 1
+      fi
+      builtin [ "$@"
+    }'
+    _mux_still_reset 2>>"$SB/mux.err"; echo "rc=$?" )
+}
+r4_setup; pass_at 10000 >/dev/null
+rec=$(still_file); mark="$STATE/scroll-still-reset/w1_pX.sess-a"
+chmod 000 "$rec"
+if [ "$EUID" = 0 ]; then
+  _pass "open fails after the checks (skipped: root opens mode-000 files)"
+else
+  : > "$SB/mux.err"
+  assert_no_file "open fails after the checks: no mark before the reset" "$mark"
+  assert_eq "open fails after the checks: the reset fails" "$(open_fails_reset "$rec")" "rc=1"
+  assert_file "open fails after the checks: the -r test was told true" "$SB/lied"
+  assert_file "open fails after the checks: the failed reset is marked" "$mark"
+  assert_file "open fails after the checks: the record is kept" "$rec"
+  assert_eq "open fails after the checks: the failed open prints nothing" \
+    "$(grep -c 'Permission denied' "$SB/mux.err")" 0
+  chmod 644 "$rec"
+  assert_eq "open fails, readable again, 10 min after the old sighting: held" \
+    "$(pass_at 10600)" "3 composer-busy (scrolled-held)"
+  assert_no_file "open fails, readable again: the mark is gone once a reset succeeds" "$mark"
+  assert_eq "open fails, readable again: the clock restarts from that reset" "$(cat "$rec")" \
+    "6 boot-a 10600 $KEY"
+  assert_eq "open fails, readable again: nothing typed" "$(typed)" ""
+fi
+chmod 644 "$rec" 2>/dev/null; sandbox_rm
 # 3. Control: another seat's readable record is left as it is, with no mark.
 r4_setup; pass_at 10000 >/dev/null
 rec=$(still_file); mark="$STATE/scroll-still-reset/w1_pX.sess-a"
