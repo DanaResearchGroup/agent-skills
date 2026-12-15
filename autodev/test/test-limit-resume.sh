@@ -270,11 +270,45 @@ wait_exit "$wpid"
 sandbox_rm
 
 echo "== the watcher never types /usage-credits (owner order 2026-11-17) =="
-# No script under bin/ sends it; the one allowed hit is the detector's pattern
-# for the banner's own hint line, which it reads and never sends.
-hits=$(grep -rniE 'usage[-_ ]?credits' "$SKILL_DIR/bin" | grep -vF "limit-banner.py:" ; \
-       grep -niE 'usage[-_ ]?credits' "$SKILL_DIR/bin/limit-banner.py" | grep -vF 're.compile(r"^/usage-credits to finish what you')
+# No script under bin/ sends it; the allowed hits are the detector's pattern
+# for the banner's own hint line and the composer guard's _CREDITS definition
+# for the status-row credits notice (I-1061): both are read, never sent.
+# ci.sh runs the same scan; the allowlist lives in usage-credits-scan.sh.
+scan() { bash "$SKILL_DIR/test/usage-credits-scan.sh" "$1"; }
+hits=$(scan "$SKILL_DIR/bin")
 assert_eq "no script under autodev/bin names /usage-credits outside the banner pattern" "$hits" ""
+# The scan must still catch a planted line, in a scratch copy of bin/ only.
+plant_dir=$(mktemp -d "${TMPDIR:-/tmp}/autodev-plant.XXXXXX")
+plant() { # $1 = file under the copy, $2 = line to append
+  rm -rf "${plant_dir:?}/bin"; cp -r "$SKILL_DIR/bin" "$plant_dir/bin"
+  mkdir -p "$(dirname "$plant_dir/bin/$1")"
+  printf '%s\n' "$2" >> "$plant_dir/bin/$1"
+  scan "$plant_dir/bin"
+}
+plant_edit() { # $1 = sed expression run on the copy's root limit-banner.py
+  rm -rf "${plant_dir:?}/bin"; cp -r "$SKILL_DIR/bin" "$plant_dir/bin"
+  sed -i "$1" "$plant_dir/bin/limit-banner.py"
+  scan "$plant_dir/bin"
+}
+assert_contains "the scan flags a planted send in a new script" \
+  "$(plant planted.sh "printf '/usage-credits'")" "planted.sh:1:printf '/usage-credits'"
+assert_contains "the scan flags a planted send in limit-banner.py" \
+  "$(plant limit-banner.py 'keys = "/usage-credits"')" 'keys = "/usage-credits"'
+assert_contains "the scan flags the notice's words outside the _CREDITS definition" \
+  "$(plant limit-banner.py 'NOTICE = "Now using usage credits"')" 'NOTICE = "Now using usage credits"'
+# The exemptions match one file by its exact path and two lines by their
+# exact text; nothing else rides on them.
+assert_contains "the scan flags a send in a script that also names limit-banner.py:" \
+  "$(plant other.sh "echo 'limit-banner.py: /usage-credits'")" "other.sh:1:echo 'limit-banner.py: /usage-credits'"
+assert_contains "the scan flags a send in a limit-banner.py below bin/" \
+  "$(plant sub/limit-banner.py 'keys = "/usage-credits"')" 'sub/limit-banner.py:1:keys = "/usage-credits"'
+assert_contains "the scan flags text appended to the _CREDITS definition" \
+  "$(plant_edit 's|^_CREDITS = .*|&; keys = "/usage-credits"|')" '; keys = "/usage-credits"'
+assert_contains "the scan flags text put before the _CREDITS definition" \
+  "$(plant_edit 's|^_CREDITS = |x = 1; &|')" 'x = 1; _CREDITS = '
+assert_contains "the scan flags text appended to the banner hint pattern" \
+  "$(plant_edit 's|^    re.compile(r"^/usage-credits to finish.*|&  # send it|')" '  # send it'
+rm -rf "$plant_dir"
 setup
 live_screen -1 3 > "$SB/herdr/screen.txt"
 bash "$BIN/session-resume-watch.sh" "$SID" </dev/null >/dev/null 2>&1 &

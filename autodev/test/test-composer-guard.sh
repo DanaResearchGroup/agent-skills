@@ -350,7 +350,7 @@ echo "== G10: the real screens of seats refused after #155 (I-1046) =="
 # same seat later drew its "new task?" notice and its /goal marker joined by
 # " · " on one split-off row, which the refusal log named as a status-row.
 LIVE="composer-live-qs-notice composer-live-notice composer-live-goal composer-live-shell
-      composer-live-titled composer-live-goal-notice"
+      composer-live-titled composer-live-goal-notice composer-live-credits"
 lb() { python3 "$SKILL_DIR/bin/limit-banner.py" --composer-clear "$@" >/dev/null 2>&1; echo $?; }
 lb_err() { { python3 "$SKILL_DIR/bin/limit-banner.py" --composer-clear "$@" >/dev/null; } 2>&1; }  # stderr only
 twin() { # $1 = fixture, $2 = what follows "❯" and its U+00A0 on the prompt row
@@ -491,6 +491,52 @@ for case in 'tokens · ◎|tokens and prose · ◎' '(5d)$|(5d) and prose' \
 done
 assert_eq "the joined notice alone, without the marker, still reads empty" \
   "$(sed 's| · ◎ /goal active (5d)$||' "$gn" | lb --exact-spaces)" 0
+
+echo "== G13: Claude's \"Now using usage credits\" notice is a status segment (I-1061) =="
+# On usage credits Claude Code draws the notice right-aligned on the status row.
+# No pattern knew it, so every seat refused /compact as composer-busy
+# (class=status-row len=23). composer-live-credits is a real seat's bottom rows,
+# masked as the other composer-live screens are (fixtures/panes/README.md); the
+# notice is split off by its padding there (G10 runs its empty and typed reads).
+cr="$FX/composer-live-credits.txt"
+NOTICE="Now using usage credits"
+assert_eq "the credits screen writes no refusal" \
+  "$(lb_err --region --harness claude --exact-spaces < "$cr")" ""
+assert_eq "a draft of the notice's words refuses as box text" \
+  "$(twin composer-live-credits "$NOTICE" | lb_err --region --harness claude --exact-spaces)" \
+  "composer-clear: refused class=box-text len=${#NOTICE}"
+# An unknown word of the same length, or a near miss, in the notice's place.
+for word in "xxxxxxxxxxxxxxxxxxxxxxx" "Now using usage dollars" "now using usage credits" \
+            "Now using usage credits!" "Now  using usage credits" "Now using usage credits and prose" \
+            "some prose Now using usage credits"; do
+  assert_eq "an unknown status segment refuses: $word" \
+    "$(sed "s|$NOTICE\$|$word|" "$cr" | lb_err --region --harness claude --exact-spaces)" \
+    "composer-clear: refused class=status-row len=${#word}"
+done
+# Pad spaces before the notice: under 24 keep it glued to the status line, the
+# way the /goal marker sits (I-495). Each width reads empty; its twin refuses.
+for pad in 1 23 24; do
+  sp=$(printf '%*s' "$pad" '')
+  glued=$(sed "s|\[!primary\] *$NOTICE\$|[!primary]$sp$NOTICE|" "$cr")
+  assert_contains "pad $pad: the notice is placed" "$glued" "[!primary]$sp$NOTICE"
+  assert_eq "pad $pad before the notice: empty composer reads empty" \
+    "$(printf '%s' "$glued" | lb --region --harness claude --exact-spaces)" 0
+  assert_eq "pad $pad before the notice: prose glued after it refuses" \
+    "$(printf '%s' "$glued" | sed "s|$NOTICE\$|$NOTICE and prose|" |
+       lb --region --harness claude --exact-spaces)" 1
+done
+# Beside the /goal marker, joined by " · " as the "new task?" notice is
+# (I-1046): split off or glued, it reads empty; prose in the joint refuses.
+GOALM="◎ /goal active (5d)"
+for pad in 3 30; do
+  sp=$(printf '%*s' "$pad" '')
+  assert_eq "pad $pad: the notice with the /goal marker reads empty" \
+    "$(sed "s|\[!primary\] *$NOTICE\$|[!primary]$sp$NOTICE · $GOALM|" "$cr" |
+       lb --region --harness claude --exact-spaces)" 0
+  assert_eq "pad $pad: prose between the notice and the marker refuses" \
+    "$(sed "s|\[!primary\] *$NOTICE\$|[!primary]$sp$NOTICE · prose · $GOALM|" "$cr" |
+       lb --region --harness claude --exact-spaces)" 1
+done
 
 echo "== V3: with the composer check removed, G1 and G4 fail =="
 # Prove the gates catch the defect: patch the guard out of a sandbox copy and

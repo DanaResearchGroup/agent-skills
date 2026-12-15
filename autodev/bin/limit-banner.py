@@ -143,6 +143,11 @@ _NAME = r".+"
 # Claude Code's own /goal marker, drawn at the right end of the status row
 # (I-495).
 _GOAL = r"◎ /goal (?:active|paused)(?: \(\d+[smhdw]\))?"
+# Claude Code's credits notice (the words in _CREDITS), drawn at the right end
+# of the status row once the account runs on credits; the exact words only
+# (I-1061). It is read, never sent. Like the "new task?" notice (I-1046), a
+# running /goal marker follows it, joined by " · ".
+_CREDITS = r"Now using usage credits(?: · " + _GOAL + r")?"
 # cc-statusline.sh: badge, session tag, AUTODEV, model and tokens, (pct%),
 # cache⌛hh:mm:ss, cc_location's "repo@branch[*] [wt:name]|[primary]|[!primary]",
 # spar:N%, the PM questions badge. A model name is capitalised words with an
@@ -160,8 +165,9 @@ _STATUS_LINE = (
     r"(?:\s+" + _NAME + r"@" + _BRANCH + r"\*? \[(?:wt:" + _NAME + r"|primary|!primary)\])?"
     r"(?:\s+spar:\d+(?:\.\d+)?%)?"
     r"(?:\s+❓ \d+ Qs(?: — WAITING ON YOU)?)?"
-    # the /goal marker, right-aligned on the same row (I-495)
-    r"(?:\s+" + _GOAL + r")?")
+    # the /goal marker or the credits notice, right-aligned on the same row
+    # (I-495, I-1061)
+    r"(?:\s+(?:" + _GOAL + r"|" + _CREDITS + r"))?")
 # cc-context-bar.sh: the bar (colour cells read as spaces; NO_COLOR letters,
 # "." free, "#"/"╱" buffer), then up to four "■ name size" legend items (with an
 # ellipsis after them), "used/window" and the no-snapshot hint. It draws a
@@ -188,6 +194,8 @@ CLAUDE_STATUS = tuple(re.compile(p) for p in (
     r"Background tasks: \d+ running",
     # the /goal marker split off its status row by a long padding run (I-495)
     _GOAL,
+    # the credits notice split off the same way (I-1061)
+    _CREDITS,
 ))
 
 # herdr's unwrapped read can glue a full-width row to the next one, so the
