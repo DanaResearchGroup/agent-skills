@@ -281,7 +281,13 @@ assert_eq "no script under autodev/bin names /usage-credits outside the banner p
 plant_dir=$(mktemp -d "${TMPDIR:-/tmp}/autodev-plant.XXXXXX")
 plant() { # $1 = file under the copy, $2 = line to append
   rm -rf "${plant_dir:?}/bin"; cp -r "$SKILL_DIR/bin" "$plant_dir/bin"
+  mkdir -p "$(dirname "$plant_dir/bin/$1")"
   printf '%s\n' "$2" >> "$plant_dir/bin/$1"
+  scan "$plant_dir/bin"
+}
+plant_edit() { # $1 = sed expression run on the copy's root limit-banner.py
+  rm -rf "${plant_dir:?}/bin"; cp -r "$SKILL_DIR/bin" "$plant_dir/bin"
+  sed -i "$1" "$plant_dir/bin/limit-banner.py"
   scan "$plant_dir/bin"
 }
 assert_contains "the scan flags a planted send in a new script" \
@@ -290,6 +296,18 @@ assert_contains "the scan flags a planted send in limit-banner.py" \
   "$(plant limit-banner.py 'keys = "/usage-credits"')" 'keys = "/usage-credits"'
 assert_contains "the scan flags the notice's words outside the _CREDITS definition" \
   "$(plant limit-banner.py 'NOTICE = "Now using usage credits"')" 'NOTICE = "Now using usage credits"'
+# The exemptions match one file by its exact path and two lines by their
+# exact text; nothing else rides on them.
+assert_contains "the scan flags a send in a script that also names limit-banner.py:" \
+  "$(plant other.sh "echo 'limit-banner.py: /usage-credits'")" "other.sh:1:echo 'limit-banner.py: /usage-credits'"
+assert_contains "the scan flags a send in a limit-banner.py below bin/" \
+  "$(plant sub/limit-banner.py 'keys = "/usage-credits"')" 'sub/limit-banner.py:1:keys = "/usage-credits"'
+assert_contains "the scan flags text appended to the _CREDITS definition" \
+  "$(plant_edit 's|^_CREDITS = .*|&; keys = "/usage-credits"|')" '; keys = "/usage-credits"'
+assert_contains "the scan flags text put before the _CREDITS definition" \
+  "$(plant_edit 's|^_CREDITS = |x = 1; &|')" 'x = 1; _CREDITS = '
+assert_contains "the scan flags text appended to the banner hint pattern" \
+  "$(plant_edit 's|^    re.compile(r"^/usage-credits to finish.*|&  # send it|')" '  # send it'
 rm -rf "$plant_dir"
 setup
 live_screen -1 3 > "$SB/herdr/screen.txt"
