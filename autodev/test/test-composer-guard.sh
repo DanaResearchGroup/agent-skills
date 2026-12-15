@@ -364,10 +364,6 @@ sys.stdout.write(s[:i] + "\n\u276f\u00a0" + os.environ["DRAFT"] + "\n" + s[i + l
 DRAFT="half a sentence the owner has not sent yet"
 NBSP=$'\xc2\xa0'   # U+00A0, as UTF-8 bytes
 for fx in $LIVE; do
-  # The send's presence check wants the seat's tag, the first 8 characters of
-  # its session id, at the live bottom: the credits fixture keeps the real tag's
-  # length (8), so its seat's id starts with that masked tag.
-  SID=sess-a; [ "$fx" != composer-live-credits ] || SID=5e55a0b1-masked-session
   # twin finds the prompt row: with no draft it gives back the screen byte for
   # byte, so a refusal below is the draft's, never an unbuilt (empty) screen.
   assert_eq "$fx: the twin is built on its prompt row" \
@@ -391,7 +387,6 @@ for fx in $LIVE; do
   assert_eq "$fx: typed in the wait, nothing typed" "$(typed)" ""
   sandbox_rm
 done
-SID=sess-a
 # The one U+00A0 after the glyph is chrome; whitespace typed after it is not.
 fx=composer-live-qs-notice
 assert_eq "a typed U+00A0 after the drawn one refuses" \
@@ -501,8 +496,8 @@ echo "== G13: Claude's \"Now using usage credits\" notice is a status segment (I
 # On usage credits Claude Code draws the notice right-aligned on the status row.
 # No pattern knew it, so every seat refused /compact as composer-busy
 # (class=status-row len=23). composer-live-credits is a real seat's bottom rows,
-# its session tag, repo and branch masked to the same length; the notice is
-# split off by its padding there (G10 runs its empty and typed reads).
+# masked as the other composer-live screens are (fixtures/panes/README.md); the
+# notice is split off by its padding there (G10 runs its empty and typed reads).
 cr="$FX/composer-live-credits.txt"
 NOTICE="Now using usage credits"
 assert_eq "the credits screen writes no refusal" \
