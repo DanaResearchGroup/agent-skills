@@ -1,0 +1,11 @@
+  ⎿  Error: PreToolUse:Bash hook error: handoff pending: end your turn now so the watcher can compact; do not start new work
+
+● I couldn't run the sweep check: a hook is blocking every command until the pending compact finishes. After the reload, the next session will run bin/sweep-due and sweep if it is due. The 17:51 check is still scheduled and saved to disk.
+
+✻ Worked for 9s · done 5:51 PM
+
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+   🔴 AUTO-HANDOFF: ARMED  ⟨cc:5e55a0b1⟩  Opus 5.5 338.7k (34.0%) cache⌛17:56:10  demo-plane@work* [!primary]                                                                                                                                               Now using usage credits
+  ⏵⏵ auto mode on (shift+tab to cycle)                                                                                                                                                                                                        new task? /clear to save 338.9k tokens

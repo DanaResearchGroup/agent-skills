@@ -270,10 +270,12 @@ wait_exit "$wpid"
 sandbox_rm
 
 echo "== the watcher never types /usage-credits (owner order 2026-11-17) =="
-# No script under bin/ sends it; the one allowed hit is the detector's pattern
-# for the banner's own hint line, which it reads and never sends.
+# No script under bin/ sends it; the allowed hits are the detector's pattern
+# for the banner's own hint line and the composer guard's lines for the
+# status-row notice "Now using usage credits" (I-1061): both are read, never sent.
 hits=$(grep -rniE 'usage[-_ ]?credits' "$SKILL_DIR/bin" | grep -vF "limit-banner.py:" ; \
-       grep -niE 'usage[-_ ]?credits' "$SKILL_DIR/bin/limit-banner.py" | grep -vF 're.compile(r"^/usage-credits to finish what you')
+       grep -niE 'usage[-_ ]?credits' "$SKILL_DIR/bin/limit-banner.py" |
+         grep -vF 're.compile(r"^/usage-credits to finish what you' | grep -vF '"Now using usage credits')
 assert_eq "no script under autodev/bin names /usage-credits outside the banner pattern" "$hits" ""
 setup
 live_screen -1 3 > "$SB/herdr/screen.txt"
