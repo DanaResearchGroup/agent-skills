@@ -47,12 +47,15 @@ MUX_BUSY_RE='esc to interrupt|Crunching|Compacting|Waiting for [0-9]|Press up to
 #     in "Esc to cancel · Tab to amend"; MCP forms in "Enter to confirm".
 #   cursor (last 4 non-empty lines): a numbered row under the "❯" selector. The
 #     "Review your answers" screen draws no footer at all, only
-#     "❯ 1. Submit answers / 2. Cancel", so the footer alone misses it.
+#     "❯ 1. Submit answers / 2. Cancel", so the footer alone misses it. Claude
+#     Code may draw U+00A0 (no-break space) after "❯" (I-1046, I-1047). Neither
+#     grep nor mawk counts it as [[:space:]] in any locale, so the pattern names
+#     its two bytes: as bytes in C, as one character in a UTF-8 locale.
 #   yes/no (last 6 non-empty lines): numbered Yes/No rows of a permission prompt
 #     from builds that draw neither footer nor cursor on them.
 # Fixtures: autodev/test/fixtures/panes/.
 MUX_AWAIT_FOOTER_RE='esc to cancel|enter to select|enter to confirm|tab to amend|press enter to continue|\(y/n\)|\[y/n\]'
-MUX_AWAIT_CURSOR_RE='^[[:space:]]*❯[[:space:]]*[0-9]+\.'
+MUX_AWAIT_CURSOR_RE='^([[:space:]]|'$'\xc2\xa0'')*❯([[:space:]]|'$'\xc2\xa0'')*[0-9]+\.'
 MUX_AWAIT_YESNO_RE='^[[:space:]]*(❯[[:space:]]*)?[0-9]+\.[[:space:]]+(Yes|No)([^[:alnum:]]|$)'
 
 # The herdr executable. A seam for the tests and for pm-nudge-sweep.sh, which
