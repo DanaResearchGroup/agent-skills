@@ -143,8 +143,8 @@ _NAME = r".+"
 # Claude Code's own /goal marker, drawn at the right end of the status row
 # (I-495).
 _GOAL = r"◎ /goal (?:active|paused)(?: \(\d+[smhdw]\))?"
-# Claude Code's "Now using usage credits" notice, drawn at the right end of
-# the status row once the account runs on credits; the exact words only
+# Claude Code's credits notice (the words in _CREDITS), drawn at the right end
+# of the status row once the account runs on credits; the exact words only
 # (I-1061). It is read, never sent. Like the "new task?" notice (I-1046), a
 # running /goal marker follows it, joined by " · ".
 _CREDITS = r"Now using usage credits(?: · " + _GOAL + r")?"
