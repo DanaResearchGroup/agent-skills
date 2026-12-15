@@ -972,12 +972,13 @@ _mux_still_key(){
 # set by the pane get) the reset clears that one record, <pane>.<terminal>.
 # With none known yet (a refusal before any pane get) it clears this pane's
 # records that carry our session in their key: another seat on another server
-# has another session. A record that cannot be read may be ours: it is kept,
-# never removed unproven, and counts as left (I-1037), since it may be read
-# again later with its old start. Non-zero when a record may be left (a folder
-# that cannot be written or listed, a folder at the record's name, a record
-# that cannot be read): a mark, kept per pane and per our session, then holds
-# this seat's pane until a later reset succeeds.
+# has another session. A record that cannot be read, or whose read gives no
+# key, may be ours: it is kept, never removed unproven, and counts as left
+# (I-1037, I-1047 r3), since it may be read again later with its old start.
+# Non-zero when a record may be left (a folder that cannot be written or
+# listed, a folder at the record's name, a record that cannot be read or has no
+# key): a mark, kept per pane and per our session, then holds this seat's pane
+# until a later reset succeeds.
 _mux_still_sess(){ printf '%s' "${MUX_SESSION:-}" | tr -c 'A-Za-z0-9._-' '_'; }
 _mux_still_reset(){
   local p f d s left=0 mark skey
@@ -1005,6 +1006,10 @@ _mux_still_reset(){
       # compound command fails, so that form never refuses. 2>/dev/null goes
       # first: redirects run left to right, and the open's error is quiet.
       { read -r _ _ _ skey || :; } 2>/dev/null < "$f" || { left=1; continue; }
+      # A read that gives no key (a folder there since the checks, an empty or
+      # cut-short record, a read error) proves nothing: kept, and the reset
+      # fails (I-1047 r3). Only a key of another session is skipped.
+      [ -n "$skey" ] || { left=1; continue; }
       case "$skey" in "${s}_"*) ;; *) continue ;; esac
       rm -f "$f" 2>/dev/null
       if [ -e "$f" ] || [ -L "$f" ]; then left=1; fi

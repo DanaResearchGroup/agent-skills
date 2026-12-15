@@ -1477,6 +1477,50 @@ else
   assert_eq "open fails, readable again: nothing typed" "$(typed)" ""
 fi
 chmod 644 "$rec" 2>/dev/null; sandbox_rm
+# 2d. A record whose read gives no key may be ours: it is kept and the reset
+# fails (I-1047 r3). (a) The race: the record becomes a folder after the -f
+# and -r checks, so the open succeeds and the read fails; a `[` function says
+# -f and -r of that path are true. (b) An empty regular record file. Each time,
+# once the real record is back, a send 10 min after its old start is held.
+nokey_reset() { # $1 = the path whose -f and -r tests lie ("" for none); prints "rc=N"
+  ( . "$BIN/mux-lib.sh"; MUX=herdr PANE=w1:pX MUX_SESSION=$SID MUX_VIEW_TERM=
+    export NOKEY_LIE=$1
+    eval '[() {
+      if builtin [ "$#" = 4 ] && builtin [ "$1" = ! ] && builtin [ "$3" = "$NOKEY_LIE" ] &&
+         { builtin [ "$2" = -f ] || builtin [ "$2" = -r ]; }; then
+        : >> "$SB/lied"; return 1
+      fi
+      builtin [ "$@"
+    }'
+    _mux_still_reset 2>>"$SB/mux.err"; echo "rc=$?" )
+}
+for form in folder empty; do
+  r4_setup; pass_at 10000 >/dev/null
+  rec=$(still_file); mark="$STATE/scroll-still-reset/w1_pX.sess-a"; body=$(cat "$rec")
+  rm -f "$rec"; lie=""
+  case "$form" in
+    folder) mkdir "$rec"; lie=$rec ;;
+    empty)  : > "$rec" ;;
+  esac
+  : > "$SB/mux.err"
+  assert_no_file "no key ($form): no mark before the reset" "$mark"
+  assert_eq "no key ($form): the reset fails" "$(nokey_reset "$lie")" "rc=1"
+  [ -z "$lie" ] || assert_file "no key ($form): the -f and -r tests were told true" "$SB/lied"
+  assert_file "no key ($form): the failed reset is marked" "$mark"
+  if [ "$form" = folder ]; then kept=$([ -d "$rec" ] && echo yes)
+  else kept=$([ -f "$rec" ] && [ ! -s "$rec" ] && echo yes); fi
+  assert_eq "no key ($form): the record is kept" "$kept" yes
+  assert_eq "no key ($form): the failed read prints nothing" \
+    "$(grep -c 'Is a directory' "$SB/mux.err")" 0
+  rm -rf "$rec"; printf '%s\n' "$body" > "$rec"
+  assert_eq "no key ($form), real record back, 10 min after its old start: held" \
+    "$(pass_at 10600)" "3 composer-busy (scrolled-held)"
+  assert_no_file "no key ($form): the mark is gone once a reset succeeds" "$mark"
+  assert_eq "no key ($form): the clock restarts from that reset" "$(cat "$rec")" \
+    "6 boot-a 10600 $KEY"
+  assert_eq "no key ($form): nothing typed" "$(typed)" ""
+  sandbox_rm
+done
 # 3. Control: another seat's readable record is left as it is, with no mark.
 r4_setup; pass_at 10000 >/dev/null
 rec=$(still_file); mark="$STATE/scroll-still-reset/w1_pX.sess-a"
