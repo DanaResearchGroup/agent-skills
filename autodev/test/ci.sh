@@ -6,8 +6,14 @@ rc=0
 # allowed hits are limit-banner.py's pattern for the banner's own hint line and
 # its _CREDITS definition for the status-row credits notice (I-1061): both are
 # read, never sent. The allowlist lives in usage-credits-scan.sh, and
-# test-limit-resume.sh checks that it still catches a planted line.
+# test-limit-resume.sh checks that it still catches a planted line. A read error
+# leaves the output empty, so the scan's exit status is checked too (I-1069).
 hits=$(bash "$HERE/usage-credits-scan.sh" "$HERE/../bin")
+scan_rc=$?
+if [ "$scan_rc" -ne 0 ]; then
+  printf '\033[31mFAIL\033[0m the /usage-credits scan of autodev/bin did not finish (exit %s; reason on stderr above), so the owner order is unchecked\n' "$scan_rc"
+  rc=1
+fi
 if [ -n "$hits" ]; then
   printf '\033[31mFAIL\033[0m autodev/bin names /usage-credits (owner order: never send it):\n%s\n' "$hits"
   rc=1
