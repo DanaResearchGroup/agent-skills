@@ -21,8 +21,9 @@ cleanup() { chmod -R u+rwx "$T" 2>/dev/null; rm -rf "$T"; }
 trap cleanup EXIT
 
 # run_scan <bin>: sets $out (stdout), $err (stderr) and $rc (exit status).
+# A scan that blocks (a FIFO read with no writer) ends at 10 s with rc 124.
 run_scan() {
-  out=$(bash "$SCAN" "$1" 2>"$T/stderr" </dev/null); rc=$?
+  out=$(timeout 10 bash "$SCAN" "$1" 2>"$T/stderr" </dev/null); rc=$?
   err=$(cat "$T/stderr")
 }
 lines() { if [ -z "$1" ]; then echo 0; else printf '%s\n' "$1" | wc -l | tr -d ' '; fi; }
@@ -74,13 +75,15 @@ run_scan "$b"
 assert_eq "no root file: exit 0" "$rc" 0
 assert_eq "no root file: no output" "$out" ""
 
-echo "== a folder named limit-banner.py at the root is scanned like any folder =="
+echo "== a folder named limit-banner.py at the root is an error, and still scanned =="
 b=$(fresh "$T/root-dir/bin"); mkdir "$b/limit-banner.py"
 printf '%s\n' "$CREDITS" > "$b/limit-banner.py/inner.py"
 run_scan "$b"
-assert_eq "a root folder of that name: exit 0" "$rc" 0
+assert_eq "a root folder of that name is not a regular file: exit 2" "$rc" 2
 assert_eq "a root folder of that name: its allowed-looking line is still a hit" "$out" \
   "$b/limit-banner.py/inner.py:1:$CREDITS"
+assert_contains "a root folder of that name: stderr says it is not a regular file" "$err" \
+  "$b/limit-banner.py is not a regular file"
 b=$(fresh "$T/root-link-dir/bin"); mkdir "$T/root-link-dir/elsewhere"
 ln -s ../elsewhere "$b/limit-banner.py"
 run_scan "$b"
@@ -130,6 +133,44 @@ assert_eq "a dangling root limit-banner.py symlink is a read error: exit 2" "$rc
 b=$(fresh "$T/loop-root/bin"); ln -s limit-banner.py "$b/limit-banner.py"
 run_scan "$b"
 assert_eq "a root limit-banner.py symlink loop is a read error: exit 2" "$rc" 2
+
+echo "== a FIFO, socket or device never blocks the scan =="
+# The root file is checked before it is opened: anything but a regular file,
+# after following a symlink, is an error. The tree grep skips such entries.
+b=$(fresh "$T/fifo-root/bin"); mkfifo "$b/limit-banner.py"
+run_scan "$b"
+assert_eq "a FIFO as the root file: exit 2, no hang" "$rc" 2
+assert_eq "a FIFO as the root file: one stderr line" "$(lines "$err")" 1
+assert_contains "a FIFO as the root file: it says why" "$err" "$b/limit-banner.py is not a regular file"
+b=$(fresh "$T/fifo-link-root/bin"); mkfifo "$T/fifo-link-root/pipe"
+ln -s ../pipe "$b/limit-banner.py"
+run_scan "$b"
+assert_eq "a symlink to a FIFO as the root file: exit 2, no hang" "$rc" 2
+assert_eq "a symlink to a FIFO as the root file: one stderr line" "$(lines "$err")" 1
+b=$(fresh "$T/dev-root/bin"); ln -s /dev/null "$b/limit-banner.py"
+run_scan "$b"
+assert_eq "a symlink to a device as the root file: exit 2" "$rc" 2
+b=$(fresh "$T/fifo-sub/bin"); mkdir "$b/sub"; mkfifo "$b/sub/pipe" "$b/sub/limit-banner.py"
+ln -s /dev/null "$b/sub/null"; printf "printf '/usage-credits'\n" > "$b/sub/hit.sh"
+run_scan "$b"
+assert_eq "FIFOs and a device link in a bin subfolder: exit 0, no hang" "$rc" 0
+assert_eq "FIFOs and a device link in a bin subfolder: the real hit still printed" "$out" \
+  "$b/sub/hit.sh:1:printf '/usage-credits'"
+assert_eq "FIFOs and a device link in a bin subfolder: nothing on stderr" "$err" ""
+# A socket needs a bind, which some sandboxes refuse; skip then, and say so.
+sock() { python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$1" 2>/dev/null; }
+b=$(fresh "$T/sock/bin")
+if sock "$b/s.sock"; then
+  run_scan "$b"
+  assert_eq "a socket in the bin folder: exit 0, skipped" "$rc" 0
+  assert_eq "a socket in the bin folder: nothing on stderr" "$err" ""
+  b=$(fresh "$T/sock-root/bin"); sock "$b/limit-banner.py"
+  run_scan "$b"
+  assert_eq "a socket as the root file: exit 2" "$rc" 2
+  assert_contains "a socket as the root file: it says why" "$err" "is not a regular file"
+else
+  echo "  SKIP the socket cases (cannot bind a Unix socket here)"
+fi
 
 echo "== how the bin folder is named =="
 p=$(fresh "$T/links"); mkdir "$p/real"; printf "printf '/usage-credits'\n" > "$p/real/hit.sh"

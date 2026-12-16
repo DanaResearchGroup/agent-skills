@@ -20,6 +20,10 @@
 # grep's own reason. A missing or unreadable bin folder is such an error; a
 # missing root limit-banner.py is not (the file is optional). Callers must fail
 # on a non-zero exit as well as on any output.
+#
+# Never blocks: a FIFO with no writer would hang a read for ever, so the root
+# file is checked before it is opened, and both greps skip FIFOs, sockets and
+# devices (-D skip) rather than read them.
 bin=${1:?usage: usage-credits-scan.sh <autodev bin dir>}
 bin=${bin%/}
 root="$bin/limit-banner.py"
@@ -49,7 +53,9 @@ check() {
 
 # Every file but the root limit-banner.py, judged by grep's file-name field
 # (-Z ends it with a NUL), never by the line text.
-grep -rniEZ "$pattern" "$bin" 2>"$errf" |
+# -r follows no symlink below $bin; -D skip passes over FIFOs, sockets and
+# devices in the tree without opening them.
+grep -rniEZ -D skip "$pattern" "$bin" 2>"$errf" |
   while IFS= read -r -d '' file && IFS= read -r rest; do
     [ "$file" = "$root" ] || printf '%s:%s\n' "$file" "$rest"
   done
@@ -64,10 +70,17 @@ credits=$(cat <<'EOF'
 _CREDITS = r"Now using usage credits(?: · " + _GOAL + r")?"
 EOF
 )
-# Absent is allowed. A symlink is read even when dangling or looped, so a broken
-# one is an error; a real folder of that name is the tree grep's to scan.
-if [ -L "$root" ] || { [ -e "$root" ] && [ ! -d "$root" ]; }; then
-  grep -niE "$pattern" "$root" 2>"$errf" |
+# Absent is allowed. Anything else that is not a regular file once a symlink is
+# followed (a dangling or looped link, a folder, a FIFO, a socket, a device) is
+# an error, reported without opening it. The tree grep has still scanned a real
+# folder of that name.
+if { [ -L "$root" ] || [ -e "$root" ]; } && [ ! -f "$root" ]; then
+  printf '%s: %s is not a regular file (a broken link, folder, FIFO, socket or device), so the scan is not clean\n' \
+    "$me" "$root" >&2
+  status=2
+elif [ -f "$root" ]; then
+  # -D skip: should the file turn into a FIFO after the check, skip it, never block.
+  grep -niE -D skip "$pattern" "$root" 2>"$errf" |
     while IFS= read -r hit; do
       case "${hit#*:}" in
         "$hint"|"$credits") ;;
