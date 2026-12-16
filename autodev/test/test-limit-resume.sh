@@ -275,10 +275,38 @@ echo "== the watcher never types /usage-credits (owner order 2026-11-17) =="
 # for the status-row credits notice (I-1061): both are read, never sent.
 # ci.sh runs the same scan; the allowlist lives in usage-credits-scan.sh.
 scan() { bash "$SKILL_DIR/test/usage-credits-scan.sh" "$1"; }
-hits=$(scan "$SKILL_DIR/bin")
-assert_eq "no script under autodev/bin names /usage-credits outside the banner pattern" "$hits" ""
-# The scan must still catch a planted line, in a scratch copy of bin/ only.
+# The gate: the scan finished (a read error exits non-zero with empty output,
+# which must never read as clean, I-1069) and it found nothing.
+scan_gate() { # $1 = bin folder
+  local hits rc
+  hits=$(scan "$1"); rc=$?
+  assert_eq "the /usage-credits scan of autodev/bin finishes (exit 0)" "$rc" 0
+  assert_eq "no script under autodev/bin names /usage-credits outside the banner pattern" "$hits" ""
+}
+scan_gate "$SKILL_DIR/bin"
 plant_dir=$(mktemp -d "${TMPDIR:-/tmp}/autodev-plant.XXXXXX")
+# gate_on <bin>: the labels of the gate's checks that fail there, one per line.
+gate_on() {
+  ( scan_gate "$1" >"$plant_dir/gate.out" 2>/dev/null )
+  sed -n 's/^.*FAIL[^ ]* //p' "$plant_dir/gate.out"
+}
+mkdir -p "$plant_dir/gate/sub"; printf 'echo hello\n' > "$plant_dir/gate/ok.sh"
+assert_eq "the gate passes a clean folder" "$(gate_on "$plant_dir/gate")" ""
+printf "printf '/usage-credits'\n" > "$plant_dir/gate/planted.sh"
+assert_eq "the gate fails a planted hit, on the output check" "$(gate_on "$plant_dir/gate")" \
+  "no script under autodev/bin names /usage-credits outside the banner pattern"
+rm "$plant_dir/gate/planted.sh"
+if [ "$(id -u)" -ne 0 ]; then
+  chmod 000 "$plant_dir/gate/sub"
+  assert_eq "the gate fails an unreadable subfolder, on the exit check" "$(gate_on "$plant_dir/gate")" \
+    "the /usage-credits scan of autodev/bin finishes (exit 0)"
+  chmod 755 "$plant_dir/gate/sub"
+else
+  echo "  SKIP the gate on an unreadable subfolder (running as root reads mode 000)"
+fi
+assert_eq "the gate fails a missing folder, on the exit check" "$(gate_on "$plant_dir/no-such")" \
+  "the /usage-credits scan of autodev/bin finishes (exit 0)"
+# The scan must still catch a planted line, in a scratch copy of bin/ only.
 plant() { # $1 = file under the copy, $2 = line to append
   rm -rf "${plant_dir:?}/bin"; cp -r "$SKILL_DIR/bin" "$plant_dir/bin"
   mkdir -p "$(dirname "$plant_dir/bin/$1")"
