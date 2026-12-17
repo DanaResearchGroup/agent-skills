@@ -19,6 +19,7 @@ from pathlib import Path
 BIN = Path(__file__).resolve().parent.parent / "bin"
 LINT = BIN / "exchange-lint"
 INIT = BIN / "exchange-init"
+FAKE_GUARD = Path(__file__).resolve().parent / "fixtures" / "fake-pre-push"
 
 PLANES = """\
 # slug repo owning_persona zone
@@ -26,8 +27,8 @@ alpha example/alpha engineer any
 beta  example/beta  researcher any
 gamma example/gamma method hl-only
 """
-# Synthetic terms only: one literal, one regex line.
-TERMS = "zorblax\nre:quux[- ]?corp\n"
+# Synthetic terms only: two literals (one not ASCII), one regex line.
+TERMS = "zorblax\nblörp\nre:quux[- ]?corp\n"
 SECRET_TERM = "zorblax"
 
 OLD = time.mktime((2026, 1, 1, 0, 0, 0, 0, 0, -1))
@@ -633,6 +634,241 @@ class TestRule9Output(Base):
         self.assertOddNameLines("notes\nzorblax.csv",
                                 [f"rule 5: {path}: not in the manifest",
                                  f"rule 7: {path}: a listed term in the name"])
+
+
+class TestRule7PushGuard(Base):
+    """Rule 7 through a push guard's match mode (`--terms-via-push-guard`), with a fake guard."""
+
+    GATE = "to-hl/gates/alpha"
+
+    def setUp(self):
+        super().setUp()
+        self.build_clean()
+        guard_dir = self.tmp / "guard dir 'q'"  # spaces and quotes in the guard's path
+        guard_dir.mkdir()
+        self.guard = guard_dir / "pre-push"
+        shutil.copy(FAKE_GUARD, self.guard)
+        self.guard.chmod(0o755)
+        self.log = self.tmp / "guard-calls.log"
+        self.env = {**os.environ, "FAKE_PRE_PUSH_LOG": str(self.log)}
+        self.env.pop("FAKE_PRE_PUSH_MODE", None)
+
+    def guard_lint(self, *extra, guard=None, mode="", cwd=None, env=None, peer="lmf"):
+        args = [sys.executable, str(LINT), str(self.tree), "--side", self.side, "--peer", peer,
+                "--planes", str(self.planes),
+                "--terms-via-push-guard", str(self.guard if guard is None else guard)]
+        run_env = {**self.env, **(env or {}), "FAKE_PRE_PUSH_MODE": mode}
+        r = subprocess.run(args + list(extra), capture_output=True, text=True, cwd=cwd,
+                           env=run_env)
+        self.assertNoLeak(r)
+        return r
+
+    def assertNoLeak(self, r):
+        out = r.stdout + r.stderr
+        self.assertNotIn(SECRET_TERM, out.lower())
+        self.assertNotIn("quux", out.lower())
+        self.assertNotIn("sha256", out)
+        self.assertNotIn("pre-push", out)
+        self.assertNotIn("guard dir", out)
+        self.assertNotIn("patterns.conf", out)
+
+    def calls(self) -> list[tuple[str, int]]:
+        if not self.log.exists():
+            return []
+        rows = [line.split("\t") for line in self.log.read_text().splitlines()]
+        return [(args, int(n)) for args, n in rows]
+
+    def assertSameAsTermsMode(self, r, peer="lmf"):
+        """The guard mode prints exactly what --terms prints for the same terms."""
+        want = self.lint(peer=peer)
+        self.assertEqual((r.returncode, r.stdout), (want.returncode, want.stdout), r.stderr)
+
+    # Pass and hit.
+
+    def test_clean_tree_passes(self):
+        r = self.guard_lint()
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+        calls = self.calls()
+        self.assertGreaterEqual(len(calls), 2)  # the empty check call, then the tree
+        self.assertEqual(calls[0], ("--match-lines always -", 0))
+        self.assertGreater(sum(n for _, n in calls), 0)
+
+    def test_hit_in_a_name_and_a_line_is_refused_and_masked(self):
+        self.write(f"{self.GATE}/2026.11.25 b Zorblax Report.md")
+        self.write(f"{self.GATE}/2026.11.25 c Other Question.md", "first\nsee QuuxCorp now\n")
+        r = self.guard_lint()
+        lines = self.defects(r)
+        self.assertIn(f"rule 7: {self.GATE}/2026.11.25 b [withheld] Report.md: "
+                      "a listed term in the name", lines)
+        self.assertIn(f"rule 7: {self.GATE}/2026.11.25 c Other Question.md: "
+                      "a listed term in the content", lines)
+        self.assertSameAsTermsMode(r)
+
+    def test_names_reach_the_guard_on_stdin_only(self):
+        self.write(f"{self.GATE}/2026.11.25 b Zorblax Report.md")
+        self.defects(self.guard_lint())
+        calls = self.calls()
+        self.assertTrue(calls)
+        self.assertEqual({args for args, _ in calls}, {"--match-lines always -"})
+
+    def test_term_after_a_newline_in_a_name_is_masked(self):
+        item = "to-hl/data/beta/2026.11.25 b Results"
+        self.write(f"{item}/notes\nzorblax.csv")
+        r = self.guard_lint()
+        self.assertIn(f"rule 7: {item}/notes\\n[withheld].csv: a listed term in the name",
+                      self.defects(r))
+        self.assertSameAsTermsMode(r)
+
+    def test_spaces_and_quotes_in_a_hit_name(self):
+        name = "2026.11.25 b \"Zorblax\" Plan's.md"
+        self.write(f"{self.GATE}/{name}")
+        r = self.guard_lint()
+        self.assertTrue(any(line.startswith(f"rule 7: {self.GATE}/2026.11.25 b \"[withheld]\"")
+                            for line in self.defects(r)))
+        self.assertSameAsTermsMode(r)
+
+    def test_term_not_in_ascii_masks_only_itself(self):
+        item = "to-hl/data/beta/2026.11.25 b Results"
+        self.write(f"{item}/x-blörp-y.csv")
+        r = self.guard_lint()
+        self.assertIn(f"rule 7: {item}/x-[withheld]-y.csv: a listed term in the name",
+                      self.defects(r))
+        self.assertNotIn("blörp", r.stdout + r.stderr)
+        self.assertSameAsTermsMode(r)
+
+    def test_peer_name_that_hits_is_masked_in_messages(self):
+        self.tree = self.tmp / "zorblax-tree"
+        self.assertEqual(self.init(peer="zorblax").returncode, 0)
+        self.write("to-hl/gates/alpha/2026.11.25 a Merge Question.md")
+        os.utime(self.tree / "to-hl/gates/alpha/2026.11.25 a Merge Question.md", None)
+        (self.tree / "to-hl/instructions").mkdir()
+        r = self.guard_lint(peer="zorblax")
+        self.assertIn("[withheld]", r.stdout)
+        self.assertSameAsTermsMode(r, peer="zorblax")
+
+    def test_a_hit_past_the_first_batch_is_found(self):
+        body = "".join(f"plain line {n}\n" for n in range(4500)) + "zorblax at the end\n"
+        self.write(f"{self.GATE}/2026.11.25 b Long Log.md", body)
+        r = self.guard_lint()
+        self.assertIn(f"rule 7: {self.GATE}/2026.11.25 b Long Log.md: "
+                      "a listed term in the content", self.defects(r))
+        self.assertGreater(max(n for _, n in self.calls()), 0)
+        self.assertGreaterEqual(len(self.calls()), 4)  # 4500 lines need three batches and more
+
+    def test_no_output_names_the_term_or_the_guard(self):
+        """The fake writes its term word, its own path and its term file to stderr; none of it,
+        nor the hit names, may reach the lint's output, whatever the guard answers."""
+        self.write(f"{self.GATE}/2026.11.25 b Zorblax Report.md", "QUUX corp\n")
+        out = ""
+        for mode in ("", "refuse", "short", "garbled", "noeol", "liar"):
+            r = self.guard_lint(mode=mode)
+            self.assertIn(r.returncode, (1, 2), mode)
+            out += r.stdout + r.stderr
+        self.assertIn("[withheld]", out)
+        for needle in (SECRET_TERM, "quux", str(self.guard), str(self.guard.parent),
+                       "zorblax-patterns.conf", "sha256"):
+            self.assertNotIn(needle.lower(), out.lower())
+
+    # Fail closed: every broken answer is CannotRun, never a pass.
+
+    def assertGuardFails(self, r, needle: str):
+        self.assertCannotRun(r)
+        self.assertIn(needle, r.stderr)
+
+    def test_refused_guard_cannot_run(self):
+        self.assertGuardFails(self.guard_lint(mode="refuse"), "refused (exit 2)")
+
+    def test_too_few_verdicts_cannot_run(self):
+        self.assertGuardFails(self.guard_lint(mode="short"), "verdicts for")
+
+    def test_garbled_verdict_cannot_run(self):
+        self.assertGuardFails(self.guard_lint(mode="garbled"), "malformed")
+
+    def test_verdict_without_newline_cannot_run(self):
+        self.assertGuardFails(self.guard_lint(mode="noeol"), "newline")
+
+    def test_exit_that_disagrees_with_the_verdicts_cannot_run(self):
+        self.write(f"{self.GATE}/2026.11.25 b Zorblax Report.md")
+        self.assertGuardFails(self.guard_lint(mode="liar"), "disagrees")
+
+    def test_time_out_cannot_run(self):
+        start = time.monotonic()
+        r = self.guard_lint("--push-guard-timeout", "1", mode="hang")
+        self.assertGuardFails(r, "ran over 1 s")
+        self.assertLess(time.monotonic() - start, 30)
+
+    def test_bad_time_out_cannot_run(self):
+        self.assertGuardFails(self.guard_lint("--push-guard-timeout", "0"), "positive")
+
+    # The term source is exactly one of two.
+
+    def test_neither_term_source_cannot_run(self):
+        r = self.lint(terms=False)
+        self.assertGuardFails(r, "exactly one of --terms")
+
+    def test_both_term_sources_cannot_run(self):
+        r = self.guard_lint("--terms", str(self.terms))
+        self.assertGuardFails(r, "exactly one of --terms")
+
+    # The guard's path: every form that is not an executable file is CannotRun.
+
+    NOT_EXECUTABLE = "does not name an executable file"
+
+    def test_missing_guard_cannot_run(self):
+        self.assertGuardFails(self.guard_lint(guard=self.tmp / "nowhere" / "pre-push"),
+                              self.NOT_EXECUTABLE)
+
+    def test_guard_that_is_not_executable_cannot_run(self):
+        self.guard.chmod(0o644)
+        self.assertGuardFails(self.guard_lint(), self.NOT_EXECUTABLE)
+
+    def test_dangling_link_to_the_guard_cannot_run(self):
+        link = self.tmp / "dangling"
+        link.symlink_to(self.tmp / "gone")
+        self.assertGuardFails(self.guard_lint(guard=link), self.NOT_EXECUTABLE)
+
+    def test_link_loop_cannot_run(self):
+        a, b = self.tmp / "loop-a", self.tmp / "loop-b"
+        a.symlink_to(b)
+        b.symlink_to(a)
+        self.assertGuardFails(self.guard_lint(guard=a), self.NOT_EXECUTABLE)
+
+    def test_link_to_a_folder_cannot_run(self):
+        link = self.tmp / "dir-link"
+        link.symlink_to(self.guard.parent, target_is_directory=True)
+        self.assertGuardFails(self.guard_lint(guard=link), self.NOT_EXECUTABLE)
+
+    def test_glob_that_matched_nothing_cannot_run(self):
+        self.assertGuardFails(self.guard_lint(guard=self.tmp / "*.nothing"), self.NOT_EXECUTABLE)
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads any folder")
+    def test_guard_in_an_unreadable_folder_cannot_run(self):
+        self.guard.parent.chmod(0o000)
+        self.addCleanup(self.guard.parent.chmod, 0o755)
+        self.assertGuardFails(self.guard_lint(), self.NOT_EXECUTABLE)
+
+    def test_link_to_the_guard_works(self):
+        link = self.tmp / "guard-link"
+        link.symlink_to(self.guard)
+        self.write(f"{self.GATE}/2026.11.25 b Zorblax Report.md")
+        self.assertRule(self.guard_lint(guard=link), 7, f"{self.GATE}/2026.11.25 b [withheld] "
+                                                        "Report.md")
+
+    def test_tilde_path_is_expanded(self):
+        home = self.tmp / "home"
+        (home / "bin").mkdir(parents=True)
+        shutil.copy(self.guard, home / "bin" / "pre-push")
+        r = self.guard_lint(guard="~/bin/pre-push", env={"HOME": str(home)})
+        self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
+
+    def test_relative_path_is_from_the_working_folder(self):
+        r = self.guard_lint(guard=Path(self.guard.parent.name) / "pre-push", cwd=self.tmp)
+        self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
+
+    def test_bare_name_is_not_looked_up_on_path(self):
+        env = {"PATH": f"{self.guard.parent}{os.pathsep}{os.environ.get('PATH', '')}"}
+        r = self.guard_lint(guard="pre-push", env=env, cwd=self.tmp)
+        self.assertGuardFails(r, self.NOT_EXECUTABLE)
 
 
 if __name__ == "__main__":

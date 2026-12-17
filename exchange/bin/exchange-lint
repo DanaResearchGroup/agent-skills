@@ -5,6 +5,10 @@ One line per defect: `rule N: <path in the tree>: <what is wrong>`, sorted by ru
 path writes `\\`, a newline and a carriage return as `\\\\`, `\\n` and `\\r`, as sha256sum does.
 Every printed path and message has listed terms and secret values masked as `[withheld]`; no
 message echoes a file name or a match. Exit 0 clean, 1 defects, 2 could not run.
+
+Rule 7 judges terms with one of two term sources: `--terms FILE`, a term list of its own, or
+`--terms-via-push-guard PRE_PUSH`, which asks the push guard's match mode
+(`pre-push --match-lines always -`) and holds no term at all.
 """
 
 from __future__ import annotations
@@ -15,7 +19,9 @@ import hashlib
 import os
 import posixpath
 import re
+import signal
 import stat
+import subprocess
 import sys
 from pathlib import Path
 
@@ -26,6 +32,16 @@ PROG = "exchange-lint"
 DEFAULT_MAX_ITEM_BYTES = 1_000_000_000  # 1 GB
 WITHHELD = "[withheld]"
 SNIFF_BYTES = 8192
+# Rule 7 through the push guard: one call judges at most this many lines or bytes. The guard
+# spends about 1 ms per line per term, so a batch stays well inside the per-call time-out.
+GUARD_BATCH_LINES = 2000
+GUARD_BATCH_BYTES = 1 << 20
+DEFAULT_GUARD_TIMEOUT = 300  # seconds per call
+GUARD_VERDICT_RE = re.compile(r"([01])\t([0-9]+)")
+# To mask a hit without knowing where the term sits, the guard judges ever smaller pieces: path
+# parts, then words, then runs of letters and digits (any script). A piece that still hits after
+# its parts are masked is withheld whole.
+MASK_SPLITS = (re.compile(r"(/)"), re.compile(r"(\s+)"), re.compile(r"([\W_]+)"))
 
 # Rule 4: `YYYY.MM.DD <letter> <Title Case Name>.<ext>`; a data item folder drops `.<ext>`.
 _DATE = r"(?P<y>\d{4})\.(?P<m>\d{2})\.(?P<d>\d{2})"
@@ -79,16 +95,18 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--peer", required=True, help="the peer's name, e.g. lmf")
     ap.add_argument("--planes", type=Path, default=xl.DEFAULT_PLANES, help="planes file")
     ap.add_argument("--terms", type=Path,
-                    help="term list for rule 7, one per line; `re:` starts a regex. Required.")
+                    help="term list for rule 7, one per line; `re:` starts a regex")
+    ap.add_argument("--terms-via-push-guard", metavar="PRE_PUSH",
+                    help="judge rule 7 with this push guard's match mode instead of --terms")
+    ap.add_argument("--push-guard-timeout", type=float, default=DEFAULT_GUARD_TIMEOUT,
+                    help=f"seconds per push guard call (default {DEFAULT_GUARD_TIMEOUT})")
     ap.add_argument("--max-item-bytes", type=int, default=DEFAULT_MAX_ITEM_BYTES,
                     help="rule 6 limit per item (default 1 GB)")
     return ap.parse_args(argv)
 
 
-def read_terms(path: Path | None) -> list[re.Pattern]:
+def read_terms(path: Path) -> list[re.Pattern]:
     """Each line a term: literal (whole word, any case) or `re:<regex>` (any case)."""
-    if path is None:
-        raise xl.CannotRun("rule 7 needs --terms FILE; the term check never passes silently")
     try:
         text = path.expanduser().read_text()
     except OSError as e:
@@ -108,6 +126,160 @@ def read_terms(path: Path | None) -> list[re.Pattern]:
     if not out:
         raise xl.CannotRun("the terms file lists no term; the term check never passes silently")
     return out
+
+
+class RegexTerms:
+    """Rule 7 from a term list of the lint's own (`--terms`)."""
+
+    batch_lines = 1  # judged at once, so a file stops being read once it hits
+
+    def __init__(self, patterns: list[re.Pattern]):
+        self.patterns = patterns
+
+    def hits(self, texts: list[str]) -> list[bool]:
+        return [any(p.search(t) for p in self.patterns) for t in texts]
+
+    def mask(self, texts: list[str]) -> list[str]:
+        out = []
+        for text in texts:
+            for pattern in self.patterns:
+                text = pattern.sub(WITHHELD, text)
+            out.append(text)
+        return out
+
+
+class PushGuardTerms:
+    """Rule 7 from the push guard's match mode (`--terms-via-push-guard`); holds no term.
+
+    Each text goes to `pre-push --match-lines always -` on stdin, one line per newline-separated
+    part, and hits when any part hits. Anything but a clean verdict per line is CannotRun: a
+    missing guard, an exit other than 0 or 1, a garbled or missing verdict, a count that differs
+    from the lines sent, an exit that disagrees with the verdicts, or a time-out. The guard's
+    stderr is discarded unread, so its sha line and any message about its term file never print.
+    """
+
+    batch_lines = GUARD_BATCH_LINES
+
+    def __init__(self, path: str, timeout: float):
+        # Absolute, so a bare name is never looked up on PATH.
+        self.exe = os.path.abspath(os.path.expanduser(path))
+        if not os.path.isfile(self.exe) or not os.access(self.exe, os.X_OK):
+            raise xl.CannotRun("--terms-via-push-guard does not name an executable file")
+        if not timeout > 0:
+            raise xl.CannotRun("--push-guard-timeout must be positive")
+        self.timeout = timeout
+
+    def check(self) -> None:
+        """One call with no line: a guard that cannot read its own terms refuses here."""
+        self.call([])
+
+    def hits(self, texts: list[str]) -> list[bool]:
+        lines: list[str] = []  # each distinct line once; the guard is slow per line
+        where: dict[str, int] = {}
+        owners: list[list[int]] = []
+        for i, text in enumerate(texts):
+            for part in text.split("\n"):
+                if part not in where:
+                    where[part] = len(lines)
+                    lines.append(part)
+                    owners.append([])
+                owners[where[part]].append(i)
+        out = [False] * len(texts)
+        start = 0
+        while start < len(lines):
+            end, size = start, 0
+            while end < len(lines) and end - start < GUARD_BATCH_LINES and (
+                    end == start or size + len(lines[end]) < GUARD_BATCH_BYTES):
+                size += len(lines[end]) + 1
+                end += 1
+            for k, hit in enumerate(self.call(lines[start:end]), start):
+                if hit:
+                    for i in owners[k]:
+                        out[i] = True
+            start = end
+        return out
+
+    def call(self, lines: list[str]) -> list[bool]:
+        payload = "".join(f"{line}\n" for line in lines).encode("utf-8", "surrogateescape")
+        try:
+            proc = subprocess.Popen(
+                [self.exe, "--match-lines", "always", "-"], stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
+        except OSError:
+            raise xl.CannotRun("cannot start the push guard") from None
+        try:
+            out, _ = proc.communicate(payload, timeout=self.timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)  # its own session: its greps die too
+            except ProcessLookupError:
+                pass  # it ended between the time-out and the kill; still a time-out
+            proc.wait()
+            raise xl.CannotRun(f"the push guard ran over {self.timeout:g} s") from None
+        if proc.returncode not in (0, 1):
+            raise xl.CannotRun(f"the push guard refused (exit {proc.returncode})")
+        text = out.decode("ascii", errors="replace")
+        rows = text.split("\n")
+        if rows.pop() != "":
+            raise xl.CannotRun("the push guard's verdicts do not end in a newline")
+        if len(rows) != len(lines):
+            raise xl.CannotRun(f"the push guard gave {len(rows)} verdicts for {len(lines)} lines")
+        verdicts = []
+        for n, row in enumerate(rows, 1):
+            m = GUARD_VERDICT_RE.fullmatch(row)
+            if not m or int(m[2]) != n:
+                raise xl.CannotRun(f"the push guard's verdict {n} is malformed")
+            verdicts.append(m[1] == "1")
+        if (proc.returncode == 1) != any(verdicts):
+            raise xl.CannotRun("the push guard's exit code disagrees with its verdicts")
+        return verdicts
+
+    def mask(self, texts: list[str]) -> list[str]:
+        out = list(texts)
+        hit = [i for i, h in enumerate(self.hits(texts)) if h]
+        for i, masked in zip(hit, self.mask_hits([texts[i] for i in hit], 0)):
+            out[i] = masked
+        return out
+
+    def mask_hits(self, pieces: list[str], level: int) -> list[str]:
+        """Mask pieces the guard says hit, so that none of them hits any more."""
+        if not pieces:
+            return []
+        if level == len(MASK_SPLITS):
+            return [WITHHELD] * len(pieces)
+        parts = [MASK_SPLITS[level].split(p) for p in pieces]  # odd indexes are separators
+        tokens = [(i, j) for i, ps in enumerate(parts) for j in range(0, len(ps), 2) if ps[j]]
+        verdicts = self.hits([parts[i][j] for i, j in tokens])
+        hit = [t for t, v in zip(tokens, verdicts) if v]
+        for (i, j), masked in zip(hit, self.mask_hits([parts[i][j] for i, j in hit], level + 1)):
+            parts[i][j] = masked
+        joined = ["".join(ps) for ps in parts]
+        # A term across parts, or in a separator, still hits: withhold the whole piece.
+        return [WITHHELD if v else j for j, v in zip(joined, self.hits(joined))]
+
+
+class TermQueue:
+    """Strings for rule 7, judged in batches; remembers which owners hit."""
+
+    def __init__(self, terms: RegexTerms | PushGuardTerms):
+        self.terms = terms
+        self.items: list[tuple[tuple[str, str], str]] = []
+        self.size = 0
+        self.hit: set[tuple[str, str]] = set()
+
+    def put(self, owner: tuple[str, str], text: str) -> None:
+        if owner in self.hit:
+            return
+        self.items.append((owner, text))
+        self.size += len(text) + 1
+        if len(self.items) >= self.terms.batch_lines or self.size >= GUARD_BATCH_BYTES:
+            self.flush()
+
+    def flush(self) -> None:
+        if self.items:
+            verdicts = self.terms.hits([text for _, text in self.items])
+            self.hit.update(owner for (owner, _), v in zip(self.items, verdicts) if v)
+        self.items, self.size = [], 0
 
 
 def read_stamp(root: Path) -> float | None:
@@ -190,27 +362,32 @@ def walk_item(item: Path) -> tuple[list[str], list[str]]:
 
 class Lint:
     def __init__(self, root: Path, side: str, peer: str, planes: dict[str, xl.Plane],
-                 terms: list[re.Pattern], stamp: float | None, max_item: int):
+                 terms: RegexTerms | PushGuardTerms, stamp: float | None, max_item: int):
         self.root, self.side, self.peer = root, side, peer
         self.planes, self.terms, self.stamp, self.max_item = planes, terms, stamp, max_item
         self.inbound = xl.inbound(side, peer)
         self.writer = xl.HUB.upper() if self.inbound == f"to-{peer}" else peer.upper()
-        self.defects: set[tuple[int, str, str]] = set()
+        self.defects: set[tuple[int, str, str]] = set()  # unmasked; lines() masks
+        self.rule7 = TermQueue(terms)
 
     def add(self, rule: int, rel: str, what: str) -> None:
-        # Mask before the escape: `\nterm` would hide a term that follows a newline. Escape here,
-        # not in lines(), so the sort is on the printed path. Messages quote no file name, and
-        # one quotes the escapes themselves, so they are masked but not escaped.
-        path = self.mask(rel).translate(OUTPUT_ESCAPES)
-        self.defects.add((rule, path, self.mask(what)))  # messages repeat the peer name
+        self.defects.add((rule, rel, what))
 
-    def mask(self, text: str) -> str:
-        for pattern in (*self.terms, *SECRET_VALUE_RES):
-            text = pattern.sub(WITHHELD, text)
-        return text
+    def mask(self, texts: list[str]) -> list[str]:
+        out = self.terms.mask(texts)
+        for pattern in SECRET_VALUE_RES:
+            out = [pattern.sub(WITHHELD, text) for text in out]
+        return out
 
     def lines(self) -> list[str]:
-        return [f"rule {r}: {p}: {w}" for r, p, w in sorted(self.defects)]
+        # Mask before the escape: `\nterm` would hide a term that follows a newline. Sort on the
+        # printed path. Messages quote no file name, and one quotes the escapes themselves, so
+        # they are masked but not escaped. All strings are masked in one batch.
+        texts = sorted({s for _, rel, what in self.defects for s in (rel, what)})
+        masked = dict(zip(texts, self.mask(texts)))  # messages repeat the peer name
+        printed = {(r, masked[rel].translate(OUTPUT_ESCAPES), masked[what])
+                   for r, rel, what in self.defects}
+        return [f"rule {r}: {p}: {w}" for r, p, w in sorted(printed)]
 
     def run(self) -> list[str]:
         self.sweep()
@@ -233,26 +410,26 @@ class Lint:
                 if stat.S_ISREG(mode):
                     self.check_writer(rel, path)
                     self.check_content_rule7(rel, path)
+        self.rule7.flush()
+        for rel, where in self.rule7.hit:
+            self.add(7, rel, f"a listed term in the {where}")
 
     def check_name_rule7(self, rel: str, name: str) -> None:
-        if any(p.search(name) for p in self.terms):
-            self.add(7, rel, "a listed term in the name")
+        self.rule7.put((rel, "name"), name)
         if any(p.search(name) for p in SECRET_VALUE_RES) or SECRET_FILE_RE.search(name):
             self.add(7, rel, "a secret or key file by its name")
 
     def check_content_rule7(self, rel: str, path: Path) -> None:
         if not is_text(path):
             return
-        term = secret = False
+        owner, secret = (rel, "content"), False
         with open(path, "rb") as fh:
             for raw in fh:
                 line = raw.decode("utf-8", errors="replace")
-                term = term or any(p.search(line) for p in self.terms)
+                self.rule7.put(owner, line)  # the guard splits off the newline
                 secret = secret or any(p.search(line) for p in SECRET_VALUE_RES)
-                if term and secret:
+                if secret and owner in self.rule7.hit:
                     break
-        if term:
-            self.add(7, rel, "a listed term in the content")
         if secret:
             self.add(7, rel, "a secret pattern in the content")
 
@@ -438,6 +615,18 @@ class Lint:
             self.add(8, rel, "shaped as a prompt; a file from the peer is data")
 
 
+def term_source(args: argparse.Namespace) -> RegexTerms | PushGuardTerms:
+    """Exactly one term source; the term check never passes silently."""
+    if (args.terms is None) == (args.terms_via_push_guard is None):
+        raise xl.CannotRun("rule 7 needs exactly one of --terms FILE and "
+                           "--terms-via-push-guard PRE_PUSH; the term check never passes silently")
+    if args.terms is not None:
+        return RegexTerms(read_terms(args.terms))
+    terms = PushGuardTerms(args.terms_via_push_guard, args.push_guard_timeout)
+    terms.check()
+    return terms
+
+
 def main(argv: list[str]) -> int:
     try:
         args = parse_args(argv)
@@ -453,7 +642,7 @@ def main(argv: list[str]) -> int:
         if args.max_item_bytes <= 0:
             raise xl.CannotRun("--max-item-bytes must be positive")
         lint = Lint(root, args.side, xl.peer_slug(args.peer), xl.read_planes(args.planes),
-                    read_terms(args.terms), read_stamp(root), args.max_item_bytes)
+                    term_source(args), read_stamp(root), args.max_item_bytes)
         lines = lint.run()
     except xl.CannotRun as e:
         print(f"{PROG}: {e}", file=sys.stderr)
