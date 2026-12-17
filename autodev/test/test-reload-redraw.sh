@@ -212,7 +212,8 @@ script screen:redrawn
 cycle
 assert_contains "the first send was refused as a redraw" "$(LOG)" "RELOAD refused as a redraw (why=changed)"
 assert_eq "no reload was typed past the deadline" "$(reload_typed)" 0
-assert_contains "no try started" "$(LOG)" "RELOAD redraw retry gave up after 0 tries"
+assert_contains "no try started, and the stop names the deadline" "$(LOG)" \
+  "RELOAD redraw retry gave up at the deadline after 0 tries"
 assert_contains "the reload is left for the sweep" "$(LOG)" "(redraw retry exhausted)): send guard refused why=changed"
 assert_eq "the marker keeps the reload" "$(cat "$STATE/$SID.reload-pending" 2>/dev/null)" "$(reload_line)"
 deadline_unset
@@ -230,6 +231,8 @@ assert_eq "no reload was typed past the deadline" "$(reload_typed)" 0
 assert_contains "the try started" "$(LOG)" \
   "RELOAD redraw try 1/6: pane settled, but a send now would land past the 6s deadline — not sending"
 assert_not_contains "it never reached the send" "$(LOG)" "pane settled, sending"
+assert_contains "the gave-up line names the deadline" "$(LOG)" \
+  "RELOAD redraw retry gave up at the deadline after 1 tries"
 assert_eq "the marker keeps the reload" "$(cat "$STATE/$SID.reload-pending" 2>/dev/null)" "$(reload_line)"
 deadline_unset
 sandbox_rm
@@ -243,6 +246,54 @@ assert_eq "the reload was typed once" "$(reload_typed)" 1
 assert_contains "it landed in-cycle" "$(LOG)" "RELOAD sent in-cycle after 1 redraw tries"
 lag=$(( $(last_run_at) - $(refused_at) ))
 assert_true "its keys landed within 8 s of the refusal (${lag}s)" "[ $lag -le 8 ]"
+assert_no_file "no reload-pending marker is left" "$STATE/$SID.reload-pending"
+deadline_unset
+sandbox_rm
+
+# --- the guard refuses past the deadline, just before the keys (r2) ----------
+# The checks above budget only the sleeps. Here each screen read takes 1 s, so
+# the guard's own reads carry a send that passed them past the deadline (span
+# 8 s, quiet wait 2 s: the keys used to land 2 s late). The guard takes the
+# deadline and refuses after its quiet wait. refused_at is the watcher's own
+# log stamp of the first refusal, taken just after it set the deadline.
+log_epoch() { # $1 = text in the log line; prints the line's stamp as epoch seconds
+  local d t
+  read -r d t _ < <(LOG | grep -F -m 1 "$1")
+  date -d "${d//./-} ${t//./:}" +%s
+}
+slow_case() { # $1 = span
+  setup
+  deadline_env "$1" 0 0 2
+  script slow:redrawn
+  # shellcheck disable=SC2016  # $H is text in the stub, not this shell's
+  sed -i 's/echo 2 > "$H\/read-delay"/echo 1 > "$H\/read-delay"/' "$SB/fake-sleep"
+  cycle
+  refused=$(log_epoch "RELOAD refused as a redraw")
+}
+echo "== a slow guard past the deadline sends nothing (span 8, reads 1 s) =="
+slow_case 8
+lag=$(( $(last_run_at) - refused ))
+assert_true "no keys landed past the 8 s span (last keys $lag s from the refusal)" "[ $lag -le 8 ]"
+assert_eq "no reload was typed" "$(reload_typed)" 0
+assert_contains "the guard named the deadline" "$(LOG)" \
+  "mux: refused: pane w1:p7G deadline passed during the send guard; not sending"
+assert_contains "the retry logged its own line" "$(LOG)" \
+  "RELOAD redraw try 1/6: deadline passed during the send guard; not sending"
+assert_contains "the gave-up line names the deadline" "$(LOG)" \
+  "RELOAD redraw retry gave up at the deadline after 1 tries"
+assert_contains "the reload is left for the sweep, as a redraw" "$(LOG)" \
+  "(redraw retry exhausted)): send guard refused why=changed"
+assert_eq "the marker keeps the reload" "$(cat "$STATE/$SID.reload-pending" 2>/dev/null)" "$(reload_line)"
+deadline_unset
+sandbox_rm
+
+echo "== a slow guard still in time sends (span 12, reads 1 s) =="
+slow_case 12
+lag=$(( $(last_run_at) - refused ))
+assert_eq "the reload was typed once" "$(reload_typed)" 1
+assert_contains "it landed in-cycle" "$(LOG)" "RELOAD sent in-cycle after 1 redraw tries"
+assert_true "its keys landed within the 12 s span ($lag s)" "[ $lag -le 12 ]"
+assert_not_contains "the guard did not refuse on the deadline" "$(LOG)" "deadline passed during the send guard"
 assert_no_file "no reload-pending marker is left" "$STATE/$SID.reload-pending"
 deadline_unset
 sandbox_rm
@@ -344,6 +395,72 @@ touch -d "@$(( $(date +%s) + 2 ))" "$STATE/$SID.idle"
 sweep
 wait_log "RELOAD retry sent"
 assert_eq "the reload was typed" "$(reload_typed)" 1
+sandbox_rm
+
+# --- a turn that ended before the proof record does not retire it (r2) -------
+# The hook stamps .compacted, then writes .compact-handoff; the watcher can save
+# the marker between the two writes. A turn that ended in that gap (its .idle
+# newer than the marker, older than the record) never got the handoff.
+echo "== a turn that ended before the hook's proof record keeps the marker =="
+# shellcheck disable=SC1091  # the lib under test, sourced by its runtime path
+RLIB() { ( . "$SKILL_DIR/bin/request-lib.sh"; "$@" ); }
+retire() { # $1 = state dir, [$2 = sid]; prints the reason, or KEPT
+  RLIB reload_marker_retire_reason "$1" "$1/handoffs" "${2:-$SID}" "$1/${2:-$SID}.reload-pending" || echo KEPT
+}
+timeline() { # $1 = state dir, $2 = idle epoch, [$3 = sid]; comp 1000, marker 1000.5, record 1001
+  local d=$1 sid=${3:-$SID} hf="$1/handoffs/h.md" f
+  mkdir -p "$d/handoffs"; : > "$hf"
+  for f in reload-pending compacted compact-handoff idle; do rm -f "$d/$sid.$f"; done
+  RLIB reload_line_for "$hf" > "$d/$sid.reload-pending"; printf '\n' >> "$d/$sid.reload-pending"
+  : > "$d/$sid.compacted"; touch -d '@1000' "$d/$sid.compacted"
+  touch -d '@1000.5' "$d/$sid.reload-pending"
+  printf '%s\n' "$hf" > "$d/$sid.compact-handoff"; touch -d '@1001' "$d/$sid.compact-handoff"
+  : > "$d/$sid.idle"; touch -d "@$2" "$d/$sid.idle"
+}
+sandbox_new
+T="$SB/race"
+timeline "$T" 1000.8
+assert_eq "idle 1000.8 (after the marker, before the record): kept" "$(retire "$T")" KEPT
+timeline "$T" 1002
+assert_eq "control: idle after the record retires it" "$(retire "$T")" completed-turn
+# The same order across the path forms the state dir and its files can take.
+T="$SB/a dir with 'quotes' and \"dq\""
+timeline "$T" 1000.8
+assert_eq "spaces/quotes: idle before the record kept" "$(retire "$T")" KEPT
+timeline "$T" 1002
+assert_eq "spaces/quotes: idle after the record retires" "$(retire "$T")" completed-turn
+T="$SB/race"
+# Each form is checked against a timeline that retires without it (the control).
+timeline "$T" 1002; rm -f "$T/$SID.compact-handoff"; ln -s "$SB/nowhere" "$T/$SID.compact-handoff"
+assert_eq "dangling-symlink record: kept" "$(retire "$T")" KEPT
+rm -f "$T/$SID.compact-handoff"; ln -s "$T/$SID.compact-handoff" "$T/$SID.compact-handoff"
+assert_eq "symlink-loop record: kept" "$(retire "$T")" KEPT
+rm -f "$T/$SID.compact-handoff"; mkdir -p "$SB/rdir"; ln -s "$SB/rdir" "$T/$SID.compact-handoff"
+assert_eq "symlink-to-directory record: kept" "$(retire "$T")" KEPT
+timeline "$T" 1002; rm -f "$T/$SID.idle"; ln -s "$SB/nowhere" "$T/$SID.idle"
+assert_eq "dangling-symlink idle: kept" "$(retire "$T")" KEPT
+rm -f "$T/$SID.idle"; mkdir -p "$SB/idir"; touch -d '@1002' "$SB/idir"; ln -s "$SB/idir" "$T/$SID.idle"
+assert_eq "symlink-to-directory idle: kept" "$(retire "$T")" KEPT
+timeline "$T" 1002
+# shellcheck disable=SC2088  # the ~ must stay unexpanded: that is the input form
+assert_eq "unexpanded ~ state dir: nothing found, kept" "$(retire '~/no-such-autodev-state')" KEPT
+( cd "$SB" && timeline race-rel 1000.8 && retire race-rel ) > "$SB/rel.out"
+assert_eq "relative state dir: idle before the record kept" "$(cat "$SB/rel.out")" KEPT
+( cd "$SB" && timeline race-rel 1002 && retire race-rel ) > "$SB/rel.out"
+assert_eq "relative state dir: idle after the record retires" "$(cat "$SB/rel.out")" completed-turn
+timeline "$SB/locked/state" 1002
+chmod 000 "$SB/locked"
+if [ -r "$SB/locked" ]; then
+  _pass "unreadable parent: skipped (running as a user that reads mode 000)"
+else
+  assert_eq "unreadable parent: kept" "$(retire "$SB/locked/state")" KEPT
+fi
+chmod 755 "$SB/locked"
+T="$SB/glob"
+timeline "$T" 1000.8 'nomatch-*'
+assert_eq "glob sid, idle before the record: kept" "$(retire "$T" 'nomatch-*')" KEPT
+timeline "$T" 1002 'nomatch-*'
+assert_eq "glob sid, idle after the record: retires" "$(retire "$T" 'nomatch-*')" completed-turn
 sandbox_rm
 
 # --- the reader and the hook against path forms ------------------------------

@@ -100,8 +100,9 @@ reload_handoff_delivered() { # $1 = state, $2 = sid, $3 = marker
 }
 
 # A refused post-compaction reload is obsolete once its session has filed or
-# written a newer handoff, or has completed a turn that the compaction's own
-# SessionStart hook gave this handoff (reload_handoff_delivered). A completed
+# written a newer handoff, or has completed a turn, after the hook's proof
+# record, that the compaction's own SessionStart hook gave this handoff
+# (reload_handoff_delivered). A completed
 # turn without that proof does not retire it: the turn may have been a lane
 # message the session answered without ever reading the handoff. Shared by the
 # watcher and the sweeper so they agree on when a durable retry is superseded.
@@ -115,7 +116,12 @@ reload_marker_retire_reason() { # $1 = state, $2 = handoffs, $3 = sid, $4 = mark
     printf 'new-handoff\n'
     return 0
   fi
+  # The turn must also have ended after the proof record: the hook writes
+  # .compacted, then .compact-handoff, and the watcher can save the marker
+  # between the two, so an .idle newer than the marker can still predate the
+  # record, from a turn that ended before the handoff was delivered.
   if [ -f "$state/$sid.idle" ] && [ "$state/$sid.idle" -nt "$marker" ] &&
+     [ "$state/$sid.idle" -nt "$state/$sid.compact-handoff" ] &&
      reload_handoff_delivered "$state" "$sid" "$marker"; then
     printf 'completed-turn\n'
     return 0

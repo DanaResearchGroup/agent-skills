@@ -109,8 +109,10 @@ COMPACT_POLL=${AUTODEV_COMPACT_POLL:-0.2}
 # whose quiet wait (RELOAD_SEND_WAIT: MUX_QUIET_S, plus the 1 s staged-text
 # settle that only tmux spends) comes before the keys. So a try starts only
 # when GAP + SETTLE_GAP + SEND_WAIT still fit before the deadline, and sends
-# only when SEND_WAIT still does. Past the limit the reload is left to the
-# sweep, as before. These knobs feed shell arithmetic, where a bad value
+# only when SEND_WAIT still does. Those estimates count only the sleeps, so the
+# guard also takes the deadline (MUX_SEND_DEADLINE) and refuses after its
+# quiet wait, just before the keys, once it has passed. Past the limit the
+# reload is left to the sweep, as before. These knobs feed shell arithmetic, where a bad value
 # aborts the whole watcher mid-cycle, so each is read as whole seconds: a
 # decimal is cut to its integer part, anything else takes the default.
 _whole(){ # $1 = value, $2 = default
@@ -851,7 +853,9 @@ send(){ # send one literal line + Enter to the registered pane (via herdr/tmux)
     if [ "$rc" = "${MUX_REFUSED:-3}" ]; then
       # The caller retries a redraw itself (send_reload); any other refusal,
       # and a redraw outside that caller, defers as before.
-      [ "${send_redraw_ok:-0}" = 1 ] && refused_as_redraw && return 3
+      # A retry stopped by its own deadline (MUX_SEND_DEADLINE) returns to it too.
+      [ "${send_redraw_ok:-0}" = 1 ] &&
+        { refused_as_redraw || [ "${MUX_REFUSAL_REASON:-}" = deadline ]; } && return 3
       defer_awaiting "refused [$text]"
     fi
     [ "$rc" = 0 ] || abort_cycle "send failed for [$text]"
@@ -1186,7 +1190,7 @@ fi
 # in during the wait. Any other refusal, or a redraw that outlasts the limit,
 # defers to the sweep with the marker kept, exactly as a first refusal did.
 send_reload(){
-  local tries=0 deadline retired first_why
+  local tries=0 deadline retired first_why at_deadline=0 used
   send_redraw_ok=0
   [ "$DRY" = 0 ] && [ $(( $(date +%s) - ${compacted_at:-0} )) -le "$RELOAD_REDRAW_WINDOW" ] &&
     send_redraw_ok=1
@@ -1197,8 +1201,11 @@ send_reload(){
   # A try starts only if its gap, the settle reads and the guard's quiet wait
   # all fit before the deadline; the bound is checked again just before the
   # send, since the reads can run long.
-  while [ "$tries" -lt "$RELOAD_REDRAW_TRIES" ] &&
-    [ $(( $(date +%s) + RELOAD_REDRAW_GAP + RELOAD_SETTLE_GAP + RELOAD_SEND_WAIT )) -le "$deadline" ]; do
+  while [ "$tries" -lt "$RELOAD_REDRAW_TRIES" ]; do
+    if [ $(( $(date +%s) + RELOAD_REDRAW_GAP + RELOAD_SETTLE_GAP + RELOAD_SEND_WAIT )) -gt "$deadline" ]; then
+      at_deadline=1
+      break
+    fi
     sleep "$RELOAD_REDRAW_GAP"
     tries=$(( tries + 1 ))
     if ! pane_settled; then
@@ -1223,17 +1230,36 @@ send_reload(){
     esac
     if [ $(( $(date +%s) + RELOAD_SEND_WAIT )) -gt "$deadline" ]; then
       log "RELOAD redraw try $tries/$RELOAD_REDRAW_TRIES: pane settled, but a send now would land past the ${RELOAD_REDRAW_SPAN}s deadline — not sending"
+      at_deadline=1
       break
     fi
     log "RELOAD redraw try $tries/$RELOAD_REDRAW_TRIES: pane settled, sending"
-    if send "$pending_reload_line"; then
+    # The estimate above counts only the sleeps; the guard's reads can run
+    # past it, so the guard itself refuses once the deadline has passed, just
+    # before the keys (MUX_SEND_DEADLINE).
+    if MUX_SEND_DEADLINE=$deadline send "$pending_reload_line"; then
       send_redraw_ok=0
       log "RELOAD sent in-cycle after $tries redraw tries"
       return 0
     fi
+    if [ "${MUX_REFUSAL_REASON:-}" = deadline ]; then
+      log "RELOAD redraw try $tries/$RELOAD_REDRAW_TRIES: deadline passed during the send guard; not sending"
+      at_deadline=1
+      break
+    fi
   done
   send_redraw_ok=0
-  log "RELOAD redraw retry gave up after $tries tries ($(( $(date +%s) - (deadline - RELOAD_REDRAW_SPAN) ))s of ${RELOAD_REDRAW_SPAN}s used)"
+  used=$(( $(date +%s) - (deadline - RELOAD_REDRAW_SPAN) ))
+  if [ "$at_deadline" = 1 ]; then
+    log "RELOAD redraw retry gave up at the deadline after $tries tries (${used}s of ${RELOAD_REDRAW_SPAN}s used)"
+  else
+    log "RELOAD redraw retry gave up after $tries tries (${used}s of ${RELOAD_REDRAW_SPAN}s used)"
+  fi
+  # The reload is still owed for the redraw that refused it; a deadline stop
+  # is no new reason, so the deferral names that redraw as the other stops do.
+  if [ "${MUX_REFUSAL_REASON:-}" = deadline ]; then
+    MUX_REFUSAL_REASON=composer-busy MUX_COMPOSER_WHY=$first_why MUX_COMPOSER_CLASS=""
+  fi
   defer_awaiting "refused [$pending_reload_line] (redraw retry exhausted)"
 }
 
