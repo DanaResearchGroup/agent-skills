@@ -10,9 +10,10 @@ Rule 7 judges terms with one of two term sources: `--terms FILE`, a term list of
 `--terms-via-push-guard PRE_PUSH`, which asks the push guard's match mode
 (`pre-push --match-lines always -`) and holds no term at all.
 
-A peer holds no term list, so on a peer `--terms-on-hub` skips rule 7 and prints
-`rule 7: deferred to the hub (--terms-on-hub)`; the hub runs rule 7 over every file it pulls
-(`exchange-pull-check`). It is refused on HL, by `--side` or by what factory-machine answers.
+A peer holds no term list, so on a peer `--terms-on-hub` runs rule 7's secret checks only and
+prints `rule 7: term check deferred to the hub (--terms-on-hub); secret checks ran`; the hub runs
+the term check over every file it pulls (`exchange-pull-check`). It is refused on HL, by `--side`
+or by what factory-machine answers.
 """
 
 from __future__ import annotations
@@ -35,7 +36,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import exchangelib as xl  # noqa: E402
 
 PROG = "exchange-lint"
-DEFERRED = "rule 7: deferred to the hub (--terms-on-hub)"
+DEFERRED = "rule 7: term check deferred to the hub (--terms-on-hub); secret checks ran"
 # `--terms-on-hub` asks which machine this is of factory-machine, beside this skill in the skills
 # checkout (~/.claude/skills/factory-machine/bin/factory-machine), as the template is found.
 FACTORY_MACHINE = Path(__file__).resolve().parents[2] / "factory-machine/bin/factory-machine"
@@ -135,7 +136,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--terms-via-push-guard", metavar="PRE_PUSH",
                     help="judge rule 7 with this push guard's match mode instead of --terms")
     ap.add_argument("--terms-on-hub", action="store_true",
-                    help="peer only: skip rule 7; the hub runs it over every file it pulls")
+                    help="peer only: run rule 7's secret checks; the hub runs its term check "
+                         "over every file it pulls")
     ap.add_argument("--push-guard-timeout", type=float, default=DEFAULT_GUARD_TIMEOUT,
                     help=f"seconds per push guard call (default {DEFAULT_GUARD_TIMEOUT})")
     ap.add_argument("--max-item-bytes", type=int, default=DEFAULT_MAX_ITEM_BYTES,
@@ -195,6 +197,14 @@ class RegexTerms:
                 text = pattern.sub(WITHHELD, text)
             out.append(text)
         return out
+
+
+class HubTerms(RegexTerms):
+    """`--terms-on-hub` on a peer: no term, so the term check finds nothing here and the hub runs
+    it after the pull. The secret checks of rule 7 need no term and run as with `--terms`."""
+
+    def __init__(self):
+        super().__init__([])
 
 
 class PushGuardTerms:
@@ -518,20 +528,19 @@ def walk_item(item: Path) -> tuple[list[str], list[str]]:
 
 class Lint:
     def __init__(self, root: Path, side: str, peer: str, planes: dict[str, xl.Plane],
-                 terms: RegexTerms | PushGuardTerms | None, stamp: float | None,
-                 max_item: int):
+                 terms: RegexTerms | PushGuardTerms, stamp: float | None, max_item: int):
         self.root, self.side, self.peer = root, side, peer
         self.planes, self.terms, self.stamp, self.max_item = planes, terms, stamp, max_item
         self.inbound = xl.inbound(side, peer)
         self.writer = xl.HUB.upper() if self.inbound == f"to-{peer}" else peer.upper()
         self.defects: set[tuple[int, str, str]] = set()  # unmasked; lines() masks
-        self.rule7 = TermQueue(terms) if terms is not None else None  # None: on the hub
+        self.rule7 = TermQueue(terms)
 
     def add(self, rule: int, rel: str, what: str) -> None:
         self.defects.add((rule, rel, what))
 
     def mask(self, texts: list[str]) -> list[str]:
-        out = self.terms.mask(texts) if self.terms is not None else list(texts)
+        out = self.terms.mask(texts)
         for pattern in SECRET_VALUE_RES:
             out = [pattern.sub(WITHHELD, text) for text in out]
         return out
@@ -563,14 +572,10 @@ class Lint:
                 if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
                     self.add(1, rel, "not a plain file or folder (a link, device or pipe)")
                     continue
-                if self.rule7 is not None:
-                    self.check_name_rule7(rel, name)
+                self.check_name_rule7(rel, name)
                 if stat.S_ISREG(mode):
                     self.check_writer(rel, path)
-                    if self.rule7 is not None:
-                        self.check_content_rule7(rel, path)
-        if self.rule7 is None:
-            return
+                    self.check_content_rule7(rel, path)
         self.rule7.flush()
         for rel, where in self.rule7.hit:
             self.add(7, rel, f"a listed term in the {where}")
@@ -792,8 +797,8 @@ def factory_machine() -> str:
     return answer[0]
 
 
-def term_source(args: argparse.Namespace) -> RegexTerms | PushGuardTerms | None:
-    """Exactly one term source, or None for `--terms-on-hub` on a peer; never a silent pass."""
+def term_source(args: argparse.Namespace) -> RegexTerms | PushGuardTerms:
+    """Exactly one term source, or HubTerms for `--terms-on-hub` on a peer; never a silent pass."""
     if args.terms_on_hub:
         if args.side == "hl":
             raise xl.CannotRun("--terms-on-hub runs on a peer only, never with --side hl")
@@ -802,7 +807,7 @@ def term_source(args: argparse.Namespace) -> RegexTerms | PushGuardTerms | None:
                                "--terms-via-push-guard)")
         if factory_machine().upper() == xl.HUB.upper():
             raise xl.CannotRun("--terms-on-hub: factory-machine says this machine is HL")
-        return None
+        return HubTerms()
     if (args.terms is None) == (args.terms_via_push_guard is None):
         raise xl.CannotRun("rule 7 needs exactly one of --terms FILE and "
                            "--terms-via-push-guard PRE_PUSH; the term check never passes silently")

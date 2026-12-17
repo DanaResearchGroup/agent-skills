@@ -78,7 +78,7 @@ def lint_module():
 XL = lint_module()
 
 DEFECT_LINE = re.compile(r"^rule [1-8]: \S.*: \S.*$")
-DEFERRED = "rule 7: deferred to the hub (--terms-on-hub)"
+DEFERRED = "rule 7: term check deferred to the hub (--terms-on-hub); secret checks ran"
 
 
 def listing(root: Path) -> list[str]:
@@ -1194,7 +1194,8 @@ def copy_skill(skills: Path) -> Path:
 
 
 class TestTermsOnHub(Base):
-    """`--terms-on-hub`: a peer skips rule 7 and leaves it to the hub's pull check.
+    """`--terms-on-hub`: a peer runs the secret checks of rule 7 and leaves its term
+    check to the hub's pull check.
 
     The lint asks factory-machine, found beside the exchange skill, which machine this is. Each
     test runs a copy of the skill in a scratch skills folder, with a fake factory-machine or none.
@@ -1255,6 +1256,27 @@ class TestTermsOnHub(Base):
         self.assertEqual(self.init().returncode, 0)
         r = self.hub_lint()
         self.assertEqual((r.returncode, r.stdout), (0, DEFERRED + "\n"), r.stderr)
+
+    def test_secret_in_content_is_still_caught_on_the_peer(self):
+        # The secret shapes need no term list, so only the term half of rule 7 is deferred.
+        self.build_clean()
+        key = "AKIA" + "QX7Z" * 4  # built at run time so no literal key sits in the repo
+        self.write("to-hl/gates/alpha/2026.11.25 b Other Question.md", f"key={key}\n")
+        r = self.hub_lint()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.splitlines(), [
+            DEFERRED,
+            "rule 7: to-hl/gates/alpha/2026.11.25 b Other Question.md: "
+            "a secret pattern in the content"])
+        self.assertNotIn(key, r.stdout + r.stderr)
+
+    def test_key_file_by_name_is_still_caught_on_the_peer(self):
+        self.build_clean()
+        self.write("archive/2026-10/deploy.pem", "not a real key\n")
+        r = self.hub_lint()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.splitlines(), [
+            DEFERRED, "rule 7: archive/2026-10/deploy.pem: a secret or key file by its name"])
 
     def test_side_hl_is_refused(self):
         self.build_clean()

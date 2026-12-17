@@ -41,9 +41,9 @@ Exit 0 written, 2 could not run.
 
 - Rule 7 needs exactly one term source: `--terms FILE` or `--terms-via-push-guard PRE_PUSH`
   (next section). With neither or both, the lint refuses to run, so the term check never passes
-  silently. The one exception is a peer, which leaves rule 7 to the hub with `--terms-on-hub`
-  (§ Rule 7 on a peer). It never prints a term: a path that holds a term or a secret value prints with that
-  part as `[withheld]`.
+  silently. The one exception is a peer, which leaves the term check of rule 7 to the hub with
+  `--terms-on-hub` (§ Rule 7 on a peer). It never prints a term: a path that holds a term or a
+  secret value prints with that part as `[withheld]`.
 - `--terms FILE`: one term per line, matched as a whole word in any case; a line `re:<regex>` is
   a regex. `#` starts a comment.
 - `--max-item-bytes N` sets the rule 6 limit (default 1 GB, 10^9 bytes). A data item counts as
@@ -90,18 +90,26 @@ expanded and a relative path is from the working folder; a bare name is not look
 
 ## Rule 7 on a peer
 
-A peer holds no term list, and no copy of it may exist there. So on a peer, rule 7 runs on HL,
-and a tool on the peer that lints before it writes uses `--terms-on-hub`:
+A peer holds no term list, and no copy of it may exist there. So on a peer, the term check of
+rule 7 runs on HL, and a tool on the peer that lints before it writes uses `--terms-on-hub`:
 
 ```bash
 ~/.claude/skills/exchange/bin/exchange-lint ~/exchange/hl --side peer --peer lmf --terms-on-hub
 ```
 
-- Rule 7 is skipped: no term check, and no secret-shape check either. Every other rule runs as
-  before, and the exit codes are the same.
-- Every run that gets to check the tree prints `rule 7: deferred to the hub (--terms-on-hub)` to
-  stdout as its first line, also on a clean tree, which still exits 0. The line has no second
-  `: `, so it does not parse as a defect line.
+- Rule 7 has two halves, and they run in different places:
+
+  | Half of rule 7 | Needs a term list | Runs |
+  |---|---|---|
+  | term check: a listed term in a name or text | yes | on HL, in the hub check after the pull |
+  | secret checks: a secret value in a name or a text file, a key file by its name | no | on the peer, as with `--terms` |
+
+  A secret hit on the peer is a `rule 7:` defect line and exits 1, as on HL. Every other rule
+  runs as before, and the exit codes are the same.
+- Every run that gets to check the tree prints
+  `rule 7: term check deferred to the hub (--terms-on-hub); secret checks ran` to stdout as its
+  first line, also on a clean tree, which still exits 0. The line has no second `: `, so it
+  does not parse as a defect line.
 - Refused, exit 2 with one line, in three cases: with `--side hl`; with a term source
   (`--terms` or `--terms-via-push-guard`); and when this machine is not known to be a peer. The
   lint asks `factory-machine get MACHINE`, found beside this skill in the skills checkout
