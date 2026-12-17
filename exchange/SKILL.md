@@ -146,14 +146,19 @@ name, whatever the exit:
 
 Only a scan that finished cleanly lets anything in: exit 0 with no output, or exit 1 with one
 or more defect lines, each line parsed, and nothing on stderr. Any other exit, a signal, a line
-that is not a defect line, text on stderr, or a tree that changed while the lint ran refuses
-the whole pull with exit 2. So a lint that crashes after printing some lines lets nothing in.
+that is not a defect line, output that does not end in a newline, text on stderr, or a tree
+that changed while the lint ran refuses the whole pull with exit 2. So a lint that crashes after
+printing some lines lets nothing in. The lint's output is read as UTF-8 and split into lines on
+`\n` only, so a name that holds another line break (U+2028, for example) stays in one line.
 
 A defect line rejects the path it names and everything below it, at any depth, compared without
 case or trailing slashes. So a term in a data item's folder name holds back every file in the
 item, though the lint names the folder only. `[withheld]` in a line stands for any text, so a
 masked path rejects every path it can stand for. A line that names no path in the tree (a file
-missing from its manifest) rejects the nearest folder above it that exists. A link is never
+missing from its manifest) rejects the folder that surely holds it: the nearest one that exists,
+by exact name, among the folders before the first `[withheld]`. A masked path outside rule 7
+rejects that folder too, since it may name nothing; rule 7's lines always name what exists.
+When no folder surely holds the path, the whole pull is refused with exit 2. A link is never
 taken in. No pull tool exists in the skills repo yet. When one is written, it runs this check
 after each pull and takes in only what the `take in:` lines name.
 

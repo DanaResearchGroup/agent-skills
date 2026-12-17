@@ -1465,7 +1465,7 @@ class TestPullCheckIntake(Base):
             env["FAKE_LINT_TOUCH"] = touch
         return subprocess.run([sys.executable, str(self.pull_check_copy), str(self.tree),
                                "--terms", str(self.terms)],
-                              capture_output=True, text=True, env=env)
+                              capture_output=True, text=True, env=env, timeout=10)
 
     @staticmethod
     def taken(r) -> list[str]:
@@ -1560,6 +1560,126 @@ class TestPullCheckIntake(Base):
         (self.tree / "to-hl/link.txt").symlink_to(self.tree / "to-hl/e.txt")
         (self.tree / "to-hl/linked").symlink_to(self.tree / "to-hl/a", target_is_directory=True)
         self.assertEqual(self.taken(self.check()), sorted(self.FILES))
+
+    # Review round 2, claim 1: no pattern built from a pulled name backtracks without bound.
+
+    def test_many_withheld_markers_in_a_long_name_finish_fast(self):
+        # A 5000-character defect path that alternates `a` with the marker and ends in `b`, and
+        # a 3000-character path of `a`s in the tree (a path on disk stays under PATH_MAX, 4096):
+        # a backtracking `a.+a.+...b` tries every split of the `a`s.
+        self.write("to-hl/" + "/".join(["a" * 199] * 15) + "/f.txt")
+        found = "to-hl/" + "a[withheld]" * 455 + "b"
+        self.assertGreater(len(found), 5000)
+        start = time.monotonic()
+        try:
+            r = self.check(f"rule 7: {found}: a listed term in the name\n", code=1)
+        except subprocess.TimeoutExpired:
+            self.fail("the pull check did not finish")
+        elapsed = time.monotonic() - start
+        self.assertLess(elapsed, 1.0)
+        # It names nothing; `to-hl` is the deepest folder before the first marker.
+        self.assertEqual((r.returncode, self.taken(r)), (1, []), r.stderr)
+
+    # Claim 2: a defect path that names nothing rejects the folder that surely holds it.
+
+    def test_missing_path_whose_parent_is_missing_rejects_the_nearest_present_folder(self):
+        r = self.check("rule 5: to-hl/a/x/y/gone.txt: in the manifest but missing\n", code=1)
+        self.assertEqual(self.taken(r), ["to-hl/e.txt"])
+
+    def test_missing_path_below_a_withheld_part_rejects_the_folder_before_it(self):
+        # `to-hl/data/[withheld]/q` must not settle on an unrelated `.../q` elsewhere, nor on a
+        # folder whose own name is `[withheld]`: the real holder is some folder under
+        # `to-hl/data`, which only the unmasked part names.
+        self.write("to-hl/data/p/f.txt")
+        self.write("to-hl/data/r/s/q/g.txt")
+        self.write("to-hl/data/[withheld]/q/h.txt")
+        r = self.check("rule 5: to-hl/data/[withheld]/q/gone.txt: in the manifest but missing\n",
+                       code=1)
+        self.assertEqual(self.taken(r), sorted(self.FILES))
+
+    def test_missing_withheld_path_that_looks_like_another_file_rejects_its_folder(self):
+        # The manifest lists a name with a term in it, and that file is missing. The masked path
+        # also fits `other.csv`, but a missing file's folder is what the defect rejects.
+        self.write("to-hl/data/p/item/other.csv")
+        self.write("to-hl/data/p/item/readme.md")
+        r = self.check("rule 5: to-hl/data/p/item/[withheld].csv: in the manifest but missing\n",
+                       code=1)
+        self.assertEqual(self.taken(r), sorted(self.FILES))
+
+    def test_withheld_path_outside_rule_7_also_rejects_the_folder_before_it(self):
+        # The marker fits `to-hl/a/b/c.txt` only; `to-hl/a` is the folder before it.
+        r = self.check("rule 4: to-hl/a/[withheld]/c.txt: bad name\n", code=1)
+        self.assertEqual(self.taken(r), ["to-hl/e.txt"])
+
+    def test_missing_path_does_not_settle_on_a_folder_differing_by_case(self):
+        # `to-hl/A/b` is not `to-hl/a/b`, so the nearest folder that exists is `to-hl`.
+        r = self.check("rule 5: to-hl/A/b/gone.txt: in the manifest but missing\n", code=1)
+        self.assertEqual((r.returncode, self.taken(r)), (1, []), r.stderr)
+
+    def test_missing_path_below_a_file_rejects_the_folder_above_the_file(self):
+        # A file holds nothing: `to-hl/e.txt/x` is held by `to-hl`, not by `to-hl/e.txt`.
+        r = self.check("rule 5: to-hl/e.txt/x: in the manifest but missing\n", code=1)
+        self.assertEqual((r.returncode, self.taken(r)), (1, []), r.stderr)
+
+    def test_dot_dot_in_a_missing_path_is_applied_before_the_walk(self):
+        # `to-hl/a/../x/gone.txt` is `to-hl/x/gone.txt`, held by `to-hl`, not by `to-hl/a`.
+        r = self.check("rule 5: to-hl/a/../x/gone.txt: in the manifest but missing\n", code=1)
+        self.assertEqual((r.returncode, self.taken(r)), (1, []), r.stderr)
+
+    def test_missing_path_with_no_folder_that_holds_it_refuses_the_pull(self):
+        for line in ("rule 1: AGENTS.md: missing; run exchange-init to write it",
+                     "rule 5: [withheld]/gone.txt: in the manifest but missing",
+                     "rule 5: gone/x.txt: in the manifest but missing",
+                     "rule 5: to-hl/../../x.txt: in the manifest but missing",
+                     "rule 5: to-hl/[withheld]/../a/gone.txt: in the manifest but missing"):
+            with self.subTest(line=line):
+                self.assertRefused(self.check(line + "\n", code=1))
+
+    # Claim 3: a defect line is split by character, only on the lint's own separators.
+
+    @staticmethod
+    def taken_exact(r) -> list[str]:
+        """`take in:` lines split on `\\n` only, so a name with U+2028 stays whole."""
+        return [line[len(TAKE_IN):] for line in r.stdout.split("\n") if line.startswith(TAKE_IN)]
+
+    def test_hebrew_folder_name_is_rejected_exactly(self):
+        self.write("to-hl/תיקייה/f.txt")
+        self.write("to-hl/תיקייה/g.txt")
+        r = self.check("rule 4: to-hl/תיקייה/f.txt: bad name\n", code=1)
+        self.assertEqual(self.taken(r), sorted([*self.FILES, "to-hl/תיקייה/g.txt"]))
+
+    def test_combining_mark_is_rejected_exactly(self):
+        # `e` and a combining acute accent, beside the one precomposed letter: two names.
+        decomposed, composed = "to-hl/cafe\u0301/f.txt", "to-hl/caf\u00e9/f.txt"
+        self.write(decomposed)
+        self.write(composed)
+        r = self.check(f"rule 4: {decomposed}: bad name\n", code=1)
+        self.assertEqual(self.taken(r), sorted([*self.FILES, composed]))
+
+    def test_folder_name_holding_colon_space_is_rejected_exactly(self):
+        self.write("to-hl/a: b/f.txt")
+        self.write("to-hl/a: b/g.txt")
+        r = self.check("rule 4: to-hl/a: b/f.txt: bad name\n", code=1)
+        self.assertEqual(self.taken(r), sorted([*self.FILES, "to-hl/a: b/g.txt"]))
+
+    def test_unicode_line_break_in_a_name_does_not_split_its_defect_line(self):
+        # The lint escapes only `\\`, `\n` and `\r`. Split on any Unicode line break, the line
+        # below reads as two defects, on `to-hl/k` and on `AGENTS.md`, and the file it names
+        # gets in.
+        for brk in ("\u2028", "\x85", "\x1c"):
+            with self.subTest(brk=repr(brk)):
+                bad = f"to-hl/k: v{brk}rule 4: AGENTS.md"
+                self.write(bad)
+                self.write("to-hl/k")
+                self.write("AGENTS.md")
+                r = self.check(f"rule 4: {bad}: bad name\n", code=1)
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertNotIn(bad, self.taken_exact(r))
+                self.assertIn("to-hl/k", self.taken_exact(r))
+                (self.tree / bad).unlink()
+
+    def test_output_not_ended_by_a_newline_is_refused(self):
+        self.assertRefused(self.check("rule 4: to-hl/e.txt: bad name", code=1))
 
 
 if __name__ == "__main__":
