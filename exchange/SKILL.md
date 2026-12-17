@@ -56,8 +56,13 @@ By ruling, no second copy of the term list may exist, and a peer holds none. So
 holds no term. Give the guard's path by this flag; the lint never guesses it. A leading `~` is
 expanded and a relative path is from the working folder; a bare name is not looked up on `PATH`.
 
-- Every name and every text line that rule 7 reads goes to the guard on stdin, in batches of
-  2000 lines or 1 MB, each distinct line once. Nothing goes as an argument.
+- Every name and every line that rule 7 reads goes to the guard on stdin, in batches of 2000
+  lines or 1 MiB of UTF-8, each distinct line once. Nothing goes as an argument.
+- In this mode rule 7 reads every regular file, text or not. A file goes as pieces: split at
+  each newline and NUL byte, and a longer run cut into pieces of at most 4096 bytes. Bytes that
+  are not UTF-8 go as U+FFFD. Each cut piece repeats the last 256 bytes of the one before, so a
+  term of up to 256 bytes that crosses a cut is still seen; a longer term can be missed there.
+  Once a file hits, the lint stops reading it. Secret shapes are still sought in text files only.
 - It fails closed: exit 2 when the guard is missing or not executable, exits other than 0 or 1,
   gives a garbled or missing verdict, a verdict count other than the line count, an exit that
   disagrees with its verdicts, or runs over `--push-guard-timeout` seconds per call (default
@@ -82,6 +87,7 @@ local to each side too: it names the side, so the lint compares it with this sid
 - Inside `archive/` it checks only rules 1 (month folders), 7 and links; a tool moves things there.
 - Files inside a data item have free names; the item folder and its manifest carry the rules.
 - Rule 2 compares file times only; a new empty folder is not a defect.
-- Rule 7 reads text files only (no NUL byte in the first 8 KB), so UTF-16 text is not scanned.
+- With `--terms`, rule 7 reads text files only (no NUL byte in the first 8 KB), so UTF-16 text
+  and a term after a NUL near the start are not scanned. The push guard mode reads every file.
 - Rule 8's shape test reads the first 8 KB: front matter with a `description:`, an opening like
   "You are a/the …" or "Your task", or the phrase "paste below this line".

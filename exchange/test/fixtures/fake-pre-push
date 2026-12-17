@@ -9,7 +9,8 @@ path, so a test can prove the lint never shows its stderr.
 FAKE_PRE_PUSH_MODE breaks it on purpose: refuse (exit 2), short (one verdict too few), garbled
 (a verdict that is not `<0|1><TAB><n>`), noeol (the last verdict without its newline), liar
 (exit 0 although a line hits), hang (sleep past any time-out). FAKE_PRE_PUSH_LOG names a file
-that gets one line per call: the call's arguments, a tab, and the count of lines it read.
+that gets one line per call: the call's arguments, a tab, the count of lines it read, a tab, and
+the count of bytes it read on stdin.
 """
 
 import hashlib
@@ -31,14 +32,15 @@ def main() -> int:
     if sys.argv[1:] != ["--match-lines", "always", "-"]:
         print("push-guard: REFUSED: usage", file=sys.stderr)
         return 2
-    data = sys.stdin.buffer.read().replace(b"\0", b"")
+    raw = sys.stdin.buffer.read()
+    data = raw.replace(b"\0", b"")
     lines = data.split(b"\n")
     if lines and lines[-1] == b"":
         lines.pop()  # bash `read` sees no line after the last newline
     log = os.environ.get("FAKE_PRE_PUSH_LOG")
     if log:
         with open(log, "a") as fh:
-            fh.write(" ".join(sys.argv[1:]) + f"\t{len(lines)}\n")
+            fh.write(" ".join(sys.argv[1:]) + f"\t{len(lines)}\t{len(raw)}\n")
     if mode == "refuse":
         print("push-guard: REFUSED: patterns file zorblax is malformed", file=sys.stderr)
         return 2

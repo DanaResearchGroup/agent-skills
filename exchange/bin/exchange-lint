@@ -24,6 +24,7 @@ import stat
 import subprocess
 import sys
 from pathlib import Path
+from typing import BinaryIO, Iterator
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import exchangelib as xl  # noqa: E402
@@ -35,7 +36,15 @@ SNIFF_BYTES = 8192
 # Rule 7 through the push guard: one call judges at most this many lines or bytes. The guard
 # spends about 1 ms per line per term, so a batch stays well inside the per-call time-out.
 GUARD_BATCH_LINES = 2000
-GUARD_BATCH_BYTES = 1 << 20
+GUARD_BATCH_BYTES = 1 << 20  # UTF-8 bytes sent, newlines included
+# Rule 7 through the push guard reads every regular file, text or not. Content goes to the guard
+# as pieces: split at each newline and NUL byte, and a longer run cut into pieces of at most
+# GUARD_PIECE_BYTES. Each cut piece repeats the last GUARD_PIECE_OVERLAP bytes of the one before,
+# so a term of up to that many bytes that crosses a cut is still whole in one piece.
+GUARD_PIECE_BYTES = 4096
+GUARD_PIECE_OVERLAP = 256
+GUARD_READ_BYTES = 1 << 16
+GUARD_PIECE_SPLIT_RE = re.compile(rb"[\n\0]")
 DEFAULT_GUARD_TIMEOUT = 300  # seconds per call
 GUARD_VERDICT_RE = re.compile(r"([01])\t([0-9]+)")
 # To mask a hit without knowing where the term sits, the guard judges ever smaller pieces: path
@@ -128,10 +137,21 @@ def read_terms(path: Path) -> list[re.Pattern]:
     return out
 
 
+def utf8_len(text: str) -> int:
+    """Bytes `text` takes on the guard's stdin."""
+    return len(text.encode("utf-8", "surrogateescape"))
+
+
 class RegexTerms:
     """Rule 7 from a term list of the lint's own (`--terms`)."""
 
     batch_lines = 1  # judged at once, so a file stops being read once it hits
+    reads_binary = False  # rule 7 reads text files only
+
+    @staticmethod
+    def content_lines(fh: BinaryIO) -> Iterator[str]:
+        for raw in fh:
+            yield raw.decode("utf-8", errors="replace")
 
     def __init__(self, patterns: list[re.Pattern]):
         self.patterns = patterns
@@ -159,6 +179,40 @@ class PushGuardTerms:
     """
 
     batch_lines = GUARD_BATCH_LINES
+    reads_binary = True  # rule 7 reads every regular file, text or not
+
+    @staticmethod
+    def content_lines(fh: BinaryIO) -> Iterator[str]:
+        """The file as pieces the guard judges as lines (see GUARD_PIECE_BYTES); none is empty.
+
+        The guard deletes NUL and splits at newlines, so both split here and never join two
+        pieces. Bytes that are not UTF-8 become U+FFFD; the guard judges every other byte.
+        """
+        run = b""
+        for block in iter(lambda: fh.read(GUARD_READ_BYTES), b""):
+            parts = GUARD_PIECE_SPLIT_RE.split(run + block)
+            run = parts.pop()  # may go on in the next block
+            for part in parts:
+                yield from PushGuardTerms.cut(part, final=True)[0]
+            pieces, run = PushGuardTerms.cut(run, final=False)
+            yield from pieces
+        yield from PushGuardTerms.cut(run, final=True)[0]
+
+    @staticmethod
+    def cut(run: bytes, final: bool) -> tuple[list[str], bytes]:
+        """Pieces cut off the front of a run, and the rest; a run's last piece waits for its end.
+
+        Pieces start GUARD_PIECE_BYTES - GUARD_PIECE_OVERLAP bytes apart, wherever the run is cut
+        between reads.
+        """
+        out = []
+        while len(run) > GUARD_PIECE_BYTES:
+            out.append(run[:GUARD_PIECE_BYTES].decode("utf-8", errors="replace"))
+            run = run[GUARD_PIECE_BYTES - GUARD_PIECE_OVERLAP:]
+        if final and run:
+            out.append(run.decode("utf-8", errors="replace"))
+            run = b""
+        return out, run
 
     def __init__(self, path: str, timeout: float):
         # Absolute, so a bare name is never looked up on PATH.
@@ -189,8 +243,8 @@ class PushGuardTerms:
         while start < len(lines):
             end, size = start, 0
             while end < len(lines) and end - start < GUARD_BATCH_LINES and (
-                    end == start or size + len(lines[end]) < GUARD_BATCH_BYTES):
-                size += len(lines[end]) + 1
+                    end == start or size + utf8_len(lines[end]) < GUARD_BATCH_BYTES):
+                size += utf8_len(lines[end]) + 1
                 end += 1
             for k, hit in enumerate(self.call(lines[start:end]), start):
                 if hit:
@@ -271,7 +325,7 @@ class TermQueue:
         if owner in self.hit:
             return
         self.items.append((owner, text))
-        self.size += len(text) + 1
+        self.size += utf8_len(text) + 1
         if len(self.items) >= self.terms.batch_lines or self.size >= GUARD_BATCH_BYTES:
             self.flush()
 
@@ -420,15 +474,16 @@ class Lint:
             self.add(7, rel, "a secret or key file by its name")
 
     def check_content_rule7(self, rel: str, path: Path) -> None:
-        if not is_text(path):
+        text = is_text(path)
+        if not (text or self.terms.reads_binary):
             return
         owner, secret = (rel, "content"), False
         with open(path, "rb") as fh:
-            for raw in fh:
-                line = raw.decode("utf-8", errors="replace")
-                self.rule7.put(owner, line)  # the guard splits off the newline
-                secret = secret or any(p.search(line) for p in SECRET_VALUE_RES)
-                if secret and owner in self.rule7.hit:
+            for line in self.terms.content_lines(fh):
+                self.rule7.put(owner, line)  # the guard splits off a newline
+                # Secret shapes are looked for in text files only, in either mode.
+                secret = secret or (text and any(p.search(line) for p in SECRET_VALUE_RES))
+                if owner in self.rule7.hit and (secret or not text):
                     break
         if secret:
             self.add(7, rel, "a secret pattern in the content")

@@ -5,7 +5,11 @@ and set mtimes, which git cannot hold. Plane slugs, peer names and terms are syn
 """
 
 import hashlib
+import importlib.machinery
+import importlib.util
+import io
 import os
+import random
 import re
 import shutil
 import stat
@@ -57,6 +61,18 @@ EXPECTED_TREE = [
     "to-lmf/instructions/alpha/",
     "to-lmf/instructions/beta/",
 ]
+
+
+def lint_module():
+    """exchange-lint as a module, for its constants; its main() does not run."""
+    loader = importlib.machinery.SourceFileLoader("exchange_lint", str(LINT))
+    spec = importlib.util.spec_from_loader("exchange_lint", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+XL = lint_module()
 
 DEFECT_LINE = re.compile(r"^rule [1-8]: \S.*: \S.*$")
 
@@ -673,10 +689,21 @@ class TestRule7PushGuard(Base):
         self.assertNotIn("patterns.conf", out)
 
     def calls(self) -> list[tuple[str, int]]:
+        return [(args, n) for args, n, _ in self.call_rows()]
+
+    def call_rows(self) -> list[tuple[str, int, int]]:
+        """(arguments, lines read, bytes read) per guard call."""
         if not self.log.exists():
             return []
         rows = [line.split("\t") for line in self.log.read_text().splitlines()]
-        return [(args, int(n)) for args, n in rows]
+        return [(args, int(n), int(size)) for args, n, size in rows]
+
+    def write_bytes(self, rel: str, data: bytes) -> Path:
+        p = self.tree / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+        os.utime(p, (OLD, OLD))
+        return p
 
     def assertSameAsTermsMode(self, r, peer="lmf"):
         """The guard mode prints exactly what --terms prints for the same terms."""
@@ -768,6 +795,135 @@ class TestRule7PushGuard(Base):
         for needle in (SECRET_TERM, "quux", str(self.guard), str(self.guard.parent),
                        "zorblax-patterns.conf", "sha256"):
             self.assertNotIn(needle.lower(), out.lower())
+
+    # Every regular file is read, text or not (Copilot r1, option A).
+
+    def test_term_after_a_nul_in_the_first_8k_is_found(self):
+        data = b"\x89PNG\r\n\x1a\n\0\0" + bytes(range(1, 10)) * 2000 + b"\nsee Zorblax here\0"
+        self.write_bytes(f"{self.GATE}/2026.11.25 b Plot Data.md", data)
+        r = self.guard_lint()
+        self.assertIn(f"rule 7: {self.GATE}/2026.11.25 b Plot Data.md: "
+                      "a listed term in the content", self.defects(r))
+
+    def test_term_across_a_piece_cut_is_found(self):
+        piece, overlap = XL.GUARD_PIECE_BYTES, XL.GUARD_PIECE_OVERLAP
+        step = piece - overlap
+        # The first cut, and one far into a run longer than a read block, the term across each.
+        for name, cut in (("First Cut", piece), ("Far Cut", 30 * step + piece)):
+            self.assertGreater(cut, 3)
+            run = b"x" * (cut - 4) + b" zorblax " + b"y" * (2 * piece)  # a whole word
+            self.write_bytes(f"{self.GATE}/2026.11.25 b {name}.md", b"\0" + run)
+        self.assertGreater(30 * step + piece, XL.GUARD_READ_BYTES)
+        lines = self.defects(self.guard_lint())
+        for name in ("First Cut", "Far Cut"):
+            self.assertIn(f"rule 7: {self.GATE}/2026.11.25 b {name}.md: "
+                          "a listed term in the content", lines)
+        self.assertGreater(overlap, len(" zorblax "))
+
+    def test_pieces_are_capped_and_cover_the_run(self):
+        piece, overlap = XL.GUARD_PIECE_BYTES, XL.GUARD_PIECE_OVERLAP
+        step = piece - overlap
+        rng = random.Random(3)
+        run = bytes(rng.choice(b"abcdefgh") for _ in range(50_000))
+        for data in (b"\0" + run + b"\n", b"\0" + run):  # the run ends at a split or at EOF
+            pieces = list(XL.PushGuardTerms.content_lines(io.BytesIO(data)))
+            self.assertTrue(all(0 < len(p) <= piece for p in pieces))
+            self.assertEqual(pieces[0], run[:piece].decode())
+            # Each piece starts one step after the one before; together they hold the whole run.
+            self.assertEqual("".join(p[:step] for p in pieces[:-1]) + pieces[-1], run.decode())
+            self.assertTrue(all(len(p) == piece for p in pieces[:-1]))
+        self.assertEqual(list(XL.PushGuardTerms.content_lines(io.BytesIO(b"a\n\0\0b\n\n"))),
+                         ["a", "b"])
+
+    def test_binary_file_without_a_term_passes_inside_the_time_out(self):
+        data = random.Random(7).randbytes(3_000_000)
+        self.write_bytes(f"{self.GATE}/2026.11.25 b Noise.md", data)
+        timeout = 20
+        start = time.monotonic()
+        r = self.guard_lint("--push-guard-timeout", str(timeout))
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+        self.assertLess(time.monotonic() - start, timeout)
+        self.assertGreater(len(self.calls()), 2)  # the content was read, in several batches
+
+    def test_binary_hit_stops_the_read_early(self):
+        """Once a binary file hits, the lint stops reading it, at the first batch that holds the
+        hit. Counted in-process: the queue also stops sending a hit file's pieces to the guard,
+        so the guard's call log cannot tell a stopped read from a skipped send."""
+        rng = random.Random(11)
+        tail = b"\n".join(b"%d-%x" % (n, rng.getrandbits(64)) for n in range(40_000))
+        path = self.write_bytes(f"{self.GATE}/2026.11.25 b Early.md", b"\0zorblax\n" + tail)
+        terms = XL.PushGuardTerms(str(self.guard), 30)
+        read, pieces = [], terms.content_lines
+
+        def counting(fh):
+            for piece in pieces(fh):
+                read.append(piece)
+                yield piece
+
+        terms.content_lines = counting
+        lint = XL.Lint(self.tree, "hl", "lmf", {}, terms, None, 10 ** 9)
+        lint.check_content_rule7(f"{self.GATE}/Early", path)
+        lint.rule7.flush()
+        self.assertIn((f"{self.GATE}/Early", "content"), lint.rule7.hit)
+        self.assertEqual(len(read), XL.GUARD_BATCH_LINES)  # of 40001 pieces
+
+    def test_binary_in_a_quoted_name_with_spaces(self):
+        self.write_bytes(f"{self.GATE}/2026.11.25 b \"Odd\" Plan's.md", b"\0\x01quux corp\0")
+        self.assertRule(self.guard_lint(), 7, f"{self.GATE}/2026.11.25 b \"Odd\" Plan's.md")
+
+    def test_links_in_the_tree_are_never_read(self):
+        gate = self.tree / self.GATE
+        target = self.write_bytes("archive/2026-10/target.bin", b"\0zorblax\0")
+        (gate / "2026.11.25 b Dangling.md").symlink_to(gate / "gone")
+        (gate / "2026.11.25 b Loop A.md").symlink_to(gate / "2026.11.25 b Loop B.md")
+        (gate / "2026.11.25 b Loop B.md").symlink_to(gate / "2026.11.25 b Loop A.md")
+        (gate / "2026.11.25 b Dir Link").symlink_to(target.parent, target_is_directory=True)
+        (gate / "2026.11.25 b File Link.md").symlink_to(target)
+        lines = self.defects(self.guard_lint())
+        for name in ("Dangling.md", "Loop A.md", "Loop B.md", "Dir Link", "File Link.md"):
+            self.assertIn(f"rule 1: {self.GATE}/2026.11.25 b {name}: not a plain file or folder "
+                          "(a link, device or pipe)", lines)
+            self.assertFalse(any(ln.startswith(f"rule 7: {self.GATE}/2026.11.25 b {name}")
+                                 for ln in lines), name)
+        self.assertIn("rule 7: archive/2026-10/target.bin: a listed term in the content", lines)
+
+    def test_tree_given_relative_or_with_a_tilde(self):
+        self.write_bytes(f"{self.GATE}/2026.11.25 b Plot Data.md", b"\0\0zorblax\0")
+        want = f"rule 7: {self.GATE}/2026.11.25 b Plot Data.md: a listed term in the content"
+        for tree, cwd, env in ((self.tree.name, self.tmp, None),
+                               ("~/tree", None, {"HOME": str(self.tmp)})):
+            self.tree, saved = Path(tree), self.tree
+            try:
+                r = self.guard_lint(cwd=cwd, env=env)
+            finally:
+                self.tree = saved
+            self.assertIn(want, self.defects(r), tree)
+
+    def test_tree_glob_that_matched_nothing_cannot_run(self):
+        self.tree = self.tmp / "*.nothing"
+        self.assertCannotRun(self.guard_lint())
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads any file")
+    def test_unreadable_binary_file_cannot_run(self):
+        p = self.write_bytes(f"{self.GATE}/2026.11.25 b Locked.md", b"\0zorblax\0")
+        p.chmod(0)
+        self.assertCannotRun(self.guard_lint())
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads a mode-000 folder")
+    def test_unreadable_folder_in_the_tree_cannot_run(self):
+        d = self.tree / "archive/2026-10"
+        d.chmod(0)
+        self.addCleanup(d.chmod, 0o755)
+        self.assertCannotRun(self.guard_lint())
+
+    def test_batches_stay_under_the_byte_limit_with_multi_byte_text(self):
+        body = "".join(f"{n:05d} " + "€" * 500 + "\n" for n in range(3000))
+        self.write(f"{self.GATE}/2026.11.25 b Euro Log.md", body)
+        r = self.guard_lint()
+        self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
+        sizes = [size for _, _, size in self.call_rows()]
+        self.assertGreater(sum(sizes), 3 * XL.GUARD_BATCH_BYTES)  # the text needs several batches
+        self.assertLessEqual(max(sizes), XL.GUARD_BATCH_BYTES)
 
     # Fail closed: every broken answer is CannotRun, never a pass.
 
