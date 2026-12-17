@@ -53,6 +53,9 @@ command -v autodev_limit_wait_active >/dev/null 2>&1 ||
 # Never let a missing lib make every request look stale: fall back to "exists".
 command -v request_valid >/dev/null 2>&1 || request_valid(){ [ -f "${5:-$1/$3.$4}" ]; }
 command -v remove_stale_request >/dev/null 2>&1 || remove_stale_request(){ return 1; }
+# The reload line lives in request-lib.sh, beside the code that reads it back.
+# Without that lib the watcher has no line to type after a compaction.
+command -v reload_line_for >/dev/null 2>&1 || exit 0
 
 # The handoff line (35%, or a Persona seat's token line) lives in threshold-lib.sh.
 # Opportunistic "compact while the cache is already cold" trigger. Compaction
@@ -82,6 +85,21 @@ COMPACT_IDLE_WAIT=${AUTODEV_COMPACT_IDLE_WAIT:-60} # max seconds to wait for idl
 # The compaction stamp is polled this fast, so the reload line follows /compact
 # with no gap another sender's line could fill first (I-1009).
 COMPACT_POLL=${AUTODEV_COMPACT_POLL:-0.2}
+# The post-compaction redraw retry (I-1090). The pane redraws after /compact
+# (the status row drops to the compacted size), and the send guard reads that
+# change between its two reads as a key pressed (why=changed). A refusal of
+# that one kind, within RELOAD_REDRAW_WINDOW seconds of the compaction, is
+# retried in this cycle: up to RELOAD_REDRAW_TRIES tries, RELOAD_REDRAW_GAP
+# seconds apart, none started more than RELOAD_REDRAW_SPAN seconds after the
+# refusal. A try sends only once the pane has settled: herdr reports it idle
+# (or done, the same state unseen) and two screen reads RELOAD_SETTLE_GAP
+# seconds apart match. Each send still runs the whole guard. Past the limit
+# the reload is left to the sweep, as before.
+RELOAD_REDRAW_WINDOW=${AUTODEV_RELOAD_REDRAW_WINDOW:-120}
+RELOAD_REDRAW_TRIES=${AUTODEV_RELOAD_REDRAW_TRIES:-6}
+RELOAD_REDRAW_SPAN=${AUTODEV_RELOAD_REDRAW_SPAN:-60}
+RELOAD_REDRAW_GAP=${AUTODEV_RELOAD_REDRAW_GAP:-10}
+RELOAD_SETTLE_GAP=${AUTODEV_RELOAD_SETTLE_GAP:-3}
 COOLDOWN=900        # suppress re-trigger after a cycle (success OR abort)
 HEARTBEAT_EVERY=600 # emit at most one HEARTBEAT log line per this many seconds
 # (requests never expire by age — see request-lib.sh for when one is stale)
@@ -92,10 +110,10 @@ prepare_reload_line(){
   local ptr="$AUTODEV_HOME/handoffs/.latest.$sid" hf=""
   [ -f "$ptr" ] && hf=$(cat "$ptr" 2>/dev/null)
   if [ -n "$hf" ] && { [ "$DRY" = 1 ] || [ -f "$hf" ]; }; then
-    pending_reload_line="Read the handoff at \"$hf\" and continue execution from where it leaves off."
+    pending_reload_line=$(reload_line_for "$hf")
     reload_has_handoff=1
   else
-    pending_reload_line="A compaction just occurred, but no handoff is registered for THIS session. Do not read another session's handoff from $AUTODEV_HOME/handoffs — re-orient from this session's own transcript and continue, or ask the user."
+    pending_reload_line=$(reload_line_none "$AUTODEV_HOME/handoffs")
     reload_has_handoff=0
   fi
 }
@@ -744,6 +762,31 @@ defer_awaiting(){ # $1 = where
   exit 0
 }
 
+# 0 when the guard's last refusal was a change between two clear reads of the
+# composer (why=changed), with nothing staged: a redraw, or a key pressed and
+# erased. Typed text (why=text, any class), a turn that started, a dialog, an
+# unowned or scrolled pane are not this, and are never retried here.
+refused_as_redraw(){
+  [ "${MUX_REFUSAL_REASON:-}" = composer-busy ] && [ "${MUX_COMPOSER_WHY:-}" = changed ] &&
+    [ "${MUX_LINE_STAGED:-0}" != 1 ]
+}
+
+# 0 when the pane has settled: not busy, herdr says idle (or done), and two
+# reads of its screen RELOAD_SETTLE_GAP seconds apart match. This only decides
+# when to try again; the send that follows runs the full guard.
+pane_settled(){
+  local a b st
+  pane_busy && return 1
+  if [ "$MUX" = herdr ]; then
+    st=$(mux_status)
+    case "$st" in idle|done) ;; *) return 1 ;; esac
+  fi
+  mux_read_screen 200 a || return 1
+  sleep "$RELOAD_SETTLE_GAP"
+  mux_read_screen 200 b || return 1
+  [ -n "$a" ] && [ "$a" = "$b" ]
+}
+
 send(){ # send one literal line + Enter to the registered pane (via herdr/tmux)
   local text="$1" rc track_reload=0 track_tmux=0
   if [ "$DRY" = 1 ]; then
@@ -783,7 +826,12 @@ send(){ # send one literal line + Enter to the registered pane (via herdr/tmux)
     elif [ "$track_reload" = 1 ] && [ "$rc" = 0 ]; then
       rm -f "$reload_marker" 2>/dev/null
     fi
-    [ "$rc" = "${MUX_REFUSED:-3}" ] && defer_awaiting "refused [$text]"
+    if [ "$rc" = "${MUX_REFUSED:-3}" ]; then
+      # The caller retries a redraw itself (send_reload); any other refusal,
+      # and a redraw outside that caller, defers as before.
+      [ "${send_redraw_ok:-0}" = 1 ] && refused_as_redraw && return 3
+      defer_awaiting "refused [$text]"
+    fi
     [ "$rc" = 0 ] || abort_cycle "send failed for [$text]"
     landed=1
     cover_clear   # a send landed: the covered-pane episode, if any, is over
@@ -1081,6 +1129,7 @@ if [ "$DRY" = 0 ]; then
     sleep "$COMPACT_POLL"
   done
   if [ "$ok" != 1 ]; then abort_cycle "/compact did not complete within ${WAIT_COMPACT}s"; fi
+  compacted_at=$(date +%s)
   log "compaction completed"
   # A compact-request filed before this compaction landed asked for exactly what
   # just happened. The usual source is the handoff skill running
@@ -1108,6 +1157,56 @@ if [ "$DRY" = 0 ]; then
   fi
 fi
 
+# Send the reload line. A redraw refusal soon after the compaction is retried
+# here, under this cycle's lock, until the pane settles (I-1090); see
+# RELOAD_REDRAW_*. Before each try the marker's retirement is checked again,
+# under the lock, since a newer request, handoff or proved turn may have come
+# in during the wait. Any other refusal, or a redraw that outlasts the limit,
+# defers to the sweep with the marker kept, exactly as a first refusal did.
+send_reload(){
+  local tries=0 deadline retired first_why
+  send_redraw_ok=0
+  [ "$DRY" = 0 ] && [ $(( $(date +%s) - ${compacted_at:-0} )) -le "$RELOAD_REDRAW_WINDOW" ] &&
+    send_redraw_ok=1
+  send "$pending_reload_line" && { send_redraw_ok=0; return 0; }
+  first_why=$MUX_COMPOSER_WHY
+  deadline=$(( $(date +%s) + RELOAD_REDRAW_SPAN ))
+  log "RELOAD refused as a redraw (why=$first_why) $(( $(date +%s) - compacted_at ))s after compaction — retrying in this cycle once the pane settles (up to $RELOAD_REDRAW_TRIES tries over ${RELOAD_REDRAW_SPAN}s)"
+  while [ "$tries" -lt "$RELOAD_REDRAW_TRIES" ] && [ "$(date +%s)" -le "$deadline" ]; do
+    sleep "$RELOAD_REDRAW_GAP"
+    tries=$(( tries + 1 ))
+    if ! pane_settled; then
+      log "RELOAD redraw try $tries/$RELOAD_REDRAW_TRIES: pane not settled (status=$(mux_status 2>/dev/null))"
+      continue
+    fi
+    if [ ! -f "$reload_marker" ]; then
+      send_redraw_ok=0
+      log "DROP reload in-cycle: its reload-pending marker was removed during the wait"
+      return 0
+    fi
+    retired=$(reload_marker_retire_reason "$STATE" "$AUTODEV_HOME/handoffs" "$sid" "$reload_marker" || true)
+    case "$retired" in
+      new-handoff-request)
+        rm -f "$reload_marker" 2>/dev/null; send_redraw_ok=0
+        log "DROP reload-pending: a newer handoff request superseded it (in-cycle redraw retry)"
+        return 0 ;;
+      new-handoff|completed-turn)
+        rm -f "$reload_marker" 2>/dev/null; send_redraw_ok=0
+        log "DROP reload-pending: superseded by $retired (in-cycle redraw retry)"
+        return 0 ;;
+    esac
+    log "RELOAD redraw try $tries/$RELOAD_REDRAW_TRIES: pane settled, sending"
+    if send "$pending_reload_line"; then
+      send_redraw_ok=0
+      log "RELOAD sent in-cycle after $tries redraw tries"
+      return 0
+    fi
+  done
+  send_redraw_ok=0
+  log "RELOAD redraw retry gave up after $tries tries"
+  defer_awaiting "refused [$pending_reload_line] (redraw retry exhausted)"
+}
+
 # 3) reload, directly. No idle wait and no other send between the compaction and
 # the reload line (I-1009): either one opened a window in which another
 # sender's line could start the first post-compaction turn. The send guard
@@ -1128,7 +1227,7 @@ post_compaction=1
 [ "$reload_has_handoff" = 1 ] ||
   log "WARN reloaded with no per-session pointer (.latest.$sid) — sent the fail-closed prompt"
 t2=$(date +%s)
-send "$pending_reload_line"
+send_reload
 post_compaction=0
 
 # 4) stamp cooldown. (An explicit request was already consumed at TRIGGER, so

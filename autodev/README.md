@@ -96,8 +96,12 @@ consumed request's age. A compact-only cycle needs no idle window: it sends `/co
 first `idle` or `done` reading (polling a busy pane up to `AUTODEV_PRECHECK`), guarded only by
 the awaiting-human check and the composer guard at the keystroke. A full cycle still confirms
 idle twice. After the compaction lands, the reload line goes at once: no idle wait and no
-`/rename` stands between them. `<sid>.last-abort` holds the latest reason a cycle stopped short
-of its compaction.
+`/rename` stands between them. If the guard refuses it as a redraw (`why=changed`) within 120 s of
+the compaction, the cycle retries once the pane settles (idle, two equal reads), up to 6 tries
+over 60 s, before it leaves the reload to the sweep; typed text still refuses (I-1090). A turn
+completed after the compaction retires a refused reload only when `<sid>.compact-handoff` shows
+the SessionStart hook gave that turn the same handoff. `<sid>.last-abort` holds the latest
+reason a cycle stopped short of its compaction.
 
 **Overshoot and compact-wait alarms.** A seat more than 100,000 tokens past its handoff line
 (300,000 on a 1M-context seat), on a reading under an hour old with the watcher armed, gets one
