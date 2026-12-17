@@ -1,6 +1,6 @@
 ---
 name: autodev
-description: Use when you want to autonomously build a large or long feature end-to-end in one driven session, with automatic adversarial Codex review at every milestone, automatic context handoff/compact/resume past 35% (200k tokens on a Persona seat), and Claude Code recovery from usage/session-limit stops (Phoenix). Invoke with the feature description or a path to a spec.
+description: Autonomously build a large or long feature end-to-end in one driven session: Codex review at each milestone, automatic handoff/compact/resume, Phoenix recovery from usage/session-limit stops. Invoke with the feature or a spec path.
 argument-hint: "<feature to build, or path to a spec>"
 ---
 
