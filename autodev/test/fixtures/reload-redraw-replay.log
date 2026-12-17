@@ -1,0 +1,8 @@
+2026.12.17 09.56.41 [00000000-0000-4000-8000-000000000001] TRIGGER (compact-requested) pct=25 thr=200000 tok=259801 pane=wX:p1 dry=0
+2026.12.17 09.56.41 [00000000-0000-4000-8000-000000000001] compact-only: skipping handoff (already written by session)
+2026.12.17 09.57.11 [00000000-0000-4000-8000-000000000001] SENT: [/compact]
+2026.12.17 10.00.18 [00000000-0000-4000-8000-000000000001] compaction completed
+2026.12.17 10.00.48 [00000000-0000-4000-8000-000000000001] RELOAD-PENDING saved after refused [Read the handoff at "<handoffs>/handoff-<sid>.md" and continue execution from where it leaves off.]
+2026.12.17 10.00.48 [00000000-0000-4000-8000-000000000001] DEFER composer-busy (refused [Read the handoff at "<handoffs>/handoff-<sid>.md" and continue execution from where it leaves off.]): send guard refused why=changed pct=25 — retry next sweep
+2026.12.17 10.02.20 [00000000-0000-4000-8000-000000000001] SWEEP re-arming watcher (pending reload, aborts=0)
+2026.12.17 10.02.51 [00000000-0000-4000-8000-000000000001] RELOAD retry sent
