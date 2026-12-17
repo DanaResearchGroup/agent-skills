@@ -1,6 +1,7 @@
 ---
 name: crap
 description: Score Python functions by CRAP (cyclomatic complexity combined with test coverage) and gate on a threshold, scoped to the functions a diff touches. Use when cleaning up agent-written code before a PR, when a contract Verifier needs a complexity/coverage gate, when asked which functions are too complex or too untested, or when running a "cleaner" stage.
+disable-model-invocation: true
 ---
 
 # CRAP

@@ -1,6 +1,6 @@
 ---
 name: ask-me
-description: Sweep the conversation for every decision that was never actually put to the user — buried in a summary, softened into "let me know if", deferred, or silently settled by an assumption — then put each one through `framing-decisions` as its own AskUserQuestion call. Use when the user says "ask me", "use AskUserQuestion", "my gates", "what's still open", or asks for the questions as choices rather than prose; and before ending any message that would leave a decision, assumption, or open fork sitting in text they have to mine.
+description: Sweep the conversation for decisions never put to the user; ask each via `framing-decisions`. Use on "ask me", "use AskUserQuestion", "my gates", "what's still open", a request for choices not prose, or before leaving a decision in text.
 ---
 
 A decision written into prose is not a decision put to the user. It sits inside a summary they may skim, with no handle to grab but retyping it. This skill finds those and turns each into a gate.

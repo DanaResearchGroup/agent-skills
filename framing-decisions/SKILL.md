@@ -1,6 +1,6 @@
 ---
 name: framing-decisions
-description: Put one decision at a time to the user through the AskUserQuestion tool rather than in prose — solved first as the field's own expert, then audited so the option set can actually hold that answer. Use whenever you are about to put a decision, choice, or open question to the user; when the menu you drafted might not hold the right answer; when the question asks what something *is* rather than what to do; when a question allocates the contents of something whose own definition is not yet settled; when a decision is expensive to unwind and a probe would settle it; or when the user asks to be questioned one at a time.
+description: Put each decision, choice or open question to the user via the AskUserQuestion tool, one at a time, solved first as the field's expert. Use before asking, when a drafted menu might miss the right answer, or when asked to be questioned one at a time.
 ---
 
 Route every decision you'd put to the user through this protocol: one decision at a time, explained, through the `AskUserQuestion` tool. It overrides any default that batches unrelated decisions into a single call.

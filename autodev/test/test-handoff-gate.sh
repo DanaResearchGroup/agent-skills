@@ -76,7 +76,8 @@ sandbox_rm
 
 echo "== the handoff skill's own finishing commands are never denied =="
 setup; pending
-# Literal commands from handoff/SKILL.md, Write Workflow (after filing).
+# Literal commands from handoff/SKILL.md (step 6) and
+# handoff/references/write-workflow.md (the pointer and request block).
 seq_ok=1
 while IFS= read -r cmd; do
   [ -n "$cmd" ] || continue

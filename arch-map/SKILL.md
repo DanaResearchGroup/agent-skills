@@ -1,6 +1,7 @@
 ---
 name: arch-map
 description: Map a Python repo's or one package's internal imports as a package graph (Mermaid plus a self-contained drill-down HTML viewer), report module depth (interface size, fan-in, pass-through functions), find import cycles, and gate on `arch-rules.toml` (forbidden edges, no new cycles). Use when asked to visualize a codebase's architecture or dependencies, before restructuring, when running an architecture checkpoint, or when a contract Verifier needs a layering gate.
+disable-model-invocation: true
 ---
 
 # Arch map

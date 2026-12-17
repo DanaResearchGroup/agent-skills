@@ -5,6 +5,10 @@ Checks, per top-level `<skill>/SKILL.md`:
   1. Frontmatter is present and closed (`---` ... `---`).
   2. `name:` exists and equals the skill's directory name.
   3. `description:` exists and is non-empty.
+  3a. The frontmatter parses as YAML (`yaml.safe_load`) into a mapping. The
+      field checks above use a line parser that a description holding `: `
+      passes, while a YAML loader rejects it and drops the skill. PyYAML is
+      required: when it is missing the lint fails, it never skips.
   4. Every relative markdown link target (`](foo.md)`, `](scripts/x.sh)`) exists.
 
 Plus, across every tracked `.md` file in the repo:
@@ -31,6 +35,11 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+
+try:
+    import yaml
+except ImportError:  # reported by main(): the YAML check never skips
+    yaml = None
 
 # Vendored / non-skill directories that may exist locally but aren't ours to lint
 # (used only by the glob fallback when not inside a git work tree).
@@ -87,6 +96,45 @@ def parse_frontmatter(text: str) -> tuple[dict[str, str] | None, str]:
             body = "\n".join(lines[i + 1 :])
             return fm, body
     return None, text
+
+
+def frontmatter_yaml_error(text: str) -> str | None:
+    """Why the frontmatter block is not a YAML mapping, or None when it is.
+
+    The caller has already checked that the block is present and closed.
+    A Claude Code skill loader parses this block as YAML; an unquoted scalar
+    holding `: ` (`description: ... session: Codex review`) is a parse error
+    there, and the loader drops the skill without a word.
+    """
+    lines = text.splitlines()
+    end = next(i for i in range(1, len(lines)) if lines[i].strip() == "---")
+    try:
+        data = yaml.safe_load("\n".join(lines[1:end]))
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, "problem_mark", None)
+        problem = getattr(exc, "problem", None) or str(exc).splitlines()[0]
+        if mark is None:
+            return problem
+        # +2: the mark is 0-based and counts from the line after the opening `---`.
+        return f"line {mark.line + 2}, column {mark.column + 1}: {problem}"
+    if not isinstance(data, dict):
+        return f"parses to {type(data).__name__}, not a mapping"
+    return None
+
+
+def read_text(path: Path, rel: object, errors: list[str]) -> str | None:
+    """The file's text, or None after recording why it cannot be read.
+
+    A tracked SKILL.md can be a dangling link, a link loop, a link to a
+    directory, or sit in a directory the process cannot read; each is a
+    finding against that file, never a traceback that hides the others.
+    """
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        reason = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
+        errors.append(f"{rel}: cannot read: {reason}")
+        return None
 
 
 def strip_fenced_code(body: str) -> str:
@@ -154,7 +202,10 @@ def check_relative_links(root: Path, errors: list[str], skip: set[Path]) -> tupl
         if md in skip or not md.is_file():
             continue
         n_files += 1
-        _, body = parse_frontmatter(md.read_text(encoding="utf-8"))
+        text = read_text(md, line, errors)
+        if text is None:
+            continue
+        _, body = parse_frontmatter(text)
         for target in link_targets(body):
             n_links += 1
             if not (md.parent / target).exists():
@@ -294,6 +345,13 @@ def check_no_nested_gitignore(root: Path, errors: list[str]) -> None:
 
 
 def main() -> int:
+    if yaml is None:
+        print(
+            "lint-skills: PyYAML is not installed, so the frontmatter YAML check "
+            "cannot run; install it (`pip install PyYAML`) — the lint never skips it",
+            file=sys.stderr,
+        )
+        return 2
     root = Path(__file__).resolve().parent.parent
     errors: list[str] = []
     skills = find_skills(root)
@@ -308,12 +366,18 @@ def main() -> int:
     for skill in skills:
         rel = skill.relative_to(root)
         dir_name = skill.parent.name
-        text = skill.read_text(encoding="utf-8")
+        text = read_text(skill, rel, errors)
+        if text is None:
+            continue
 
         fm, body = parse_frontmatter(text)
         if fm is None:
             errors.append(f"{rel}: missing or unclosed YAML frontmatter (`---` ... `---`)")
             continue
+
+        yaml_error = frontmatter_yaml_error(text)
+        if yaml_error:
+            errors.append(f"{rel}: frontmatter is not valid YAML ({yaml_error})")
 
         name = strip_quotes(fm.get("name", ""))
         if not name:
