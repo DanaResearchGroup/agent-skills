@@ -50,6 +50,8 @@ STUB
 #!/usr/bin/env bash
 case "${1:-}" in
   capture-pane)
+      # A slow pane takes real seconds to read once a literal is staged.
+      [ -f "$SB/stage-delay" ] && [ -s "$SB/tmux-input.txt" ] && /bin/sleep "$(cat "$SB/stage-delay")"
       INPUT=$(cat "$SB/tmux-input.txt" 2>/dev/null) awk '
         /^❯[[:space:]]*$/ && ENVIRON["INPUT"] != "" { print "❯ " ENVIRON["INPUT"]; next }
         { print }' "$SB/herdr/screen.txt" ;;
@@ -221,6 +223,43 @@ out=$(send tmux mux_send_line /handoff)
 assert_eq "tmux: a key in the quiet window refuses the text" "${out%% *}" 3
 assert_contains "tmux: nothing staged" "$out" staged=0
 assert_eq "tmux: nothing typed" "$(typed)" ""
+sandbox_rm
+
+echo "== G5b: tmux, the deadline passes between the text and Enter (I-1090 r3) =="
+# The two reads after the literal are not bounded. Each takes 3 s here, so
+# Enter would land past a deadline of now + 4 that the check before the literal
+# passed. The check just before Enter refuses on the real clock and leaves the
+# literal staged; no key at all follows (no Enter, no C-u).
+send_by() { # $1 = mux, $2 = deadline; prints "rc reason staged=N", stderr to $SB/err
+  ( . "$BIN/mux-lib.sh"
+    if [ "$1" = herdr ]; then mux_init "$SID"; else MUX=tmux PANE=%7 MUX_SESSION=$SID; fi
+    MUX_SEND_DEADLINE=$2 mux_send_line /handoff 2>"$SB/err"; rc=$?
+    printf '%s %s staged=%s\n' "$rc" "${MUX_REFUSAL_REASON:-}" "${MUX_LINE_STAGED:-0}" )
+}
+setup claude; screen composer-clear-a; echo 3 > "$SB/stage-delay"
+start=$(date +%s)
+out=$(send_by tmux $(( start + 4 )))
+assert_eq "tmux slow: the send refuses on the deadline" "$out" "3 deadline staged=1"
+assert_eq "tmux slow: the text, and no key after it" "$(typed)" "TEXT /handoff"
+assert_eq "tmux slow: the literal stays in the input line" "$(cat "$SB/tmux-input.txt")" /handoff
+assert_contains "tmux slow: the refusal has its own line" "$(cat "$SB/err")" \
+  "mux: refused: pane %7 deadline passed before Enter; text left staged"
+assert_not_contains "tmux slow: the check before the literal passed" "$(cat "$SB/err")" \
+  "deadline passed during the send guard"
+sandbox_rm
+# Control: the same deadline with no delay. Enter goes and the send lands.
+setup claude; screen composer-clear-a
+out=$(send_by tmux $(( $(date +%s) + 4 )))
+assert_eq "tmux in time: the send lands" "$out" "0  staged=1"
+assert_eq "tmux in time: the text, then Enter" "$(typed)" "$(printf 'TEXT /handoff\nKEY Enter')"
+assert_not_contains "tmux in time: no deadline refusal" "$(cat "$SB/err")" deadline
+sandbox_rm
+# herdr types the line in one command after the guard: no late check, unchanged.
+setup claude; screen composer-clear-a
+out=$(send_by herdr $(( $(date +%s) + 4 )))
+assert_eq "herdr: the send lands" "$out" "0  staged=0"
+assert_eq "herdr: one run of the line" "$(typed)" "RUN /handoff"
+assert_not_contains "herdr: no deadline refusal" "$(cat "$SB/err")" deadline
 sandbox_rm
 
 echo "== stage then Enter (the PM nudge): the composer must hold exactly our text =="

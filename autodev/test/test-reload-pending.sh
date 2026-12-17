@@ -166,6 +166,14 @@ reload_line() { printf 'Read the handoff at "%s" and continue execution from whe
 seed_reload() {
   printf '%s\n' "$(reload_line)" > "$STATE/$SID.reload-pending"
 }
+# What sessionstart-compact.sh leaves at the compaction behind the marker: the
+# handoff it put into the session's context ($1, default this session's own),
+# written after the .compacted stamp (I-1090).
+hook_delivered() { # [$1 = handoff path the hook injected]
+  printf '%s\n' "$(date +%s)" > "$STATE/$SID.compacted"
+  printf '%s\n' "${1-$(cat "$AUTODEV_HOME/handoffs/.latest.$SID")}" > "$STATE/$SID.compact-handoff"
+  touch -d '1 minute ago' "$STATE/$SID.compacted" "$STATE/$SID.compact-handoff"
+}
 no_reload_typed() {
   assert_not_contains "$1" "$(cat "$SB/typed.log")" "Read the handoff at"
 }
@@ -191,8 +199,10 @@ assert_no_file "successful sweep retry clears the marker" "$STATE/$SID.reload-pe
 assert_contains "the exact reload line reached the idle pane" "$(cat "$SB/typed.log")" "RUN $(reload_line)"
 sandbox_rm
 
-# A completed session turn after marker creation retires the stale command.
+# A completed session turn after marker creation retires the stale command,
+# when the compaction's SessionStart hook gave that turn this handoff.
 setup
+hook_delivered
 seed_reload
 touch -d "@$(( $(date +%s) + 2 ))" "$STATE/$SID.idle"
 sweep
@@ -246,6 +256,7 @@ sandbox_rm
 # A live watcher cycle protects both reload files; after it releases the lock,
 # the same newer-idle/completed-turn conditions clean them up as before.
 setup
+hook_delivered
 seed_reload
 printf 'staged\n' > "$STATE/$SID.reload-attempt"
 touch -d '20 minutes ago' "$STATE/$SID.reload-attempt"
@@ -325,6 +336,7 @@ sandbox_rm
 # lock: the current owner may be publishing the reload as the idle hook lands.
 for newer in idle handoff; do
   setup
+  hook_delivered
   seed_reload
   if [ "$newer" = idle ]; then newer_file="$STATE/$SID.idle"
   else newer_file="$AUTODEV_HOME/handoffs/.latest.$SID"; fi

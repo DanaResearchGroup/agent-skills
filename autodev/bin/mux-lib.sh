@@ -1453,6 +1453,38 @@ _mux_refused_reset(){
   _mux_still_reset || true
 }
 
+# A caller with a hard deadline sets MUX_SEND_DEADLINE (epoch seconds): the
+# watcher's post-compaction redraw retry (I-1090), whose keys must not land
+# past its span. The quiet wait and the screen reads before the keys run long,
+# and the caller cannot see them, so the bound is checked here, after them and
+# just before the keys: refuse, typing nothing, unless the keys land before the
+# deadline. `date +%s` drops the fraction, so a whole second equal to the
+# deadline already refuses. tmux types Enter one stage settle after the
+# literal and a screen read, and refusing after the literal would leave it
+# staged, so that settle plus a second for the read is counted before it.
+# Those reads are not bounded, so `late` (I-1090 r3) checks again just before
+# Enter, on the real clock with no padding: the settle and reads are spent.
+# Past it, Enter is not sent and the literal stays staged (MUX_LINE_STAGED=1,
+# so the watcher saves the staged state and locks session sends). No C-u goes
+# either: it is a key past the deadline, and could erase what a person typed.
+# Unset, or not a whole number, means no deadline: every other sender is
+# unchanged. Not a composer refusal: it neither counts toward the long-wait
+# notice nor restarts the still-offset clock.
+_mux_refuse_past_deadline(){ # [$1 = late: after the tmux literal, before Enter]
+  local d=${MUX_SEND_DEADLINE:-} now
+  case "$d" in ''|*[!0-9]*) return 0 ;; esac
+  now=$(date +%s)
+  [ "${1:-}" != late ] && [ "$MUX" = tmux ] && now=$(( now + ${MUX_STAGE_SETTLE_S%%.*} + 1 ))
+  [ "$now" -lt "$d" ] && return 0
+  MUX_REFUSAL_REASON=deadline MUX_COMPOSER_WHY=deadline
+  if [ "${1:-}" = late ]; then
+    printf 'mux: refused: pane %s deadline passed before Enter; text left staged\n' "$PANE" >&2
+  else
+    printf 'mux: refused: pane %s deadline passed during the send guard; not sending\n' "$PANE" >&2
+  fi
+  return 1
+}
+
 # Send one literal line followed by Enter (the /handoff, /compact, continue text).
 # tmux needs two commands for that operation, so re-check after staging the
 # literal text and immediately before Enter: a dialog can open, or the person
@@ -1471,11 +1503,13 @@ mux_send_line(){ # $1 = text
   _mux_refuse_staged_attempt && { _mux_refused_reset; return "$MUX_REFUSED"; }
   _mux_refuse_if_awaiting || { _mux_refused_reset; return "$MUX_REFUSED"; }
   _mux_refuse_composer_busy "$1" || { _mux_refused_reset; return "$MUX_REFUSED"; }
+  _mux_refuse_past_deadline || return "$MUX_REFUSED"
   case "$MUX" in
     tmux)  MUX_LINE_STAGED=1
            tmux send-keys -t "$PANE" -l "$1" || return 1
            _mux_refuse_if_awaiting || { _mux_refused_reset; return "$MUX_REFUSED"; }
            _mux_refuse_composer_changed "$1" "$1" || { _mux_refused_reset; return "$MUX_REFUSED"; }
+           _mux_refuse_past_deadline late || return "$MUX_REFUSED"
            tmux send-keys -t "$PANE" Enter || return 1 ;;
     herdr) "$MUX_HERDR" pane run "$PANE" "$1" >/dev/null 2>&1 || return 1 ;;
     *) return 1 ;;
