@@ -663,13 +663,52 @@ echo "== the API client is built with a bounded timeout and retry count =="
 # still in flight when the next sweep fires, stacking invocations against
 # facts that are already stale. A real end-to-end timeout test would mean
 # blocking the suite for the real ~20s bound (or mocking a hanging server) for
-# every run, which is not worth paying on every invocation of this suite; the
-# ambient python3 on this machine cannot even import the SDK (see the module's
-# own "WHY ITS OWN VENV" docstring), and CI has no reason to have the
-# dedicated venv pm-nudge-install.sh builds. So: prefer exercising the REAL
-# construction code path (main(), for real, up to but not including the
-# network call) wherever an interpreter with the SDK installed is reachable;
-# fall back to a static check of the source only if none is.
+# every run, which is not worth paying on every invocation of this suite.
+#
+# So the REAL composer runs end to end against a fake `anthropic` package first
+# on PYTHONPATH (fixtures/fake-anthropic), whose client records whether each
+# bound was passed and equals the composer's own constant. This runs the same on
+# every host, SDK or not, and does not depend on how the call is spelled (I-1116:
+# a source grep for `timeout=HTTP_TIMEOUT_SECONDS` went red once the client was
+# built from a kwargs dict). Where an interpreter with the real SDK is reachable,
+# the construction is ALSO exercised against it below.
+setup_nudge
+mkdir -p "$SB/fakesdk/anthropic"
+cp "$SKILL_DIR/test/fixtures/fake-anthropic/anthropic/__init__.py" "$SB/fakesdk/anthropic/"
+fake_construct() { # runs the sandboxed composer against the fake SDK; sets RC
+  : > "$SB/sdk.log"; : > "$SB/sdk-client.log"
+  printf '{"baseline":"anchor"}' | env -u ANTHROPIC_AUTH_TOKEN ANTHROPIC_API_KEY=sk-test-env \
+    PM_NUDGE_KEY_FILE=/nonexistent/key-file HOME="$SB/home" PYTHONPATH="$SB/fakesdk" \
+    python3 -s "$BIN/pm-nudge-compose.py" >/dev/null 2>"$SB/compose.err"; RC=$?
+}
+fake_construct
+assert_eq "fake SDK: the composer ran to the end (exit 0)" "$RC" "0"
+assert_eq "fake SDK: the client was built once" "$(cat "$SB/sdk.log")" "key_source=env"
+assert_line "fake SDK: Anthropic() gets timeout=HTTP_TIMEOUT_SECONDS" \
+  "$(cat "$SB/sdk-client.log")" "timeout=module-constant"
+assert_line "fake SDK: Anthropic() gets max_retries=HTTP_MAX_RETRIES" \
+  "$(cat "$SB/sdk-client.log")" "max_retries=module-constant"
+# Gate-removed, on every run: drop each bound from the sandboxed copy and the
+# check must see it missing. If the client line changes shape, the patch check
+# fails loudly instead of the mutation passing vacuously.
+cp "$BIN/pm-nudge-compose.py" "$SB/compose.orig"
+for bound in timeout max_retries; do
+  cp "$SB/compose.orig" "$BIN/pm-nudge-compose.py"
+  case $bound in
+    timeout)     sed -i 's/"timeout": HTTP_TIMEOUT_SECONDS, //' "$BIN/pm-nudge-compose.py" ;;
+    max_retries) sed -i 's/, "max_retries": HTTP_MAX_RETRIES//' "$BIN/pm-nudge-compose.py" ;;
+  esac
+  if cmp -s "$SB/compose.orig" "$BIN/pm-nudge-compose.py"; then
+    _fail "gate-removed: the $bound patch did not apply" "the client_kwargs line changed shape"
+    continue
+  fi
+  fake_construct
+  assert_line "gate-removed: without $bound= the check sees it missing" \
+    "$(cat "$SB/sdk-client.log")" "$bound=missing"
+done
+cp "$SB/compose.orig" "$BIN/pm-nudge-compose.py"
+sandbox_rm
+
 setup_nudge
 PY_WITH_SDK=""
 for cand in "$HOME/agents/venv/pm-nudge/bin/python3" "$(command -v python3 2>/dev/null)"; do
@@ -718,14 +757,11 @@ print(f"OK timeout={captured.get('timeout')} max_retries={captured.get('max_retr
 PYEOF
 )
   rc=$?
-  assert_eq "real construction path: exercised via $PY_WITH_SDK, no static fallback" "$rc" "0"
+  assert_eq "real SDK: the construction path runs via $PY_WITH_SDK" "$rc" "0"
   assert_contains "client is constructed with the module's timeout/retry constants" "$out" "OK "
 else
-  echo "  (no python3 with the anthropic SDK importable here or in the pm-nudge venv;"
-  echo "   falling back to a static source check, not a real construction call)"
-  src=$(cat "$BIN/pm-nudge-compose.py")
-  assert_contains "static fallback: Anthropic() is constructed with timeout=" "$src" "timeout=HTTP_TIMEOUT_SECONDS"
-  assert_contains "static fallback: Anthropic() is constructed with max_retries=" "$src" "max_retries=HTTP_MAX_RETRIES"
+  echo "  (no python3 with the real anthropic SDK here or in the pm-nudge venv; the"
+  echo "   fake-SDK construction check above covers this host)"
 fi
 sandbox_rm
 

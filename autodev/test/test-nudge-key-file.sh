@@ -5,8 +5,9 @@
 #
 # NOTHING here reads a real key file or reaches the network. HOME points into
 # the sandbox, every key file is a fake under $SB holding `sk-test-fake`, and
-# `anthropic` is a fake package placed first on PYTHONPATH: its client records
-# only WHERE the key came from (a label), never the key.
+# `anthropic` is a fake package placed first on PYTHONPATH
+# (fixtures/fake-anthropic): its client records only WHERE the key came from (a
+# label), never the key.
 
 . "$(dirname "$0")/lib.sh"
 
@@ -15,78 +16,8 @@ FAKE=sk-test-fake
 setup_key() {
   sandbox_new
   mkdir -p "$SB/home/.config/anthropic" "$SB/fakesdk/anthropic"
-  cat > "$SB/fakesdk/anthropic/__init__.py" <<'PY'
-import os
-
-
-class APIError(Exception):
-    pass
-
-
-class APIStatusError(APIError):
-    status_code = 0
-
-
-class AuthenticationError(APIStatusError):
-    pass
-
-
-class PermissionDeniedError(APIStatusError):
-    pass
-
-
-class NotFoundError(APIStatusError):
-    pass
-
-
-class BadRequestError(APIStatusError):
-    pass
-
-
-class RateLimitError(APIStatusError):
-    pass
-
-
-class APIConnectionError(APIError):
-    pass
-
-
-class _Block:
-    type = "text"
-    text = "Your fleet is done; collect and say what is next."
-
-
-class _Usage:
-    input_tokens = 10
-    output_tokens = 5
-
-
-class _Resp:
-    content = [_Block()]
-    usage = _Usage()
-
-
-class _Messages:
-    def create(self, **kwargs):
-        return _Resp()
-
-
-class Anthropic:
-    def __init__(self, api_key=None, **kwargs):
-        # Compare, label, record the label. Never write a key value.
-        env = os.environ
-        if api_key is not None:
-            src = "file" if api_key == "sk-test-fake" else "arg-other"
-        elif env.get("ANTHROPIC_API_KEY") == "sk-test-env":
-            src = "env"
-        elif env.get("ANTHROPIC_AUTH_TOKEN") == "sk-test-env":
-            src = "env-auth-token"
-        else:
-            src = "none"
-        with open(os.path.join(env["SB"], "sdk.log"), "a") as fh:
-            fh.write("key_source=%s\n" % src)
-        self.messages = _Messages()
-PY
+  # The fake SDK is shared with test-pm-nudge.sh; see its docstring.
+  cp "$SKILL_DIR/test/fixtures/fake-anthropic/anthropic/__init__.py" "$SB/fakesdk/anthropic/"
   : > "$SB/sdk.log"
   ALL_OUT=""
 }
@@ -196,20 +127,38 @@ assert_not_contains "no key value on stdout or stderr" "$ALL_OUT" "$FAKE"
 sandbox_rm
 
 echo "== a key file the user does not own is refused =="
-# No chown without root, so point at a system file another uid owns. The owner
-# check runs on the open descriptor before any byte is read.
+# The owner check runs on the open descriptor before any byte is read. The
+# fixture is a file another uid owns: as root, a sandbox file chowned away;
+# otherwise a system file (no chown without root). Where no such file exists
+# (root that cannot chown, or a system file this uid owns) the case is skipped,
+# never passed. NUDGE_TEST_OTHER_OWNED_FILE overrides the fixture (a seam: point
+# it at a file this uid owns to see the skip).
+other_owned_file() {
+  if [ -n "${NUDGE_TEST_OTHER_OWNED_FILE:-}" ]; then
+    printf '%s' "$NUDGE_TEST_OTHER_OWNED_FILE"; return
+  fi
+  if [ "$(id -ru)" = 0 ]; then
+    keyfile "$SB/other-owned" 600 "export ANTHROPIC_API_KEY=$FAKE"
+    if chown 65534 "$SB/other-owned" 2>/dev/null; then
+      printf '%s' "$SB/other-owned"; return
+    fi
+  fi
+  printf '%s' /etc/passwd
+}
 setup_key
-if [ "$(stat -c %u /etc/passwd)" != "$(id -u)" ]; then
-  compose PM_NUDGE_KEY_FILE=/etc/passwd
-  assert_eq "another uid's file: exit 1" "$RC" 1
-  assert_contains "and the refusal says why" "$ERR" "is not owned by uid $(id -u)"
-  assert_eq "no client was built" "$(sdk_log)" ""
+fixture=$(other_owned_file)
+owner=$(stat -c %u "$fixture" 2>/dev/null)
+if [ -z "$owner" ] || [ "$owner" = "$(id -ru)" ]; then
+  _skip "another uid's key file is refused" \
+    "no file owned by another uid here (fixture $fixture, owner ${owner:-unknown}, uid $(id -ru))"
 else
-  _fail "/etc/passwd is owned by this uid; the owner check is untested here" ""
+  compose PM_NUDGE_KEY_FILE="$fixture"
+  assert_eq "another uid's file: exit 1" "$RC" 1
+  assert_contains "and the refusal says why" "$ERR" "is not owned by uid $(id -ru)"
+  assert_eq "no client was built" "$(sdk_log)" ""
 fi
 sandbox_rm
 
-# =============================================================================
 echo "== no env key and no file: refused, naming every place it looked =="
 setup_key
 compose
