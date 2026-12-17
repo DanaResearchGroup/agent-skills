@@ -226,7 +226,17 @@ for marker_state in young superseded foreign-pane; do
   export MUX_LIVE_PANES=""
   case "$marker_state" in
     young) touch -d '10 minutes ago' "$STATE/$SID.reload-pending" ;;
-    superseded) touch "$STATE/$SID.idle" ;;
+    # A newer turn retires the reload only when the compaction's hook gave
+    # that turn the same handoff (I-1090): a real reload line and its record.
+    superseded)
+      hf=$(head -n 1 "$AUTODEV_HOME/handoffs/.latest.$SID")
+      ( . "$BIN/request-lib.sh"; reload_line_for "$hf" ) > "$STATE/$SID.reload-pending"
+      printf '\n' >> "$STATE/$SID.reload-pending"
+      printf '%s\n' "$(date +%s)" > "$STATE/$SID.compacted"
+      printf '%s\n' "$hf" > "$STATE/$SID.compact-handoff"
+      touch -d '50 minutes ago' "$STATE/$SID.compacted" "$STATE/$SID.compact-handoff"
+      touch -d '40 minutes ago' "$STATE/$SID.reload-pending"
+      touch "$STATE/$SID.idle" ;;
     foreign-pane)
       export MUX_LIVE_PANES="w1:p1"
       printf 'different-session\n' > "$STATE/.paneowner-herdr-w1_p1" ;;

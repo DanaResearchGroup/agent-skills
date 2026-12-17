@@ -1,6 +1,7 @@
 ---
 name: exchange
 description: Write and check the exchange tree that moves files between HL (the hub) and a peer machine — a fixed folder tree with nine rules, a generator (`exchange-init`) and a checker (`exchange-lint`). Use when setting up an exchange folder for a peer, when an agent must put a file into or read a file from an exchange folder, or when an exchange tree needs a check before or after a transfer.
+disable-model-invocation: true
 ---
 
 # Exchange

@@ -1,6 +1,6 @@
 ---
 name: deep-research-prompt
-description: Draft one Deep Research prompt to send unchanged to several research tools (an LLM council — ChatGPT, Gemini, Claude, Perplexity deep research), with a fixed answer table so the responses can be consolidated. Use when a question needs a literature-grade sweep beyond one agent's search, or when the user asks for a deep research or DR prompt.
+description: Draft one Deep Research (DR) prompt to send unchanged to an LLM council (ChatGPT, Gemini, Claude, Perplexity) with a fixed answer table. Use for a literature-grade sweep, or when asked for a deep research or DR prompt.
 ---
 
 # Deep Research prompt
