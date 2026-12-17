@@ -481,6 +481,14 @@ thinks at all (~$0.169/call measured here) against ~$0.0005 for a bare Haiku cal
 
 `--dry-prompt` renders the exact prompt without a key or a token, so it can be reviewed and diffed.
 
+The key comes from `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` in the environment when either is
+set. Otherwise the composer reads the `ANTHROPIC_API_KEY` line of a key file: `$PM_NUDGE_KEY_FILE`,
+else `~/.config/anthropic/env`. Launchers strip secret-named variables, so the composer must not
+depend on inheriting one. The file holds `export ANTHROPIC_API_KEY=...` or
+`ANTHROPIC_API_KEY=...` (quotes allowed, last line wins); it is parsed, never sourced. A file that
+is not a regular file, not owned by the user, or open to group or others is refused. No key and
+no file exits 1 and names the places it looked. No message carries the key or a line of the file.
+
 Facts fed to it: the campaign label, the PM's working directory and how long it has been quiet, the
 labels of workers still present, the labels of workers whose panes have closed *since the quiet
 window opened* (tracked in `pm-nudge/<ws>.seen`, so "all five finished" stays sayable after the
@@ -534,7 +542,7 @@ never `python3`. Two traps the installer works around, both live on this machine
 Env tunables: `PM_NUDGE_DEBOUNCE=300`, `PM_NUDGE_COOLDOWN=7200`, `PM_NUDGE_MAX_CHARS=240`,
 `PM_NUDGE_COMPOSE_TIMEOUT=30`, `PM_NUDGE_PM_RE`, `PM_NUDGE_WORKER_RE`,
 `PM_NUDGE_HERDR`, `PM_NUDGE_VENV`, `PM_NUDGE_PY`, `PM_NUDGE_PY_ARGS`, `PM_NUDGE_COMPOSER`,
-`PM_NUDGE_DIGEST`, `PM_NUDGE_DIGEST_MAX_AGE`. Log: `$AUTODEV_HOME/logs/pm-nudge.log`.
+`PM_NUDGE_DIGEST`, `PM_NUDGE_DIGEST_MAX_AGE`, `PM_NUDGE_KEY_FILE`. Log: `$AUTODEV_HOME/logs/pm-nudge.log`.
 
 ### What the rule actually selects here
 

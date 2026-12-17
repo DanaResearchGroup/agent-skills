@@ -619,12 +619,15 @@ echo "== the composer degrades instead of throwing =="
 setup_nudge
 if command -v python3 >/dev/null 2>&1; then
   out=$(printf 'not json at all' | env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN \
-        python3 "$BIN/pm-nudge-compose.py" 2>&1); rc=$?
+        HOME="$SB/home" PM_NUDGE_KEY_FILE="$SB/no-key-file" python3 "$BIN/pm-nudge-compose.py" 2>&1); rc=$?
   assert_eq "malformed facts exit non-zero" "$rc" "1"
   assert_contains "with a one-line diagnostic" "$out" "pm-nudge-compose:"
   assert_not_contains "and no traceback" "$out" "Traceback"
 
+  # HOME and PM_NUDGE_KEY_FILE point into the sandbox: with no env key the
+  # composer falls back to a key file, and the real one must never be read.
   out=$(printf '{"baseline":"x"}' | env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN \
+        HOME="$SB/home" PM_NUDGE_KEY_FILE="$SB/no-key-file" \
         python3 "$BIN/pm-nudge-compose.py" 2>&1); rc=$?
   assert_eq "a missing API key exits non-zero" "$rc" "1"
   assert_not_contains "without a traceback" "$out" "Traceback"
@@ -700,7 +703,8 @@ with unittest.mock.patch.object(anthropic, "Anthropic", _FakeClient), \
          sys, "stdin",
          unittest.mock.MagicMock(read=lambda: '{"baseline":"anchor"}'),
      ), \
-     unittest.mock.patch.dict("os.environ", {"ANTHROPIC_API_KEY": "sk-test-not-real"}):
+     unittest.mock.patch.dict("os.environ", {"ANTHROPIC_API_KEY": "sk-test-not-real",
+                                             "PM_NUDGE_KEY_FILE": "/nonexistent/key-file"}):
     try:
         mod.main()
     except SystemExit:
