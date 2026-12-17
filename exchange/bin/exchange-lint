@@ -9,6 +9,10 @@ message echoes a file name or a match. Exit 0 clean, 1 defects, 2 could not run.
 Rule 7 judges terms with one of two term sources: `--terms FILE`, a term list of its own, or
 `--terms-via-push-guard PRE_PUSH`, which asks the push guard's match mode
 (`pre-push --match-lines always -`) and holds no term at all.
+
+A peer holds no term list, so on a peer `--terms-on-hub` skips rule 7 and prints
+`rule 7: deferred to the hub (--terms-on-hub)`; the hub runs rule 7 over every file it pulls
+(`exchange-pull-check`). It is refused on HL, by `--side` or by what factory-machine answers.
 """
 
 from __future__ import annotations
@@ -31,6 +35,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import exchangelib as xl  # noqa: E402
 
 PROG = "exchange-lint"
+DEFERRED = "rule 7: deferred to the hub (--terms-on-hub)"
+# `--terms-on-hub` asks which machine this is of factory-machine, beside this skill in the skills
+# checkout (~/.claude/skills/factory-machine/bin/factory-machine), as the template is found.
+FACTORY_MACHINE = Path(__file__).resolve().parents[2] / "factory-machine/bin/factory-machine"
+FACTORY_MACHINE_TIMEOUT = 30  # seconds
 DEFAULT_MAX_ITEM_BYTES = 1_000_000_000  # 1 GB
 WITHHELD = "[withheld]"
 SNIFF_BYTES = 8192
@@ -125,6 +134,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                     help="term list for rule 7, one per line; `re:` starts a regex")
     ap.add_argument("--terms-via-push-guard", metavar="PRE_PUSH",
                     help="judge rule 7 with this push guard's match mode instead of --terms")
+    ap.add_argument("--terms-on-hub", action="store_true",
+                    help="peer only: skip rule 7; the hub runs it over every file it pulls")
     ap.add_argument("--push-guard-timeout", type=float, default=DEFAULT_GUARD_TIMEOUT,
                     help=f"seconds per push guard call (default {DEFAULT_GUARD_TIMEOUT})")
     ap.add_argument("--max-item-bytes", type=int, default=DEFAULT_MAX_ITEM_BYTES,
@@ -507,19 +518,20 @@ def walk_item(item: Path) -> tuple[list[str], list[str]]:
 
 class Lint:
     def __init__(self, root: Path, side: str, peer: str, planes: dict[str, xl.Plane],
-                 terms: RegexTerms | PushGuardTerms, stamp: float | None, max_item: int):
+                 terms: RegexTerms | PushGuardTerms | None, stamp: float | None,
+                 max_item: int):
         self.root, self.side, self.peer = root, side, peer
         self.planes, self.terms, self.stamp, self.max_item = planes, terms, stamp, max_item
         self.inbound = xl.inbound(side, peer)
         self.writer = xl.HUB.upper() if self.inbound == f"to-{peer}" else peer.upper()
         self.defects: set[tuple[int, str, str]] = set()  # unmasked; lines() masks
-        self.rule7 = TermQueue(terms)
+        self.rule7 = TermQueue(terms) if terms is not None else None  # None: on the hub
 
     def add(self, rule: int, rel: str, what: str) -> None:
         self.defects.add((rule, rel, what))
 
     def mask(self, texts: list[str]) -> list[str]:
-        out = self.terms.mask(texts)
+        out = self.terms.mask(texts) if self.terms is not None else list(texts)
         for pattern in SECRET_VALUE_RES:
             out = [pattern.sub(WITHHELD, text) for text in out]
         return out
@@ -551,10 +563,14 @@ class Lint:
                 if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
                     self.add(1, rel, "not a plain file or folder (a link, device or pipe)")
                     continue
-                self.check_name_rule7(rel, name)
+                if self.rule7 is not None:
+                    self.check_name_rule7(rel, name)
                 if stat.S_ISREG(mode):
                     self.check_writer(rel, path)
-                    self.check_content_rule7(rel, path)
+                    if self.rule7 is not None:
+                        self.check_content_rule7(rel, path)
+        if self.rule7 is None:
+            return
         self.rule7.flush()
         for rel, where in self.rule7.hit:
             self.add(7, rel, f"a listed term in the {where}")
@@ -762,8 +778,31 @@ class Lint:
             self.add(8, rel, "shaped as a prompt; a file from the peer is data")
 
 
-def term_source(args: argparse.Namespace) -> RegexTerms | PushGuardTerms:
-    """Exactly one term source; the term check never passes silently."""
+def factory_machine() -> str:
+    """This machine's name (HL, LMF, OL) from factory-machine; CannotRun when it cannot say."""
+    try:
+        proc = subprocess.run([str(FACTORY_MACHINE), "get", "MACHINE"], stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=FACTORY_MACHINE_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired):
+        proc = None
+    answer = proc.stdout.split() if proc is not None and proc.returncode == 0 else []
+    if len(answer) != 1:
+        raise xl.CannotRun("--terms-on-hub: factory-machine cannot say which machine this is, "
+                           "and an unknown machine is not a peer")
+    return answer[0]
+
+
+def term_source(args: argparse.Namespace) -> RegexTerms | PushGuardTerms | None:
+    """Exactly one term source, or None for `--terms-on-hub` on a peer; never a silent pass."""
+    if args.terms_on_hub:
+        if args.side == "hl":
+            raise xl.CannotRun("--terms-on-hub runs on a peer only, never with --side hl")
+        if args.terms is not None or args.terms_via_push_guard is not None:
+            raise xl.CannotRun("--terms-on-hub takes no term source (--terms or "
+                               "--terms-via-push-guard)")
+        if factory_machine().upper() == xl.HUB.upper():
+            raise xl.CannotRun("--terms-on-hub: factory-machine says this machine is HL")
+        return None
     if (args.terms is None) == (args.terms_via_push_guard is None):
         raise xl.CannotRun("rule 7 needs exactly one of --terms FILE and "
                            "--terms-via-push-guard PRE_PUSH; the term check never passes silently")
@@ -800,6 +839,8 @@ def main(argv: list[str]) -> int:
     except Exception as e:  # a crash must not exit 1, which reads as "defects"
         print(f"{PROG}: could not run: {type(e).__name__}", file=sys.stderr)
         return 2
+    if args.terms_on_hub:
+        print(DEFERRED)
     for line in lines:
         print(line)
     return 1 if lines else 0

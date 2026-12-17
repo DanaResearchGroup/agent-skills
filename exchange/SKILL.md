@@ -10,7 +10,8 @@ HL it is `~/exchange/<peer>/`; on the peer it is `~/exchange/hl/`. The tree is t
 ends. Its `AGENTS.md`, written from [`templates/AGENTS.md.tmpl`](templates/AGENTS.md.tmpl), states
 the tree and the nine rules for an agent that lands there. Read that template for the rules.
 
-This skill has no transport. Nothing here copies, syncs or schedules.
+This skill has no transport. Nothing here copies, syncs or schedules. Whatever pulls a peer's
+files to HL runs the hub check after each pull (below).
 
 ## Write a tree
 
@@ -40,7 +41,8 @@ Exit 0 written, 2 could not run.
 
 - Rule 7 needs exactly one term source: `--terms FILE` or `--terms-via-push-guard PRE_PUSH`
   (next section). With neither or both, the lint refuses to run, so the term check never passes
-  silently. It never prints a term: a path that holds a term or a secret value prints with that
+  silently. The one exception is a peer, which leaves rule 7 to the hub with `--terms-on-hub`
+  (§ Rule 7 on a peer). It never prints a term: a path that holds a term or a secret value prints with that
   part as `[withheld]`.
 - `--terms FILE`: one term per line, matched as a whole word in any case; a line `re:<regex>` is
   a regex. `#` starts a comment.
@@ -85,6 +87,55 @@ expanded and a relative path is from the working folder; a bare name is not look
   word prints as in `--terms` mode (`to-[withheld]/`); a term across pieces withholds the whole
   piece.
 - The real guard spends about 1 ms per line per term, so a tree with much text takes minutes.
+
+## Rule 7 on a peer
+
+A peer holds no term list, and no copy of it may exist there. So on a peer, rule 7 runs on HL,
+and a tool on the peer that lints before it writes uses `--terms-on-hub`:
+
+```bash
+~/.claude/skills/exchange/bin/exchange-lint ~/exchange/hl --side peer --peer lmf --terms-on-hub
+```
+
+- Rule 7 is skipped: no term check, and no secret-shape check either. Every other rule runs as
+  before, and the exit codes are the same.
+- Every run that gets to check the tree prints `rule 7: deferred to the hub (--terms-on-hub)` to
+  stdout as its first line, also on a clean tree, which still exits 0. The line has no second
+  `: `, so it does not parse as a defect line.
+- Refused, exit 2 with one line, in three cases: with `--side hl`; with a term source
+  (`--terms` or `--terms-via-push-guard`); and when this machine is not known to be a peer. The
+  lint asks `factory-machine get MACHINE`, found beside this skill in the skills checkout
+  (`~/.claude/skills/factory-machine/bin/factory-machine`). An answer of `HL`, an exit other
+  than 0, a missing tool, or an empty answer is a refusal, whatever `--side` says.
+- Masking: with no term list, a term in a printed path prints as it is. Secret values are still
+  masked.
+
+## The hub check after a pull
+
+What a peer wrote has had no term check. So on HL, after each pull into `~/exchange/<peer>/`,
+and before any file from the pulled `to-hl/` is taken in (opened, copied out, moved or shown),
+run:
+
+```bash
+~/.claude/skills/exchange/bin/exchange-pull-check ~/exchange/lmf
+```
+
+It runs `exchange-lint --side hl` over the whole tree, so rule 7 reads every file in `to-hl/`.
+The peer is the folder name unless `--peer` names it. The term source is
+`--terms-via-push-guard` with the push guard beside this skill
+(`~/.claude/skills/push-guard/bin/pre-push`), unless `--terms FILE` or
+`--terms-via-push-guard PRE_PUSH` names another. `--planes` and `--push-guard-timeout` pass to
+the lint. It prints the lint's lines unchanged and exits with its code.
+
+| Exit | What the hub does |
+|---|---|
+| 0 | take the pull in |
+| 1 | take in no file that a defect line names; the line is printed, with a term as `[withheld]` |
+| 2 | take in nothing from this pull; the check could not run |
+
+A path masked as `[withheld]` can stand for more than one file. Then take in none of the files
+it can stand for. No pull tool exists in the skills repo yet. When one is written, it runs this
+check after each pull and holds back what the check names.
 
 ## The transfer stamp
 

@@ -23,6 +23,7 @@ from pathlib import Path
 BIN = Path(__file__).resolve().parent.parent / "bin"
 LINT = BIN / "exchange-lint"
 INIT = BIN / "exchange-init"
+PULL_CHECK = BIN / "exchange-pull-check"
 FAKE_GUARD = Path(__file__).resolve().parent / "fixtures" / "fake-pre-push"
 
 PLANES = """\
@@ -77,6 +78,7 @@ def lint_module():
 XL = lint_module()
 
 DEFECT_LINE = re.compile(r"^rule [1-8]: \S.*: \S.*$")
+DEFERRED = "rule 7: deferred to the hub (--terms-on-hub)"
 
 
 def listing(root: Path) -> list[str]:
@@ -1182,6 +1184,190 @@ class TestRule7PushGuard(Base):
         env = {"PATH": f"{self.guard.parent}{os.pathsep}{os.environ.get('PATH', '')}"}
         r = self.guard_lint(guard="pre-push", env=env, cwd=self.tmp)
         self.assertGuardFails(r, self.NOT_EXECUTABLE)
+
+
+def copy_skill(skills: Path) -> Path:
+    """A copy of the exchange skill in a scratch skills folder; returns its bin folder."""
+    shutil.copytree(BIN.parent, skills / "exchange",
+                    ignore=shutil.ignore_patterns("test", "__pycache__"))
+    return skills / "exchange" / "bin"
+
+
+class TestTermsOnHub(Base):
+    """`--terms-on-hub`: a peer skips rule 7 and leaves it to the hub's pull check.
+
+    The lint asks factory-machine, found beside the exchange skill, which machine this is. Each
+    test runs a copy of the skill in a scratch skills folder, with a fake factory-machine or none.
+    """
+
+    side = "peer"
+    ALARM = "to-hl/gates/alpha/2026.11.25 c Zorblax Alarm.md"
+
+    def setUp(self):
+        super().setUp()
+        skills = self.tmp / "skills"
+        self.lint_copy = copy_skill(skills) / "exchange-lint"
+        self.fm = skills / "factory-machine" / "bin" / "factory-machine"
+        self.fm_log = self.tmp / "factory-machine.log"
+        self.fake_machine("LMF")
+
+    def fake_machine(self, answer: str | None, code: int = 0):
+        """A factory-machine that prints `answer` and exits `code`; None removes it."""
+        if answer is None:
+            shutil.rmtree(self.fm.parent.parent)
+            return
+        self.fm.parent.mkdir(parents=True, exist_ok=True)
+        self.fm.write_text(f'#!/bin/sh\necho "$*" >> "{self.fm_log}"\n'
+                           f'echo "{answer}"\nexit {code}\n')
+        self.fm.chmod(0o755)
+
+    def hub_lint(self, *extra, side=None):
+        args = [sys.executable, str(self.lint_copy), str(self.tree), "--side", side or self.side,
+                "--peer", "lmf", "--planes", str(self.planes), "--terms-on-hub"]
+        return subprocess.run(args + list(extra), capture_output=True, text=True)
+
+    def assertRefused(self, r, needle: str):
+        self.assertCannotRun(r)
+        self.assertIn(needle, r.stderr)
+        self.assertEqual(len(r.stderr.splitlines()), 1, r.stderr)
+
+    def test_term_in_a_name_is_left_to_the_hub_and_other_rules_still_run(self):
+        self.build_clean()
+        self.write(self.ALARM, "zorblax rang\n")
+        self.write("to-hl/gates/alpha/undated alarm.md")
+        r = self.hub_lint()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        lines = r.stdout.splitlines()
+        self.assertEqual(lines.count(DEFERRED), 1, r.stdout)
+        defects = [line for line in lines if line != DEFERRED]
+        self.assertFalse([line for line in defects if line.startswith("rule 7:")], r.stdout)
+        self.assertIn("rule 4: to-hl/gates/alpha/undated alarm.md: ", "\n".join(defects))
+        for line in defects:
+            self.assertRegex(line, DEFECT_LINE)
+        self.assertEqual(self.fm_log.read_text(), "get MACHINE\n")
+
+    def test_clean_tree_passes_and_still_prints_the_deferral(self):
+        self.build_clean()
+        r = self.hub_lint()
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, DEFERRED + "\n", ""))
+
+    def test_fresh_peer_tree_passes(self):
+        self.assertEqual(self.init().returncode, 0)
+        r = self.hub_lint()
+        self.assertEqual((r.returncode, r.stdout), (0, DEFERRED + "\n"), r.stderr)
+
+    def test_side_hl_is_refused(self):
+        self.build_clean()
+        self.assertRefused(self.hub_lint(side="hl"), "--side hl")
+
+    def test_with_terms_is_refused(self):
+        self.build_clean()
+        self.assertRefused(self.hub_lint("--terms", str(self.terms)), "term source")
+
+    def test_with_push_guard_is_refused(self):
+        self.build_clean()
+        guard = self.tmp / "pre-push"
+        shutil.copy(FAKE_GUARD, guard)
+        guard.chmod(0o755)
+        self.assertRefused(self.hub_lint("--terms-via-push-guard", str(guard)), "term source")
+
+    def test_factory_machine_saying_hl_is_refused(self):
+        self.build_clean()
+        self.fake_machine("HL")
+        self.assertRefused(self.hub_lint(), "factory-machine says this machine is HL")
+        self.assertEqual(self.fm_log.read_text(), "get MACHINE\n")
+
+    def test_factory_machine_missing_is_refused(self):
+        self.build_clean()
+        self.fake_machine(None)
+        self.assertRefused(self.hub_lint(), "factory-machine cannot say")
+
+    def test_factory_machine_erroring_is_refused(self):
+        self.build_clean()
+        self.fake_machine("machine.env: MACHINE missing", code=2)
+        self.assertRefused(self.hub_lint(), "factory-machine cannot say")
+
+    def test_factory_machine_saying_nothing_is_refused(self):
+        self.build_clean()
+        self.fake_machine("")
+        self.assertRefused(self.hub_lint(), "factory-machine cannot say")
+
+    def test_hub_pull_check_catches_what_the_peer_deferred(self):
+        self.build_clean()
+        self.write(self.ALARM, "zorblax rang\n")
+        r = self.hub_lint()
+        self.assertEqual((r.returncode, r.stdout), (0, DEFERRED + "\n"), r.stderr)
+        peer_tree, self.tree = self.tree, self.tmp / "lmf"
+        self.assertEqual(self.init(side="hl").returncode, 0)
+        shutil.copytree(peer_tree / "to-hl", self.tree / "to-hl", dirs_exist_ok=True)
+        (self.tree / ".last-transfer").write_text(STAMP + "\n")  # the pull's stamp
+        for p in self.tree.rglob("*"):
+            os.utime(p, (OLD, OLD))
+        scratch_terms = self.tmp / "scratch-terms"
+        scratch_terms.write_text("zorblax\n")
+        r = subprocess.run([sys.executable, str(PULL_CHECK), str(self.tree), "--planes",
+                            str(self.planes), "--terms", str(scratch_terms)],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(r.stdout, "rule 7: to-hl/gates/alpha/2026.11.25 c [withheld] Alarm.md: "
+                                   "a listed term in the content\n"
+                                   "rule 7: to-hl/gates/alpha/2026.11.25 c [withheld] Alarm.md: "
+                                   "a listed term in the name\n")
+        self.assertIn("exchange-pull-check: ", r.stderr)
+        self.assertNotIn("zorblax", (r.stdout + r.stderr).lower())
+
+
+class TestPullCheck(Base):
+    """`exchange-pull-check TREE`: the hl-side lint, rule 7 with terms, after each pull."""
+
+    def setUp(self):
+        super().setUp()
+        self.tree = self.tmp / "lmf"
+        self.build_clean()
+
+    def pull_check(self, *extra, cwd=None, env=None):
+        return subprocess.run([sys.executable, str(PULL_CHECK), str(self.tree), "--planes",
+                               str(self.planes), *extra],
+                              capture_output=True, text=True, cwd=cwd, env=env)
+
+    def test_clean_pull_passes(self):
+        r = self.pull_check("--terms", str(self.terms))
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+
+    def test_peer_comes_from_the_folder_name(self):
+        self.write("to-hl/gates/alpha/2026.11.25 c Quux Corp Note.md")
+        r = self.pull_check("--terms", str(self.terms))
+        self.assertIn("rule 7: to-hl/gates/alpha/2026.11.25 c [withheld] Note.md: a listed term "
+                      "in the name", self.defects(r))
+
+    def test_named_peer_overrides_the_folder_name(self):
+        r = self.pull_check("--terms", str(self.terms), "--peer", "ol")
+        self.assertRule(r, 1, "to-lmf")  # a tree for lmf linted as ol's has a stray folder
+
+    def test_default_term_source_is_the_push_guard_beside_the_skill(self):
+        skills = self.tmp / "skills"
+        pull_check = copy_skill(skills) / "exchange-pull-check"
+        guard = skills / "push-guard" / "bin" / "pre-push"
+        guard.parent.mkdir(parents=True)
+        shutil.copy(FAKE_GUARD, guard)
+        guard.chmod(0o755)
+        log = self.tmp / "guard.log"
+        env = {**os.environ, "FAKE_PRE_PUSH_LOG": str(log), "FAKE_PRE_PUSH_MODE": ""}
+        self.write("to-hl/gates/alpha/2026.11.25 c Zorblax Note.md")
+        r = subprocess.run([sys.executable, str(pull_check), str(self.tree), "--planes",
+                            str(self.planes)], capture_output=True, text=True, env=env)
+        self.assertRule(r, 7, "to-hl/gates/alpha/2026.11.25 c [withheld] Note.md")
+        self.assertTrue(log.exists())
+
+    def test_missing_default_push_guard_cannot_run(self):
+        pull_check = copy_skill(self.tmp / "skills") / "exchange-pull-check"
+        r = subprocess.run([sys.executable, str(pull_check), str(self.tree), "--planes",
+                            str(self.planes)], capture_output=True, text=True)
+        self.assertCannotRun(r)
+        self.assertIn("does not name an executable file", r.stderr)
+
+    def test_terms_on_hub_is_refused(self):
+        self.assertCannotRun(self.pull_check("--terms-on-hub"), "exchange-pull-check")
 
 
 if __name__ == "__main__":
