@@ -58,11 +58,18 @@ expanded and a relative path is from the working folder; a bare name is not look
 
 - Every name and every line that rule 7 reads goes to the guard on stdin, in batches of 2000
   lines or 1 MiB of UTF-8, each distinct line once. Nothing goes as an argument.
-- In this mode rule 7 reads every regular file, text or not. A file goes as pieces: split at
-  each newline and NUL byte, and a longer run cut into pieces of at most 4096 bytes. Bytes that
-  are not UTF-8 go as U+FFFD. Each cut piece repeats the last 256 bytes of the one before, so a
-  term of up to 256 bytes that crosses a cut is still seen; a longer term can be missed there.
-  Once a file hits, the lint stops reading it. Secret shapes are still sought in text files only.
+- In this mode rule 7 reads every regular file. A text file goes whole. A binary file (a NUL
+  byte in its first 8 KB) is mostly noise: compressed bytes (PNG, PDF streams, archives, HDF5)
+  hold a short term by chance. So only its runs of 16 or more printable characters go, found in
+  UTF-8 (printable ASCII, tab, and valid multi-byte characters), UTF-16LE and UTF-16BE (each
+  code unit a printable Latin-1 character or tab).
+- Content goes as pieces: split at each newline and NUL byte, and a longer run cut into pieces of
+  at most 4096 bytes. Bytes that are not UTF-8 go as U+FFFD. Each cut piece repeats the last 256
+  bytes of the one before. Once a file hits, the lint stops reading it. Secret shapes are still
+  sought in text files only.
+- What this mode misses: a term longer than 256 bytes across a cut; and in a binary file, a term
+  in a run shorter than 16 characters, in another encoding (UTF-16 outside Latin-1, UTF-32, any
+  legacy code page), or compressed.
 - It fails closed: exit 2 when the guard is missing or not executable, exits other than 0 or 1,
   gives a garbled or missing verdict, a verdict count other than the line count, an exit that
   disagrees with its verdicts, or runs over `--push-guard-timeout` seconds per call (default
@@ -88,6 +95,7 @@ local to each side too: it names the side, so the lint compares it with this sid
 - Files inside a data item have free names; the item folder and its manifest carry the rules.
 - Rule 2 compares file times only; a new empty folder is not a defect.
 - With `--terms`, rule 7 reads text files only (no NUL byte in the first 8 KB), so UTF-16 text
-  and a term after a NUL near the start are not scanned. The push guard mode reads every file.
+  and a term after a NUL near the start are not scanned. The push guard mode reads every file,
+  a binary one by its printable runs (see above).
 - Rule 8's shape test reads the first 8 KB: front matter with a `description:`, an opening like
   "You are a/the …" or "Your task", or the phrase "paste below this line".

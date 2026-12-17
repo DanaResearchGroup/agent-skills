@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import hashlib
+import itertools
 import os
 import posixpath
 import re
@@ -45,6 +46,17 @@ GUARD_PIECE_BYTES = 4096
 GUARD_PIECE_OVERLAP = 256
 GUARD_READ_BYTES = 1 << 16
 GUARD_PIECE_SPLIT_RE = re.compile(rb"[\n\0]")
+# A binary file (a NUL in its first SNIFF_BYTES) holds noise: compressed or packed bytes hit a
+# short term by chance. Only its runs of GUARD_MIN_RUN or more printable characters go to the
+# guard, found in three encodings: UTF-8 (printable ASCII, tab, and any valid multi-byte
+# character but the C1 controls), UTF-16LE and UTF-16BE (each code unit a printable Latin-1
+# character or tab; any other code unit would make most byte pairs of noise a character).
+GUARD_MIN_RUN = 16
+_UTF8_CHAR = (rb"[\t\x20-\x7e]|\xc2[\xa0-\xbf]|[\xc3-\xdf][\x80-\xbf]"
+              rb"|\xe0[\xa0-\xbf][\x80-\xbf]|[\xe1-\xec\xee\xef][\x80-\xbf]{2}"
+              rb"|\xed[\x80-\x9f][\x80-\xbf]|\xf0[\x90-\xbf][\x80-\xbf]{2}"
+              rb"|[\xf1-\xf3][\x80-\xbf]{3}|\xf4[\x80-\x8f][\x80-\xbf]{2}")
+_LATIN1_CHAR = rb"[\t\x20-\x7e\xa0-\xff]"
 DEFAULT_GUARD_TIMEOUT = 300  # seconds per call
 GUARD_VERDICT_RE = re.compile(r"([01])\t([0-9]+)")
 # To mask a hit without knowing where the term sits, the guard judges ever smaller pieces: path
@@ -179,17 +191,30 @@ class PushGuardTerms:
     """
 
     batch_lines = GUARD_BATCH_LINES
-    reads_binary = True  # rule 7 reads every regular file, text or not
+    reads_binary = True  # rule 7 reads every regular file: a binary one by its printable runs
 
     @staticmethod
     def content_lines(fh: BinaryIO) -> Iterator[str]:
-        """The file as pieces the guard judges as lines (see GUARD_PIECE_BYTES); none is empty.
+        """A text file whole, as pieces the guard judges as lines (see `pieces`)."""
+        yield from PushGuardTerms.pieces(iter(lambda: fh.read(GUARD_READ_BYTES), b""))
+
+    @staticmethod
+    def binary_lines(fh: BinaryIO) -> Iterator[str]:
+        """A binary file's printable runs (see GUARD_MIN_RUN), one encoding after the other."""
+        for scan in RUN_SCANS:
+            fh.seek(0)
+            yield from PushGuardTerms.pieces(scan.runs(iter(lambda: fh.read(GUARD_READ_BYTES),
+                                                            b"")))
+
+    @staticmethod
+    def pieces(blocks: Iterator[bytes]) -> Iterator[str]:
+        """Bytes as pieces the guard judges as lines (see GUARD_PIECE_BYTES); none is empty.
 
         The guard deletes NUL and splits at newlines, so both split here and never join two
         pieces. Bytes that are not UTF-8 become U+FFFD; the guard judges every other byte.
         """
         run = b""
-        for block in iter(lambda: fh.read(GUARD_READ_BYTES), b""):
+        for block in blocks:
             parts = GUARD_PIECE_SPLIT_RE.split(run + block)
             run = parts.pop()  # may go on in the next block
             for part in parts:
@@ -310,6 +335,56 @@ class PushGuardTerms:
         joined = ["".join(ps) for ps in parts]
         # A term across parts, or in a separator, still hits: withhold the whole piece.
         return [WITHHELD if v else j for j, v in zip(joined, self.hits(joined))]
+
+
+class RunScan:
+    """Runs of GUARD_MIN_RUN or more printable characters in one encoding, read as a stream.
+
+    `runs` yields the runs as UTF-8 text, each closed by a newline, so `pieces` cuts each run on
+    its own. A run that reaches the end of a block stays open: its text so far is yielded at once
+    and the rest follows from the next block, so a run of any length takes bounded memory.
+    """
+
+    def __init__(self, char: bytes, unit: int, codec: str):
+        self.run_re = re.compile(b"(?:%s){%d,}" % (char, GUARD_MIN_RUN))
+        self.more_re = re.compile(b"(?:%s)*" % char)
+        self.unit = unit  # the most bytes one character takes
+        self.codec = codec
+        self.tail = GUARD_MIN_RUN * unit  # holds a run's start that a block cut short
+
+    def text(self, raw: bytes) -> bytes:
+        return raw if self.codec == "utf-8" else raw.decode(self.codec).encode("utf-8")
+
+    def runs(self, blocks: Iterator[bytes]) -> Iterator[bytes]:
+        buf, open_run = b"", False
+        for block in itertools.chain(blocks, [None]):
+            final = block is None
+            buf += block or b""
+            pos = 0
+            if open_run:
+                end = self.more_re.match(buf).end()
+                if not final and len(buf) - end < self.unit:  # the run may go on
+                    yield self.text(buf[:end])
+                    buf = buf[end:]
+                    continue
+                yield self.text(buf[:end]) + b"\n"
+                open_run, pos = False, end
+            for m in self.run_re.finditer(buf, pos):
+                if not final and len(buf) - m.end() < self.unit:  # the run may go on
+                    yield self.text(m[0])
+                    open_run, buf = True, buf[m.end():]
+                    break
+                yield self.text(m[0]) + b"\n"
+                pos = m.end()
+            else:
+                buf = buf[max(pos, len(buf) - self.tail):]
+
+
+RUN_SCANS = (
+    RunScan(_UTF8_CHAR, 4, "utf-8"),
+    RunScan(_LATIN1_CHAR + rb"\x00", 2, "utf-16-le"),
+    RunScan(rb"\x00" + _LATIN1_CHAR, 2, "utf-16-be"),
+)
 
 
 class TermQueue:
@@ -479,7 +554,8 @@ class Lint:
             return
         owner, secret = (rel, "content"), False
         with open(path, "rb") as fh:
-            for line in self.terms.content_lines(fh):
+            lines = self.terms.content_lines(fh) if text else self.terms.binary_lines(fh)
+            for line in lines:
                 self.rule7.put(owner, line)  # the guard splits off a newline
                 # Secret shapes are looked for in text files only, in either mode.
                 secret = secret or (text and any(p.search(line) for p in SECRET_VALUE_RES))

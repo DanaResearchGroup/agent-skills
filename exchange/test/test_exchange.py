@@ -34,6 +34,8 @@ gamma example/gamma method hl-only
 # Synthetic terms only: two literals (one not ASCII), one regex line.
 TERMS = "zorblax\nblörp\nre:quux[- ]?corp\n"
 SECRET_TERM = "zorblax"
+# A binary file with a listed term in a printable run of GUARD_MIN_RUN or more characters.
+BINARY_HIT = b"\0\x01see zorblax in this run\0\x01"
 
 OLD = time.mktime((2026, 1, 1, 0, 0, 0, 0, 0, -1))
 STAMP = "2026-06-01T00:00:00Z"
@@ -843,37 +845,106 @@ class TestRule7PushGuard(Base):
         r = self.guard_lint("--push-guard-timeout", str(timeout))
         self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
         self.assertLess(time.monotonic() - start, timeout)
-        self.assertGreater(len(self.calls()), 2)  # the content was read, in several batches
 
     def test_binary_hit_stops_the_read_early(self):
         """Once a binary file hits, the lint stops reading it, at the first batch that holds the
         hit. Counted in-process: the queue also stops sending a hit file's pieces to the guard,
         so the guard's call log cannot tell a stopped read from a skipped send."""
         rng = random.Random(11)
-        tail = b"\n".join(b"%d-%x" % (n, rng.getrandbits(64)) for n in range(40_000))
-        path = self.write_bytes(f"{self.GATE}/2026.11.25 b Early.md", b"\0zorblax\n" + tail)
+        tail = b"\n".join(b"%06d-%016x" % (n, rng.getrandbits(64)) for n in range(40_000))
+        path = self.write_bytes(f"{self.GATE}/2026.11.25 b Early.md",
+                                b"\0zorblax in a long run\n" + tail)
         terms = XL.PushGuardTerms(str(self.guard), 30)
-        read, pieces = [], terms.content_lines
+        read, pieces = [], terms.binary_lines
 
         def counting(fh):
             for piece in pieces(fh):
                 read.append(piece)
                 yield piece
 
-        terms.content_lines = counting
+        terms.binary_lines = counting
         lint = XL.Lint(self.tree, "hl", "lmf", {}, terms, None, 10 ** 9)
         lint.check_content_rule7(f"{self.GATE}/Early", path)
         lint.rule7.flush()
         self.assertIn((f"{self.GATE}/Early", "content"), lint.rule7.hit)
         self.assertEqual(len(read), XL.GUARD_BATCH_LINES)  # of 40001 pieces
 
+    # A binary file sends only its printable runs of GUARD_MIN_RUN or more (rework r2).
+
+    def test_random_bytes_do_not_hit_a_short_term_found_in_them(self):
+        """Compressed files look random; a 3-letter term occurs in 20 MB of noise by chance."""
+        data = b"\0" + random.Random(1097).randbytes(20_000_000)
+        rel = f"{self.GATE}/2026.11.25 b Noise.md"
+        # A 3-letter term that occurs in the raw bytes, and in no name or text of the tree.
+        tree_text = " ".join(str(p.relative_to(self.tree)) + " " + (
+            p.read_text() if p.is_file() else "") for p in self.tree.rglob("*")).lower()
+        tree_text += " " + rel.lower() + " run.md"
+        term = next(m[0].decode() for m in re.finditer(rb"[a-z]{3}", data)
+                    if m[0].decode() not in tree_text)
+        self.assertIn(term.encode(), data)
+        self.write_bytes(rel, data)
+        r = self.guard_lint(env={"FAKE_PRE_PUSH_TERM": term})
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+        # The same term in a run of 18 hits, so the term reaches the guard as listed.
+        self.write_bytes(f"{self.GATE}/2026.11.25 b Run.md", b"\0\x01" + term.encode() * 6 + b"\0")
+        lines = self.defects(self.guard_lint(env={"FAKE_PRE_PUSH_TERM": term}))
+        self.assertEqual(lines, [f"rule 7: {self.GATE}/2026.11.25 b Run.md: "
+                                 "a listed term in the content"])
+
+    def noise_with(self, run: bytes) -> bytes:
+        """Binary noise with `run` in its middle, cut off from the noise on both sides."""
+        rng = random.Random(97)
+        return b"\0" + rng.randbytes(50_000) + b"\x01" + run + b"\x01" + rng.randbytes(50_000)
+
+    def test_term_in_a_run_of_16_in_binary_noise_hits_in_each_encoding(self):
+        # Each UTF-16 run is built so that the other byte order, one byte off, misses the term:
+        # LE starts with it (BE would lose its first character), BE ends with it (LE would lose
+        # its last).
+        runs = {"Utf8": "a run with zorblax in it".encode("utf-8"),
+                "Utf16le": "zorblax starts this run".encode("utf-16-le"),
+                "Utf16be": "this run ends in zorblax".encode("utf-16-be")}
+        for name, run in runs.items():
+            self.write_bytes(f"{self.GATE}/2026.11.25 b {name}.md", self.noise_with(run))
+        lines = self.defects(self.guard_lint())
+        for name in runs:
+            self.assertIn(f"rule 7: {self.GATE}/2026.11.25 b {name}.md: "
+                          "a listed term in the content", lines)
+
+    def test_term_in_a_run_of_15_does_not_hit(self):
+        self.assertEqual(XL.GUARD_MIN_RUN, 16)
+        hits, misses = "zorblax 12345678", "zorblax 1234567"
+        self.assertEqual((len(hits), len(misses)), (16, 15))
+        for enc in ("utf-8", "utf-16-le", "utf-16-be"):
+            tag = enc.replace("-", " ").title().replace(" ", "")
+            self.write_bytes(f"{self.GATE}/2026.11.25 b Short {tag}.md",
+                             self.noise_with(misses.encode(enc)))
+            self.write_bytes(f"{self.GATE}/2026.11.25 b Long {tag}.md",
+                             self.noise_with(hits.encode(enc)))
+        lines = self.defects(self.guard_lint())
+        self.assertEqual(len(lines), 3)
+        self.assertTrue(all(" b Long " in line for line in lines), lines)
+
+    def test_long_runs_cross_read_blocks_in_each_encoding(self):
+        """A run read in blocks of any size gives the same pieces as one read."""
+        text = "x" * 9000 + " zorblax " + "é" * 50
+        step = XL.GUARD_PIECE_BYTES - XL.GUARD_PIECE_OVERLAP
+        for scan, enc in zip(XL.RUN_SCANS, ("utf-8", "utf-16-le", "utf-16-be")):
+            data = b"\x01" + text.encode(enc) + b"\x01"
+            whole = list(XL.PushGuardTerms.pieces(scan.runs(iter([data]))))
+            self.assertEqual("".join(p[:step] for p in whole[:-1]) + whole[-1], text, enc)
+            for size in (1, 3, 7, 4096):
+                blocks = (data[i:i + size] for i in range(0, len(data), size))
+                self.assertEqual(list(XL.PushGuardTerms.pieces(scan.runs(blocks))), whole,
+                                 (enc, size))
+
     def test_binary_in_a_quoted_name_with_spaces(self):
-        self.write_bytes(f"{self.GATE}/2026.11.25 b \"Odd\" Plan's.md", b"\0\x01quux corp\0")
+        self.write_bytes(f"{self.GATE}/2026.11.25 b \"Odd\" Plan's.md",
+                         b"\0\x01see the quux corp file\0")
         self.assertRule(self.guard_lint(), 7, f"{self.GATE}/2026.11.25 b \"Odd\" Plan's.md")
 
     def test_links_in_the_tree_are_never_read(self):
         gate = self.tree / self.GATE
-        target = self.write_bytes("archive/2026-10/target.bin", b"\0zorblax\0")
+        target = self.write_bytes("archive/2026-10/target.bin", BINARY_HIT)
         (gate / "2026.11.25 b Dangling.md").symlink_to(gate / "gone")
         (gate / "2026.11.25 b Loop A.md").symlink_to(gate / "2026.11.25 b Loop B.md")
         (gate / "2026.11.25 b Loop B.md").symlink_to(gate / "2026.11.25 b Loop A.md")
@@ -888,7 +959,7 @@ class TestRule7PushGuard(Base):
         self.assertIn("rule 7: archive/2026-10/target.bin: a listed term in the content", lines)
 
     def test_tree_given_relative_or_with_a_tilde(self):
-        self.write_bytes(f"{self.GATE}/2026.11.25 b Plot Data.md", b"\0\0zorblax\0")
+        self.write_bytes(f"{self.GATE}/2026.11.25 b Plot Data.md", BINARY_HIT)
         want = f"rule 7: {self.GATE}/2026.11.25 b Plot Data.md: a listed term in the content"
         for tree, cwd, env in ((self.tree.name, self.tmp, None),
                                ("~/tree", None, {"HOME": str(self.tmp)})):
@@ -905,7 +976,7 @@ class TestRule7PushGuard(Base):
 
     @unittest.skipIf(os.geteuid() == 0, "root reads any file")
     def test_unreadable_binary_file_cannot_run(self):
-        p = self.write_bytes(f"{self.GATE}/2026.11.25 b Locked.md", b"\0zorblax\0")
+        p = self.write_bytes(f"{self.GATE}/2026.11.25 b Locked.md", BINARY_HIT)
         p.chmod(0)
         self.assertCannotRun(self.guard_lint())
 

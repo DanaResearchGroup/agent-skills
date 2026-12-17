@@ -10,7 +10,8 @@ FAKE_PRE_PUSH_MODE breaks it on purpose: refuse (exit 2), short (one verdict too
 (a verdict that is not `<0|1><TAB><n>`), noeol (the last verdict without its newline), liar
 (exit 0 although a line hits), hang (sleep past any time-out). FAKE_PRE_PUSH_LOG names a file
 that gets one line per call: the call's arguments, a tab, the count of lines it read, a tab, and
-the count of bytes it read on stdin.
+the count of bytes it read on stdin. FAKE_PRE_PUSH_TERM adds one more synthetic term, matched as
+the real guard matches (a substring, any case), so a test can list a short term.
 """
 
 import hashlib
@@ -46,7 +47,13 @@ def main() -> int:
         return 2
     if mode == "hang":
         time.sleep(120)
-    verdicts = [1 if TERMS.search(line.decode("utf-8", "replace")) else 0 for line in lines]
+    extra = os.environ.get("FAKE_PRE_PUSH_TERM", "").lower()
+
+    def hit(line: bytes) -> bool:
+        text = line.decode("utf-8", "replace")
+        return bool(TERMS.search(text)) or bool(extra and extra in text.lower())
+
+    verdicts = [1 if hit(line) else 0 for line in lines]
     rows = [f"{v}\t{n}\n" for n, v in enumerate(verdicts, 1)]
     if mode == "short" and rows:
         rows.pop()
