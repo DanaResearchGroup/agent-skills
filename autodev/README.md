@@ -97,8 +97,9 @@ first `idle` or `done` reading (polling a busy pane up to `AUTODEV_PRECHECK`), g
 the awaiting-human check and the composer guard at the keystroke. A full cycle still confirms
 idle twice. After the compaction lands, the reload line goes at once: no idle wait and no
 `/rename` stands between them. If the guard refuses it as a redraw (`why=changed`) within 120 s of
-the compaction, the cycle retries once the pane settles (idle, two equal reads), up to 6 tries
-over 60 s, before it leaves the reload to the sweep; typed text still refuses (I-1090). A turn
+the compaction, the cycle retries once the pane settles (idle, two equal reads), up to 6 tries,
+with no retry's keys later than 60 s after the refusal (the guard's 30 s quiet wait counts), before
+it leaves the reload to the sweep; typed text still refuses (I-1090). A turn
 completed after the compaction retires a refused reload only when `<sid>.compact-handoff` shows
 the SessionStart hook gave that turn the same handoff. `<sid>.last-abort` holds the latest
 reason a cycle stopped short of its compaction.

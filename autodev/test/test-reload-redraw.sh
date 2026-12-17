@@ -38,6 +38,8 @@ case "${1:-} ${2:-}" in
       printf '{"id":"cli:pane:get","result":{"pane":{"pane_id":"%s","agent_status":"%s","agent_session":{"value":"%s"},"scroll":{"max_offset_from_bottom":0,"offset_from_bottom":0,"viewport_rows":128}},"type":"pane_info"}}\n' \
         "$3" "$(cat "$H/status")" "$(cat "$H/owner")" ;;
   "pane read")
+      # A slow pane takes real seconds to read (the deadline tests).
+      [ -f "$H/read-delay" ] && /bin/sleep "$(cat "$H/read-delay")"
       # A flickering pane shows a new status row on every read.
       if [ -f "$H/flicker" ]; then
         n=$(( $(cat "$H/flicker") + 1 )); echo "$n" > "$H/flicker"
@@ -47,6 +49,7 @@ case "${1:-} ${2:-}" in
       fi ;;
   "pane run")
       printf 'RUN %s\n' "$4" >> "$SB/typed.log"
+      date +%s >> "$SB/run-times"
       if [ "$4" = /compact ]; then
         # The real SessionStart hook runs at the compaction, a second on so
         # its stamp is newer than the watcher's send.
@@ -70,8 +73,12 @@ H="$SB/herdr"
 [ -f "$H/postcompact" ] || exit 0
 step=$(head -n 1 "$H/script")
 sed -i '1d' "$H/script"
+# The deadline tests give the quiet wait real seconds, and note when each ends.
+[ -f "$H/quiet-real" ] && /bin/sleep "$(cat "$H/quiet-real")"
+date +%s >> "$SB/quiet-ends"
 case "$step" in
   screen:*) cp "$H/${step#screen:}.txt" "$H/screen.txt" ;;
+  slow:*)   cp "$H/${step#slow:}.txt" "$H/screen.txt"; echo 2 > "$H/read-delay" ;;
   turn)     printf 'working\n' > "$H/status" ;;
   flicker)  echo 0 > "$H/flicker" ;;
   request)  # the pane redraws and the session files a handoff request
@@ -178,6 +185,83 @@ sweep
 wait_log "RELOAD retry sent"
 assert_eq "the sweep typed the kept reload" "$(reload_typed)" 1
 assert_no_file "the sweep cleared the marker" "$STATE/$SID.reload-pending"
+sandbox_rm
+
+# --- the retry's deadline bounds the send, not just the start (r1) -----------
+# The guard's quiet wait comes before the keys, so a try that starts just inside
+# the deadline used to send well past it. Here the quiet wait and the reads take
+# real seconds (RELOAD_SEND_WAIT says how long the quiet wait is), and the first
+# refusal ends at the first entry of quiet-ends.
+deadline_env() { # $1 = span, $2 = gap, $3 = settle gap, $4 = send wait (= the real quiet wait)
+  export AUTODEV_RELOAD_REDRAW_SPAN=$1 AUTODEV_RELOAD_REDRAW_GAP=$2 \
+         AUTODEV_RELOAD_SETTLE_GAP=$3 AUTODEV_RELOAD_SEND_WAIT=$4
+  printf '%s\n' "$4" > "$SB/herdr/quiet-real"
+}
+deadline_unset() {
+  unset AUTODEV_RELOAD_REDRAW_SPAN AUTODEV_RELOAD_SEND_WAIT
+  export AUTODEV_RELOAD_REDRAW_GAP=0 AUTODEV_RELOAD_SETTLE_GAP=0
+}
+refused_at() { head -n 1 "$SB/quiet-ends"; }
+last_run_at() { tail -n 1 "$SB/run-times"; }
+
+echo "== a try whose send would land past the deadline does not start =="
+# span 4 s: gap 2 + settle 1 + quiet wait 3 = 6 s, so no try fits.
+setup
+deadline_env 4 2 1 3
+script screen:redrawn
+cycle
+assert_contains "the first send was refused as a redraw" "$(LOG)" "RELOAD refused as a redraw (why=changed)"
+assert_eq "no reload was typed past the deadline" "$(reload_typed)" 0
+assert_contains "no try started" "$(LOG)" "RELOAD redraw retry gave up after 0 tries"
+assert_contains "the reload is left for the sweep" "$(LOG)" "(redraw retry exhausted)): send guard refused why=changed"
+assert_eq "the marker keeps the reload" "$(cat "$STATE/$SID.reload-pending" 2>/dev/null)" "$(reload_line)"
+deadline_unset
+sandbox_rm
+
+echo "== a try that started in time but ran long does not send =="
+# span 6 s: gap 1 + settle 1 + quiet wait 2 = 4 s fits at the start, but each
+# screen read now takes 2 s, so the settle check ends near the deadline and the
+# check just before the send stops it.
+setup
+deadline_env 6 1 1 2
+script slow:redrawn
+cycle
+assert_eq "no reload was typed past the deadline" "$(reload_typed)" 0
+assert_contains "the try started" "$(LOG)" \
+  "RELOAD redraw try 1/6: pane settled, but a send now would land past the 6s deadline — not sending"
+assert_not_contains "it never reached the send" "$(LOG)" "pane settled, sending"
+assert_eq "the marker keeps the reload" "$(cat "$STATE/$SID.reload-pending" 2>/dev/null)" "$(reload_line)"
+deadline_unset
+sandbox_rm
+
+echo "== a try that fits sends, and its keys land inside the deadline =="
+setup
+deadline_env 8 1 1 2
+script screen:redrawn
+cycle
+assert_eq "the reload was typed once" "$(reload_typed)" 1
+assert_contains "it landed in-cycle" "$(LOG)" "RELOAD sent in-cycle after 1 redraw tries"
+lag=$(( $(last_run_at) - $(refused_at) ))
+assert_true "its keys landed within 8 s of the refusal (${lag}s)" "[ $lag -le 8 ]"
+assert_no_file "no reload-pending marker is left" "$STATE/$SID.reload-pending"
+deadline_unset
+sandbox_rm
+
+echo "== fractional retry knobs do not abort the watcher mid-cycle =="
+# Shell arithmetic on 5.5 is a syntax error that kills the watcher after the
+# compaction, with the reload neither sent nor saved. Each knob is cut to whole
+# seconds (and a non-number takes its default) before any arithmetic.
+setup
+export AUTODEV_RELOAD_REDRAW_SPAN=5.5 AUTODEV_RELOAD_REDRAW_GAP=0.5 \
+       AUTODEV_RELOAD_SETTLE_GAP=0.5 AUTODEV_RELOAD_SEND_WAIT=0.9 AUTODEV_RELOAD_REDRAW_TRIES=x
+script screen:redrawn
+cycle
+assert_eq "the reload was typed once" "$(reload_typed)" 1
+assert_contains "it landed in-cycle" "$(LOG)" "RELOAD sent in-cycle after 1 redraw tries"
+assert_contains "the span read as 5 whole seconds, tries as the default 6" "$(LOG)" "(up to 6 tries over 5s)"
+assert_not_contains "no arithmetic error" "$(cat "$SB/watch.out")" "arithmetic"
+unset AUTODEV_RELOAD_REDRAW_TRIES
+deadline_unset
 sandbox_rm
 
 echo "== a pane that never settles: no send, give up, sweep later =="
@@ -356,6 +440,49 @@ rm -f "$STATE"/*.reload-pending
 cp "$SKILL_DIR"/bin/*.sh "$SKILL_DIR"/bin/*.py "$BIN"/
 bash "$BIN/auto-handoff-sweep.sh" > "$SB/sweep.out" 2>&1
 assert_not_contains "empty glob: the sweep retires nothing" "$(LOG)" "DROP reload-pending"
+sandbox_rm
+
+# --- a request-lib.sh without the reload functions (r1) -----------------------
+# A new watcher beside an older request-lib.sh has no reload line to type. It
+# still exits 0 without acting, but now says why in the log, once per run.
+echo "== a request-lib.sh without the reload functions: one log line, exit 0 =="
+missing_lib_case() { # $1 = label, $2 = expected missing names; runs the watcher as $WATCH from $SB
+  local rc
+  : > "$STATE/$SID.compact-request"
+  ( cd "$SB" && bash "$WATCH" "$SID" >"$SB/watch.out" 2>&1 ); rc=$?
+  assert_eq "$1: the watcher exits 0" "$rc" 0
+  assert_contains "$1: the log names the missing functions" "$(LOG)" \
+    "ERROR request-lib.sh lacks $2 (missing or older lib beside this watcher) — exiting without acting"
+  assert_eq "$1: one line per run" "$(LOG | grep -c 'ERROR request-lib.sh lacks')" 1
+  assert_eq "$1: nothing was typed" "$(wc -l < "$SB/typed.log")" 0
+  assert_file "$1: the request stays for a fixed watcher" "$STATE/$SID.compact-request"
+}
+setup
+WATCH="$BIN/auto-handoff-watch.sh"
+# An older lib: request_valid and reload_line_for only.
+{ sed -n '/^request_valid()/,/^}/p' "$SKILL_DIR/bin/request-lib.sh"
+  sed -n '/^reload_line_for()/,/^}/p' "$SKILL_DIR/bin/request-lib.sh"; } > "$BIN/request-lib.sh"
+missing_lib_case "older lib" "reload_line_none"
+sandbox_rm
+for form in absent dangling loop dir; do
+  setup
+  WATCH="$BIN/auto-handoff-watch.sh"
+  rm -f "$BIN/request-lib.sh"
+  case $form in
+    absent)   ;;
+    dangling) ln -s "$SB/nowhere" "$BIN/request-lib.sh" ;;
+    loop)     ln -s "$BIN/request-lib.sh" "$BIN/request-lib.sh" ;;
+    dir)      mkdir -p "$SB/adir"; ln -s "$SB/adir" "$BIN/request-lib.sh" ;;
+  esac
+  missing_lib_case "lib $form" "reload_line_for reload_line_none"
+  sandbox_rm
+done
+# A watcher run by a relative path, from a directory with spaces and quotes.
+setup
+d="$SB/a dir with \"quotes\" and 'apostrophes'"
+mkdir -p "$d"; cp -r "$BIN" "$d/bin"; rm -f "$d/bin/request-lib.sh"
+WATCH="${d#"$SB"/}/bin/auto-handoff-watch.sh"
+missing_lib_case "relative path with spaces/quotes" "reload_line_for reload_line_none"
 sandbox_rm
 
 # --- replay: the Grants seat on 2026-12-17 -------------------------------------

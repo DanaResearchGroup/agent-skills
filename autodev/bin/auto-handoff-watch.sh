@@ -54,8 +54,20 @@ command -v autodev_limit_wait_active >/dev/null 2>&1 ||
 command -v request_valid >/dev/null 2>&1 || request_valid(){ [ -f "${5:-$1/$3.$4}" ]; }
 command -v remove_stale_request >/dev/null 2>&1 || remove_stale_request(){ return 1; }
 # The reload line lives in request-lib.sh, beside the code that reads it back.
-# Without that lib the watcher has no line to type after a compaction.
-command -v reload_line_for >/dev/null 2>&1 || exit 0
+# Without that lib the watcher has no line to type after a compaction, so it
+# exits; it logs which functions are missing first, since a new watcher beside
+# an old request-lib.sh otherwise stops every handoff with no trace.
+_missing=""
+for _f in reload_line_for reload_line_none; do
+  command -v "$_f" >/dev/null 2>&1 || _missing="$_missing $_f"
+done
+if [ -n "$_missing" ]; then
+  printf '%s [%s] %s\n' "$(date +'%Y.%m.%d %H.%M.%S')" "$sid" \
+    "ERROR request-lib.sh lacks${_missing} (missing or older lib beside this watcher) — exiting without acting" \
+    >> "$LOG" 2>/dev/null
+  exit 0
+fi
+unset _missing _f
 
 # The handoff line (35%, or a Persona seat's token line) lives in threshold-lib.sh.
 # Opportunistic "compact while the cache is already cold" trigger. Compaction
@@ -90,16 +102,26 @@ COMPACT_POLL=${AUTODEV_COMPACT_POLL:-0.2}
 # change between its two reads as a key pressed (why=changed). A refusal of
 # that one kind, within RELOAD_REDRAW_WINDOW seconds of the compaction, is
 # retried in this cycle: up to RELOAD_REDRAW_TRIES tries, RELOAD_REDRAW_GAP
-# seconds apart, none started more than RELOAD_REDRAW_SPAN seconds after the
-# refusal. A try sends only once the pane has settled: herdr reports it idle
-# (or done, the same state unseen) and two screen reads RELOAD_SETTLE_GAP
-# seconds apart match. Each send still runs the whole guard. Past the limit
-# the reload is left to the sweep, as before.
-RELOAD_REDRAW_WINDOW=${AUTODEV_RELOAD_REDRAW_WINDOW:-120}
-RELOAD_REDRAW_TRIES=${AUTODEV_RELOAD_REDRAW_TRIES:-6}
-RELOAD_REDRAW_SPAN=${AUTODEV_RELOAD_REDRAW_SPAN:-60}
-RELOAD_REDRAW_GAP=${AUTODEV_RELOAD_REDRAW_GAP:-10}
-RELOAD_SETTLE_GAP=${AUTODEV_RELOAD_SETTLE_GAP:-3}
+# seconds apart, and no retry's keys land more than RELOAD_REDRAW_SPAN seconds
+# after the refusal. A try sends only once the pane has settled: herdr reports
+# it idle (or done, the same state unseen) and two screen reads
+# RELOAD_SETTLE_GAP seconds apart match. Each send still runs the whole guard,
+# whose quiet wait (RELOAD_SEND_WAIT: MUX_QUIET_S, plus the 1 s staged-text
+# settle that only tmux spends) comes before the keys. So a try starts only
+# when GAP + SETTLE_GAP + SEND_WAIT still fit before the deadline, and sends
+# only when SEND_WAIT still does. Past the limit the reload is left to the
+# sweep, as before. These knobs feed shell arithmetic, where a bad value
+# aborts the whole watcher mid-cycle, so each is read as whole seconds: a
+# decimal is cut to its integer part, anything else takes the default.
+_whole(){ # $1 = value, $2 = default
+  case "${1%%.*}" in ''|*[!0-9]*) printf '%s' "$2" ;; *) printf '%s' "${1%%.*}" ;; esac
+}
+RELOAD_REDRAW_WINDOW=$(_whole "${AUTODEV_RELOAD_REDRAW_WINDOW:-}" 120)
+RELOAD_REDRAW_TRIES=$(_whole "${AUTODEV_RELOAD_REDRAW_TRIES:-}" 6)
+RELOAD_REDRAW_SPAN=$(_whole "${AUTODEV_RELOAD_REDRAW_SPAN:-}" 60)
+RELOAD_REDRAW_GAP=$(_whole "${AUTODEV_RELOAD_REDRAW_GAP:-}" 10)
+RELOAD_SETTLE_GAP=$(_whole "${AUTODEV_RELOAD_SETTLE_GAP:-}" 3)
+RELOAD_SEND_WAIT=$(_whole "${AUTODEV_RELOAD_SEND_WAIT:-}" $(( ${MUX_QUIET_S:-30} + ${MUX_STAGE_SETTLE_S:-1} )))
 COOLDOWN=900        # suppress re-trigger after a cycle (success OR abort)
 HEARTBEAT_EVERY=600 # emit at most one HEARTBEAT log line per this many seconds
 # (requests never expire by age — see request-lib.sh for when one is stale)
@@ -1172,7 +1194,11 @@ send_reload(){
   first_why=$MUX_COMPOSER_WHY
   deadline=$(( $(date +%s) + RELOAD_REDRAW_SPAN ))
   log "RELOAD refused as a redraw (why=$first_why) $(( $(date +%s) - compacted_at ))s after compaction — retrying in this cycle once the pane settles (up to $RELOAD_REDRAW_TRIES tries over ${RELOAD_REDRAW_SPAN}s)"
-  while [ "$tries" -lt "$RELOAD_REDRAW_TRIES" ] && [ "$(date +%s)" -le "$deadline" ]; do
+  # A try starts only if its gap, the settle reads and the guard's quiet wait
+  # all fit before the deadline; the bound is checked again just before the
+  # send, since the reads can run long.
+  while [ "$tries" -lt "$RELOAD_REDRAW_TRIES" ] &&
+    [ $(( $(date +%s) + RELOAD_REDRAW_GAP + RELOAD_SETTLE_GAP + RELOAD_SEND_WAIT )) -le "$deadline" ]; do
     sleep "$RELOAD_REDRAW_GAP"
     tries=$(( tries + 1 ))
     if ! pane_settled; then
@@ -1195,6 +1221,10 @@ send_reload(){
         log "DROP reload-pending: superseded by $retired (in-cycle redraw retry)"
         return 0 ;;
     esac
+    if [ $(( $(date +%s) + RELOAD_SEND_WAIT )) -gt "$deadline" ]; then
+      log "RELOAD redraw try $tries/$RELOAD_REDRAW_TRIES: pane settled, but a send now would land past the ${RELOAD_REDRAW_SPAN}s deadline — not sending"
+      break
+    fi
     log "RELOAD redraw try $tries/$RELOAD_REDRAW_TRIES: pane settled, sending"
     if send "$pending_reload_line"; then
       send_redraw_ok=0
@@ -1203,7 +1233,7 @@ send_reload(){
     fi
   done
   send_redraw_ok=0
-  log "RELOAD redraw retry gave up after $tries tries"
+  log "RELOAD redraw retry gave up after $tries tries ($(( $(date +%s) - (deadline - RELOAD_REDRAW_SPAN) ))s of ${RELOAD_REDRAW_SPAN}s used)"
   defer_awaiting "refused [$pending_reload_line] (redraw retry exhausted)"
 }
 
