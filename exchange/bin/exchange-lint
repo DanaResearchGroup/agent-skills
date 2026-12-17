@@ -40,10 +40,16 @@ GUARD_BATCH_LINES = 2000
 GUARD_BATCH_BYTES = 1 << 20  # UTF-8 bytes sent, newlines included
 # Rule 7 through the push guard reads every regular file, text or not. Content goes to the guard
 # as pieces: split at each newline and NUL byte, and a longer run cut into pieces of at most
-# GUARD_PIECE_BYTES. Each cut piece repeats the last GUARD_PIECE_OVERLAP bytes of the one before,
-# so a term of up to that many bytes that crosses a cut is still whole in one piece.
+# GUARD_PIECE_BYTES. Each cut piece repeats at least the last GUARD_PIECE_OVERLAP bytes of the one
+# before, so a term of up to that many bytes that crosses a cut is still whole in one piece.
+# The guard reads a piece's ends as word boundaries, so a cut inside a word could make a term
+# inside a longer word hit. Each cut is made just after a separator (an ASCII byte that is not a
+# letter, a digit or `_`), searched for backward within GUARD_PIECE_OVERLAP bytes; only where
+# that window holds no separator does the cut fall inside a word, at the fixed place.
 GUARD_PIECE_BYTES = 4096
 GUARD_PIECE_OVERLAP = 256
+GUARD_WORD_BYTES = bytes(b for b in range(256)
+                         if b >= 0x80 or chr(b).isascii() and (chr(b).isalnum() or b == 0x5f))
 GUARD_READ_BYTES = 1 << 16
 GUARD_PIECE_SPLIT_RE = re.compile(rb"[\n\0]")
 # A binary file (a NUL in its first SNIFF_BYTES) holds noise: compressed or packed bytes hit a
@@ -227,17 +233,27 @@ class PushGuardTerms:
     def cut(run: bytes, final: bool) -> tuple[list[str], bytes]:
         """Pieces cut off the front of a run, and the rest; a run's last piece waits for its end.
 
-        Pieces start GUARD_PIECE_BYTES - GUARD_PIECE_OVERLAP bytes apart, wherever the run is cut
-        between reads.
+        A piece ends at the last separator boundary in its last GUARD_PIECE_OVERLAP bytes, and
+        the next starts at the last one at least GUARD_PIECE_OVERLAP bytes before that end and at
+        most twice that (see GUARD_WORD_BYTES). Where a window holds none, the cut falls at the
+        window's end. The pieces are the same wherever the run is cut between reads.
         """
         out = []
         while len(run) > GUARD_PIECE_BYTES:
-            out.append(run[:GUARD_PIECE_BYTES].decode("utf-8", errors="replace"))
-            run = run[GUARD_PIECE_BYTES - GUARD_PIECE_OVERLAP:]
+            end = PushGuardTerms.after_separator(run, GUARD_PIECE_BYTES)
+            out.append(run[:end].decode("utf-8", errors="replace"))
+            run = run[PushGuardTerms.after_separator(run, end - GUARD_PIECE_OVERLAP):]
         if final and run:
             out.append(run.decode("utf-8", errors="replace"))
             run = b""
         return out, run
+
+    @staticmethod
+    def after_separator(run: bytes, at: int) -> int:
+        """The last place in (at - GUARD_PIECE_OVERLAP, at] just after a separator, else `at`."""
+        lo = at - GUARD_PIECE_OVERLAP
+        kept = len(run[lo:at].rstrip(GUARD_WORD_BYTES))  # up to and with the last separator
+        return lo + kept if kept else at
 
     def __init__(self, path: str, timeout: float):
         # Absolute, so a bare name is never looked up on PATH.

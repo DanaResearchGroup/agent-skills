@@ -837,6 +837,92 @@ class TestRule7PushGuard(Base):
         self.assertEqual(list(XL.PushGuardTerms.content_lines(io.BytesIO(b"a\n\0\0b\n\n"))),
                          ["a", "b"])
 
+    # Cuts fall just after a separator, never inside a word (rework r3). The fake's terms are
+    # word-bounded, and the guard reads a piece's ends as word boundaries.
+
+    @staticmethod
+    def words(n: int) -> str:
+        """`n` characters of short words, each followed by a space."""
+        return ("abcd " * (n // 5 + 1))[:n]
+
+    def cut_texts(self) -> dict[str, str]:
+        """Long lines that put the term next to where the old fixed cuts fell (at
+        GUARD_PIECE_BYTES, and GUARD_PIECE_OVERLAP before it for the next piece's start)."""
+        piece, overlap = XL.GUARD_PIECE_BYTES, XL.GUARD_PIECE_OVERLAP
+        start = piece - overlap
+        tail = " " + self.words(3000)
+        return {
+            # Inside a longer word: no hit.
+            "Word End": self.words(piece - 8) + " zorblaxqq" + tail,  # a piece ended after it
+            "Word Start": self.words(start - 2) + "qqzorblax" + tail,  # a piece started at it
+            # Alone, across a cut: a hit.
+            "Alone": self.words(piece - 4) + " zorblax" + tail,
+        }
+
+    def assertCutVerdicts(self, lines: list[str], suffix: str) -> None:
+        rule7 = [line for line in lines if line.startswith("rule 7: ")]
+        self.assertEqual(rule7, [f"rule 7: {self.GATE}/2026.11.25 b Alone{suffix}.md: "
+                                 "a listed term in the content"])
+
+    def test_term_inside_a_word_at_an_old_cut_does_not_hit_in_a_text_line(self):
+        texts = self.cut_texts()
+        piece, overlap = XL.GUARD_PIECE_BYTES, XL.GUARD_PIECE_OVERLAP
+        # The term sits right at the old cuts: ending at the first, starting at the next.
+        self.assertEqual(texts["Word End"].index("zorblaxqq") + len("zorblax"), piece)
+        self.assertEqual(texts["Word Start"].index("zorblax"), piece - overlap)
+        self.assertLess(texts["Alone"].index("zorblax"), piece)
+        self.assertGreater(texts["Alone"].index("zorblax") + len("zorblax"), piece)
+        for name, text in texts.items():
+            self.write(f"{self.GATE}/2026.11.25 b {name}.md", text + "\n")
+        self.assertCutVerdicts(self.defects(self.guard_lint()), "")
+
+    def test_term_inside_a_word_at_an_old_cut_does_not_hit_in_a_utf16le_run(self):
+        for name, text in self.cut_texts().items():
+            self.write_bytes(f"{self.GATE}/2026.11.25 b {name} Le.md",
+                             self.noise_with(text.encode("utf-16-le")))
+        self.assertCutVerdicts(self.defects(self.guard_lint()), " Le")
+
+    def test_cuts_fall_after_separators_and_overlap_enough(self):
+        piece, overlap = XL.GUARD_PIECE_BYTES, XL.GUARD_PIECE_OVERLAP
+        rng = random.Random(1097)
+        text = "".join(rng.choice("abcdefghij") * rng.randint(1, 40) + rng.choice(" -.,/")
+                       for _ in range(4000))
+        self.assertGreater(len(text), 10 * piece)
+        data = text.encode()
+        pieces = list(XL.PushGuardTerms.pieces(iter([data])))
+        for size in (1, 7, 4096, 5000):  # the same pieces wherever the reads end
+            blocks = (data[i:i + size] for i in range(0, len(data), size))
+            self.assertEqual(list(XL.PushGuardTerms.pieces(blocks)), pieces, size)
+        starts, at = [], 0
+        for p in pieces:
+            at = text.index(p, at)
+            starts.append(at)
+            at += 1
+        self.assertEqual(starts[0], 0)
+        self.assertEqual(starts[-1] + len(pieces[-1]), len(text))
+        for i, (s, p) in enumerate(zip(starts, pieces)):
+            self.assertLessEqual(len(p), piece)
+            if i:  # starts just after a separator, and repeats at least `overlap` bytes
+                self.assertNotRegex(text[s - 1], r"\w")
+                self.assertGreaterEqual(starts[i - 1] + len(pieces[i - 1]) - s, overlap)
+            if i < len(pieces) - 1:  # ends with a separator
+                self.assertNotRegex(p[-1], r"\w")
+
+    def test_long_run_of_word_characters_is_cut_at_the_cap(self):
+        """With no separator in a window, the cut falls at the fixed place (SKILL.md)."""
+        piece, overlap = XL.GUARD_PIECE_BYTES, XL.GUARD_PIECE_OVERLAP
+        step = piece - overlap
+        run = "x" * 10_000
+        pieces = list(XL.PushGuardTerms.pieces(iter([run.encode()])))
+        self.assertEqual([len(p) for p in pieces], [piece, piece, len(run) - 2 * step])
+        self.assertEqual("".join(p[:step] for p in pieces[:-1]) + pieces[-1], run)
+        # Still read: an unbounded term across the first cut, inside the run, hits.
+        self.write(f"{self.GATE}/2026.11.25 b Long Word.md",
+                   "x" * (piece - 3) + "plugh" + "x" * (10_000 - piece - 2) + "\n")
+        lines = self.defects(self.guard_lint(env={"FAKE_PRE_PUSH_TERM": "plugh"}))
+        self.assertEqual(lines, [f"rule 7: {self.GATE}/2026.11.25 b Long Word.md: "
+                                 "a listed term in the content"])
+
     def test_binary_file_without_a_term_passes_inside_the_time_out(self):
         data = random.Random(7).randbytes(3_000_000)
         self.write_bytes(f"{self.GATE}/2026.11.25 b Noise.md", data)

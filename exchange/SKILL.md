@@ -64,9 +64,14 @@ expanded and a relative path is from the working folder; a bare name is not look
   UTF-8 (printable ASCII, tab, and valid multi-byte characters), UTF-16LE and UTF-16BE (each
   code unit a printable Latin-1 character or tab).
 - Content goes as pieces: split at each newline and NUL byte, and a longer run cut into pieces of
-  at most 4096 bytes. Bytes that are not UTF-8 go as U+FFFD. Each cut piece repeats the last 256
-  bytes of the one before. Once a file hits, the lint stops reading it. Secret shapes are still
-  sought in text files only.
+  at most 4096 bytes. Bytes that are not UTF-8 go as U+FFFD. Each cut piece repeats at least the
+  last 256 bytes of the one before. Once a file hits, the lint stops reading it. Secret shapes
+  are still sought in text files only.
+- The guard reads a piece's ends as word boundaries, so each cut falls just after a separator
+  (an ASCII character that is not a letter, a digit or `_`), found by searching back up to 256
+  bytes. A term inside a longer word then never hits because a cut made it look whole. Where
+  those 256 bytes hold no separator (a long run of word characters), the cut falls at the fixed
+  place inside the word, and such a term can hit there.
 - What this mode misses: a term longer than 256 bytes across a cut; and in a binary file, a term
   in a run shorter than 16 characters, in another encoding (UTF-16 outside Latin-1, UTF-32, any
   legacy code page), or compressed.
