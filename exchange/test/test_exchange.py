@@ -1426,6 +1426,48 @@ class TestPullCheck(Base):
     def test_terms_on_hub_is_refused(self):
         self.assertCannotRun(self.pull_check("--terms-on-hub"), "exchange-pull-check")
 
+    # Review round 3: what the real lint prints, read back by the pull check.
+
+    ITEM = "to-hl/data/beta/2026.11.25 b Results"
+
+    def test_manifest_name_differing_by_case_holds_back_the_whole_item(self):
+        # On a file system where names differ by case, the manifest's `Out.json` is missing.
+        self.write(f"{self.ITEM}/keep.csv", "k\n")
+        manifest(self.tree / self.ITEM)
+        mf = self.tree / self.ITEM / "MANIFEST.sha256"
+        mf.write_text(mf.read_text().replace("  out.json", "  Out.json"))
+        for p in (mf, mf.parent / "keep.csv"):
+            os.utime(p, (OLD, OLD))
+        r = self.pull_check("--terms", str(self.terms))
+        self.assertEqual(self.defects(r), [
+            f"rule 5: {self.ITEM}/Out.json: in the manifest but missing",
+            f"rule 5: {self.ITEM}/out.json: not in the manifest"])
+        self.assertEqual(self.taken(r), [p for p in self.CLEAN_TO_HL if "/data/" not in p])
+
+    def test_term_that_matches_no_text_holds_back_its_file(self):
+        gates = "to-hl/gates/alpha/2026.11.25 c "
+        self.write(gates + "Tally.csv")
+        self.write(gates + "Tallyx.csv")
+        # An `x` before `.csv`, or nothing there when no `x` is: both names print as one line,
+        # and in `Tally.csv` the marker stands for no text.
+        self.terms.write_text("re:x(?=\\.csv)|(?<!x)(?=\\.csv)\n")
+        r = self.pull_check("--terms", str(self.terms))
+        lines = self.defects(r)
+        self.assertIn(f"rule 7: {gates}Tally[withheld].csv: a listed term in the name", lines)
+        self.assertEqual([line for line in lines if "Tally" in line],
+                         [f"rule 7: {gates}Tally[withheld].csv: a listed term in the name"])
+        self.assertEqual([p for p in self.taken(r) if "Tally" in p], [])
+
+    def test_term_inside_an_earlier_marker_holds_back_its_folder(self):
+        gates = "to-hl/gates/alpha/2026.11.25 c "
+        self.write(gates + "Zorblax.md")
+        self.write(gates + "[Note].md")
+        self.terms.write_text("zorblax\nwithheld\n")
+        r = self.pull_check("--terms", str(self.terms))
+        self.assertIn(f"rule 7: {gates}[[withheld]].md: a listed term in the name",
+                      self.defects(r))
+        self.assertEqual([p for p in self.taken(r) if "/gates/" in p], [])
+
 
 FAKE_LINT = '''\
 import os, sys
@@ -1521,11 +1563,18 @@ class TestPullCheckIntake(Base):
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertEqual(self.taken(r), ["to-hl/e.txt"])
 
-    def test_flagged_folder_matches_by_case_and_trailing_slash(self):
-        for path in ("to-hl/A", "to-hl/a/", "to-hl/A//"):
+    def test_flagged_folder_matches_with_trailing_slashes(self):
+        for path in ("to-hl/a/", "to-hl/a//"):
             with self.subTest(path=path):
                 r = self.check(f"rule 1: {path}: a folder where only file items go\n", code=1)
                 self.assertEqual(self.taken(r), ["to-hl/e.txt"])
+
+    def test_flagged_folder_differing_by_case_also_rejects_its_holder(self):
+        # `to-hl/A` names no entry by its exact name, so `to-hl` is rejected as well.
+        for path in ("to-hl/A", "to-hl/A//"):
+            with self.subTest(path=path):
+                r = self.check(f"rule 1: {path}: a folder where only file items go\n", code=1)
+                self.assertEqual((r.returncode, self.taken(r)), (1, []), r.stderr)
 
     def test_flagged_file_rejects_only_itself(self):
         r = self.check("rule 4: to-hl/a/d.txt: bad name\n", code=1)
@@ -1680,6 +1729,52 @@ class TestPullCheckIntake(Base):
 
     def test_output_not_ended_by_a_newline_is_refused(self):
         self.assertRefused(self.check("rule 4: to-hl/e.txt: bad name", code=1))
+
+    # Review round 3, flaw 1: "names an entry" is decided on the exact name.
+
+    def test_missing_file_differing_by_case_from_a_present_one_rejects_its_folder(self):
+        # `to-hl/a/Report.txt` is not `to-hl/a/report.txt`: the manifest's file is missing, so
+        # `to-hl/a` is rejected, not only the file whose name folds to the same text.
+        self.write("to-hl/a/report.txt")
+        r = self.check("rule 5: to-hl/a/Report.txt: in the manifest but missing\n", code=1)
+        self.assertEqual((r.returncode, self.taken(r)), (1, ["to-hl/e.txt"]), r.stderr)
+
+    # Flaw 2: a `[withheld]` marker may stand for no text, or be left in pieces by a later term.
+
+    def test_withheld_marker_may_stand_for_no_text(self):
+        # Each line is what a term that can match nothing prints for `to-hl/a/d.txt`. Each also
+        # fits a second file with a character where the marker is; both are rejected.
+        for found, decoy in (("to-hl/a/d[withheld].txt", "to-hl/a/dx.txt"),
+                             ("to-hl/a/[withheld]d.txt", "to-hl/a/xd.txt"),
+                             ("to-hl/a/d.txt[withheld]", "to-hl/a/d.txtx"),
+                             ("to-hl/a/d[withheld][withheld].txt", "to-hl/a/dxy.txt")):
+            with self.subTest(found=found):
+                self.write(decoy)
+                try:
+                    r = self.check(f"rule 7: {found}: a listed term in the name\n", code=1)
+                    self.assertEqual((r.returncode, self.taken(r)),
+                                     (1, ["to-hl/a/b/c.txt", "to-hl/e.txt"]), r.stderr)
+                finally:
+                    (self.tree / decoy).unlink()
+
+    def test_term_inside_an_earlier_marker_rejects_the_folder(self):
+        # What `to-hl/a/foo.txt` prints as under term `foo` and then the terms named: none fits
+        # `foo.txt`, and each fits the second file. Its folder is rejected.
+        self.write("to-hl/a/foo.txt")
+        for found, decoy in (
+                ("to-hl/a/[[withheld]].txt", "to-hl/a/[x].txt"),  # withheld
+                ("to-hl/a/[with[withheld].txt", "to-hl/a/[withz.txt"),  # re:held\]
+                ("to-hl/a/[withheld]ithheld].txt", "to-hl/a/zithheld].txt"),  # re:\[w
+                ("to-hl/a/[withheld]ithhel[withheld].txt",  # re:\[w, re:d\](?=\.)
+                 "to-hl/a/zithhelz.txt")):
+            with self.subTest(found=found):
+                self.write(decoy)
+                try:
+                    r = self.check(f"rule 7: {found}: a listed term in the name\n", code=1)
+                    self.assertEqual((r.returncode, self.taken(r)), (1, ["to-hl/e.txt"]),
+                                     r.stderr)
+                finally:
+                    (self.tree / decoy).unlink()
 
 
 if __name__ == "__main__":

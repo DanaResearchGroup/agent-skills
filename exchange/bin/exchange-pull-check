@@ -12,11 +12,12 @@ signal, an unparsed line, stderr text, a tree that changed during the scan) refu
 exit 2 and no `take in:` line. The lint's lines are read as UTF-8 text and split on `\n` only.
 
 A defect line rejects the path it names and everything below it, compared without case or
-trailing slashes; `[withheld]` in it stands for any text, matched by a linear scan. A path that
-names nothing rejects the deepest folder that surely holds it: the nearest one that exists, by
-exact name, among the folders before the first `[withheld]`. So does any path with `[withheld]`
-outside rule 7, since only rule 7's lines are sure to name what exists. With no such folder, the
-pull is refused. A link is never taken in.
+trailing slashes; `[withheld]` in it stands for any text, none included, matched by a linear scan.
+A path that names no entry by its exact name rejects the deepest folder that surely holds it: the
+nearest one that exists, by exact name, among the folders before the first `[withheld]`. So does
+any path with `[withheld]` outside rule 7, since only rule 7's lines are sure to name what exists,
+and a rule 7 path where a later term may have hidden part of an earlier `[withheld]`. With no such
+folder, the pull is refused. A link is never taken in.
 
 The peer is the tree's folder name unless `--peer` names it. The term source is `--terms FILE`
 or `--terms-via-push-guard PRE_PUSH`; with neither, it is the push guard beside this skill in the
@@ -78,8 +79,9 @@ def pieces(path: str) -> list[str]:
 
 
 def fits(pcs: list[str], text: str) -> bool:
-    """Whether `text` is the pieces in order, each marker between them standing for one or more
-    characters. A linear scan: the leftmost fit of each middle piece leaves the most room."""
+    """Whether `text` is the pieces in order, each marker between them standing for any text,
+    none included: a term that can match nothing prints a marker for no text. A linear scan: the
+    leftmost fit of each middle piece leaves the most room."""
     if len(pcs) == 1:
         return text == pcs[0]
     first, last = pcs[0], pcs[-1]
@@ -87,11 +89,34 @@ def fits(pcs: list[str], text: str) -> bool:
         return False
     pos = len(first)
     for piece in pcs[1:-1]:
-        at = text.find(piece, pos + 1)
+        at = text.find(piece, pos)
         if at < 0:
             return False
         pos = at + len(piece)
-    return len(text) - len(last) > pos
+    return len(text) - len(last) >= pos
+
+
+def broken_marker(pcs: list[str]) -> bool:
+    """Whether the text beside a marker may be pieces of an earlier marker.
+
+    The lint masks with each term in turn, so a later term may match inside an earlier marker
+    and leave pieces of it: `foo` then `withheld` print `foo` as `[[withheld]]`. Each term puts a
+    whole marker where it matched, so such pieces always touch a whole marker, and a run of them
+    with the markers it holds starts with `[` and ends with `]`. So the text is unsure when, made
+    only of the marker's characters, it holds `]` just after a marker, `[` just before one, or
+    fills the whole gap between two.
+    """
+    last = len(pcs) - 1
+    for i, p in enumerate(pcs):
+        head = p[:len(p) - len(p.lstrip(xl.WITHHELD))]
+        tail = p[len(p.rstrip(xl.WITHHELD)):]
+        if i > 0 and "]" in head:
+            return True
+        if i < last and "[" in tail:
+            return True
+        if 0 < i < last and p and p == head:
+            return True
+    return False
 
 
 def at_or_below(pcs: list[str], entry: str) -> bool:
@@ -138,15 +163,25 @@ def path_parts(found: str) -> list[str]:
 def rejected(rule: str, found: str, entries: dict[str, str], folders: set[str]) -> set[str]:
     """The entries one defect path rejects: what it names and all below, at any depth.
 
-    A path that names nothing (a file missing from its manifest) rejects its holder instead. A path
-    with `[withheld]` might name another entry than the one the lint meant, and might name nothing,
-    so outside rule 7 it rejects its holder as well. Rule 7's lines come from the lint's walk of
-    the tree, so they always name an entry that exists.
+    A path that names no entry by its exact name (a file missing from its manifest) rejects its
+    holder as well: the lint prints each name as it is on disk and compares a manifest's names
+    with them exactly, so a name that only folds to an entry's names another file. A path with
+    `[withheld]` might name another entry than the one the lint meant, and might name nothing, so
+    outside rule 7 it rejects its holder as well. Rule 7's lines come from the lint's walk of the
+    tree, so they always name an entry that exists; one that fits none, or may hold a broken
+    marker, rejects its holder too.
     """
     parts = path_parts(found)
-    named = pieces("/".join(parts))
+    path = "/".join(parts)
+    named = pieces(path)
     out = {e for e, folded in entries.items() if at_or_below(named, folded)}
-    if out and (len(named) == 1 or rule == "7"):
+    exact = path.split(xl.WITHHELD)
+    if len(exact) == 1:
+        sure = path in entries
+    else:
+        sure = (rule == "7" and not broken_marker(exact)
+                and any(fits(exact, e) for e in entries))
+    if sure:
         return out
     folder = pieces(holder(parts, folders))
     return out | {e for e, folded in entries.items() if at_or_below(folder, folded)}
