@@ -1,6 +1,6 @@
 ---
 name: autodev
-description: Autonomously build a large or long feature end-to-end in one driven session: Codex review at each milestone, automatic handoff/compact/resume, Phoenix recovery from usage/session-limit stops. Invoke with the feature or a spec path.
+description: Autonomously build a large or long feature end-to-end in one driven session; Codex review at each milestone, automatic handoff/compact/resume, Phoenix recovery from usage/session-limit stops. Invoke with the feature or a spec path.
 argument-hint: "<feature to build, or path to a spec>"
 ---
 

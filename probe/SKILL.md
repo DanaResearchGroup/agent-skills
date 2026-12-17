@@ -1,6 +1,6 @@
 ---
 name: probe
-description: Probe a plan's premise empirically before proposing or building on it: a convenient claim, a design's central technical question, a novelty/prior-art claim. Use in the same turn you form a recommendation, not after it is accepted.
+description: Probe a plan's premise empirically before proposing or building on it; a convenient claim, a design's central technical question, a novelty/prior-art claim. Use in the same turn you form a recommendation, not after it is accepted.
 ---
 
 # Probe
