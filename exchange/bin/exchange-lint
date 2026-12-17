@@ -42,7 +42,7 @@ DEFERRED = "rule 7: term check deferred to the hub (--terms-on-hub); secret chec
 FACTORY_MACHINE = Path(__file__).resolve().parents[2] / "factory-machine/bin/factory-machine"
 FACTORY_MACHINE_TIMEOUT = 30  # seconds
 DEFAULT_MAX_ITEM_BYTES = 1_000_000_000  # 1 GB
-WITHHELD = "[withheld]"
+WITHHELD = xl.WITHHELD
 SNIFF_BYTES = 8192
 # Rule 7 through the push guard: one call judges at most this many lines or bytes. The guard
 # spends about 1 ms per line per term, so a batch stays well inside the per-call time-out.
@@ -92,10 +92,8 @@ ARCHIVE_MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 # sha256sum escapes a name that holds a backslash, a newline or a carriage return: the line
 # starts with '\' and the name carries '\\', '\n' or '\r'.
 MANIFEST_LINE_RE = re.compile(r"^(\\?)([0-9a-fA-F]{64}) [ *](.+)$")
-MANIFEST_ESCAPES = {"\\\\": "\\", "\\n": "\n", "\\r": "\r"}
-MANIFEST_ESCAPE_RE = re.compile(r"\\.?", re.S)
-# Rule 9: a printed path uses the same escapes, so a name with a newline stays on one line.
-OUTPUT_ESCAPES = str.maketrans({"\\": "\\\\", "\n": "\\n", "\r": "\\r"})
+# Rule 9: a printed path uses the same escapes (xl.escape_path), so a name with a newline stays on
+# one line.
 
 # Rule 7: common secret shapes. Values are masked wherever they appear in a printed path.
 SECRET_VALUE_RES = [re.compile(p) for p in (
@@ -508,13 +506,6 @@ def _raise(err: OSError) -> None:
     raise err  # os.walk skips an unreadable folder by default; a skipped folder is a silent pass
 
 
-def unescape_manifest_name(name: str) -> str | None:
-    """Decode a name from an escaped sha256sum line; None on an unknown escape."""
-    if any(e not in MANIFEST_ESCAPES for e in MANIFEST_ESCAPE_RE.findall(name)):
-        return None
-    return MANIFEST_ESCAPE_RE.sub(lambda m: MANIFEST_ESCAPES[m[0]], name)
-
-
 def walk_item(item: Path) -> tuple[list[str], list[str]]:
     """Plain files and folders inside a data item, as paths relative to it."""
     files, dirs = [], []
@@ -551,7 +542,7 @@ class Lint:
         # they are masked but not escaped. All strings are masked in one batch.
         texts = sorted({s for _, rel, what in self.defects for s in (rel, what)})
         masked = dict(zip(texts, self.mask(texts)))  # messages repeat the peer name
-        printed = {(r, masked[rel].translate(OUTPUT_ESCAPES), masked[what])
+        printed = {(r, xl.escape_path(masked[rel]), masked[what])
                    for r, rel, what in self.defects}
         return [f"rule {r}: {p}: {w}" for r, p, w in sorted(printed)]
 
@@ -739,7 +730,7 @@ class Lint:
             if not m:
                 self.add(5, where, f"line {n} is not '<sha256>  <path>'")
                 continue
-            name = unescape_manifest_name(m[3]) if m[1] else m[3]
+            name = xl.unescape_path(m[3]) if m[1] else m[3]
             if name is None:
                 self.add(5, where, f"line {n} has an escape other than \\\\, \\n or \\r")
                 continue

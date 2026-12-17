@@ -24,6 +24,13 @@ MANIFEST = "MANIFEST.sha256"
 
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 
+# A printed path writes a backslash, a newline and a carriage return as sha256sum does, so a name
+# with a newline stays on one line. The lint prints its paths so; the pull check reads them back.
+ESCAPES = {"\\\\": "\\", "\\n": "\n", "\\r": "\r"}
+ESCAPE_RE = re.compile(r"\\.?", re.S)
+OUTPUT_ESCAPES = str.maketrans({v: k for k, v in ESCAPES.items()})
+WITHHELD = "[withheld]"  # what a listed term or a secret value prints as
+
 # The kinds under each direction. `to-peer` stands for `to-<peer>`.
 TO_PEER_KINDS = ("instructions", "data")
 TO_HL_KINDS = ("artifacts", "data", "gates")
@@ -128,3 +135,14 @@ def render_agents(side: str, peer: str) -> str:
                      f"`to-{peer}/` is read-only to you.")
     return string.Template(TEMPLATE.read_text()).substitute(
         peer=peer, PEER=up, side_line=side_line, tree=_tree_block(peer))
+
+
+def escape_path(path: str) -> str:
+    return path.translate(OUTPUT_ESCAPES)
+
+
+def unescape_path(path: str) -> str | None:
+    """Decode an escaped path; None on an unknown escape or a lone backslash."""
+    if any(e not in ESCAPES for e in ESCAPE_RE.findall(path)):
+        return None
+    return ESCAPE_RE.sub(lambda m: ESCAPES[m[0]], path)

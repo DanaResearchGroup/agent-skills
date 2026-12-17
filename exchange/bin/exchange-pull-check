@@ -3,8 +3,15 @@
 
 A peer lints with `--terms-on-hub`, so no term check has run on what it wrote. On HL, after each
 pull into `~/exchange/<peer>/`, this runs `exchange-lint --side hl` over the whole tree, so rule 7
-reads every file in the pulled `to-hl/`. It prints the lint's lines and exits with its code:
-0 clean, 1 defects, 2 could not run. On 1, a file named by a defect line is not taken in.
+reads every file in the pulled `to-hl/`. It prints the lint's lines, then one `take in: <path>`
+line per file under `to-hl/` that may be taken in, and exits 0 clean, 1 defects, 2 refused.
+
+Only a scan that finished cleanly lets anything in: exit 0 with no output, or exit 1 with one or
+more defect lines, every line parsed, and nothing on stderr. Anything else (another exit, a
+signal, an unparsed line, stderr text, a tree that changed during the scan) refuses the pull:
+exit 2 and no `take in:` line. A defect line rejects the path it names and everything below it,
+compared without case or trailing slashes; `[withheld]` in it stands for any text. A path that
+names nothing in the tree rejects its nearest folder that exists. A link is never taken in.
 
 The peer is the tree's folder name unless `--peer` names it. The term source is `--terms FILE`
 or `--terms-via-push-guard PRE_PUSH`; with neither, it is the push guard beside this skill in the
@@ -14,13 +21,113 @@ skills checkout (`push-guard/bin/pre-push`), the hub's one term list.
 from __future__ import annotations
 
 import argparse
+import os
+import re
+import stat
 import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import exchangelib as xl  # noqa: E402
+
 PROG = "exchange-pull-check"
 LINT = Path(__file__).resolve().parent / "exchange-lint"
 PUSH_GUARD = Path(__file__).resolve().parents[2] / "push-guard/bin/pre-push"
+TAKE_IN = "take in: "
+# `rule N: <path>: <what>`. No message holds `: `, so the path runs to the last one; were a
+# message to hold one, the path would name nothing and reject its nearest folder (more, not less).
+DEFECT_RE = re.compile(r"rule [1-9]: (.+): (\S.*)", re.S)
+
+
+class Refused(Exception):
+    """The scan did not finish cleanly: take in nothing from this pull."""
+
+
+def snapshot(root: Path) -> dict[str, tuple]:
+    """Every entry in the tree, by its path in the tree: its kind, size, inode and change time."""
+    out = {}
+
+    def fail(err: OSError) -> None:
+        raise Refused(f"cannot read the tree: {err.strerror}")
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=fail):
+        for name in dirnames + filenames:
+            path = Path(dirpath) / name
+            try:
+                st = os.lstat(path)
+            except OSError as e:
+                raise Refused(f"cannot read the tree: {e.strerror}") from None
+            out[path.relative_to(root).as_posix()] = (
+                stat.S_IFMT(st.st_mode), st.st_size, st.st_ino, st.st_mtime_ns, st.st_ctime_ns)
+    return out
+
+
+def path_pattern(path: str) -> str:
+    """A regex for a printed path: case aside, `[withheld]` stands for any non-empty text."""
+    return ".+".join(re.escape(part) for part in path.split(xl.WITHHELD))
+
+
+def rejects(found: str, entries: list[str]) -> re.Pattern:
+    """What one defect path rejects: the entry it names and all below it, at any depth.
+
+    A path that names nothing (a file missing from its manifest) rejects its nearest folder that
+    exists; one with no such folder rejects the whole tree.
+    """
+    parts = found.strip("/").split("/")
+    while parts:
+        named = re.compile(rf"(?:{path_pattern('/'.join(parts))})(?:/.*)?", re.I | re.S)
+        if any(named.fullmatch(e) for e in entries):
+            return named
+        parts.pop()
+    return re.compile(".*", re.S)
+
+
+def eligible(stdout: str, before: dict[str, tuple], inbound: str) -> list[str]:
+    """The files under `inbound` that no defect line rejects."""
+    entries = sorted(before)
+    patterns = []
+    for line in stdout.splitlines():
+        m = DEFECT_RE.fullmatch(line)
+        found = xl.unescape_path(m[1]) if m else None
+        if found is None or not found.strip("/"):
+            raise Refused("the lint printed a line that is not a defect line")
+        patterns.append(rejects(found, entries))
+    return [rel for rel in entries
+            if rel.startswith(f"{inbound}/") and before[rel][0] == stat.S_IFREG
+            and not any(p.fullmatch(rel) for p in patterns)]
+
+
+def lint_command(args: argparse.Namespace, tree: Path, peer: str) -> list[str]:
+    cmd = [sys.executable, str(LINT), str(tree), "--side", "hl", "--peer", peer]
+    if args.planes:
+        cmd += ["--planes", args.planes]
+    if args.terms:
+        cmd += ["--terms", args.terms]
+    else:
+        cmd += ["--terms-via-push-guard", args.terms_via_push_guard or str(PUSH_GUARD)]
+    if args.push_guard_timeout:
+        cmd += ["--push-guard-timeout", args.push_guard_timeout]
+    return cmd
+
+
+def check(cmd: list[str], tree: Path, inbound: str) -> tuple[int, str, list[str]]:
+    """Run the lint; its exit (0 or 1), its lines, and the files that may be taken in."""
+    before = snapshot(tree)
+    proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                          errors="surrogateescape")
+    sys.stderr.write(proc.stderr)
+    if proc.returncode not in (0, 1):
+        raise Refused("the check could not run")
+    if proc.stderr:
+        raise Refused("the lint wrote to stderr, so its scan did not finish cleanly")
+    if (proc.returncode == 1) != bool(proc.stdout):
+        raise Refused(f"the lint exited {proc.returncode} with "
+                      f"{'no defect line' if proc.returncode else 'output'}")
+    take = eligible(proc.stdout, before, inbound)
+    if snapshot(tree) != before:
+        raise Refused("the tree changed while it was checked")
+    return proc.returncode, proc.stdout, take
 
 
 def main(argv: list[str]) -> int:
@@ -42,22 +149,18 @@ def main(argv: list[str]) -> int:
         return 0
     tree = args.tree.expanduser()
     peer = args.peer or tree.resolve().name
-    cmd = [sys.executable, str(LINT), str(tree), "--side", "hl", "--peer", peer]
-    if args.planes:
-        cmd += ["--planes", args.planes]
-    if args.terms:
-        cmd += ["--terms", args.terms]
-    else:
-        cmd += ["--terms-via-push-guard", args.terms_via_push_guard or str(PUSH_GUARD)]
-    if args.push_guard_timeout:
-        cmd += ["--push-guard-timeout", args.push_guard_timeout]
-    code = subprocess.run(cmd, stdin=subprocess.DEVNULL).returncode
+    try:
+        code, lines, take = check(lint_command(args, tree, peer), tree, xl.inbound("hl", peer))
+    except Refused as e:
+        print(f"{PROG}: {e}; take in nothing from this pull", file=sys.stderr)
+        return 2  # a crash or a signal must not read as clean or as "defects"
+    sys.stdout.write(lines)
+    for rel in take:
+        print(TAKE_IN + xl.escape_path(rel))
+    sys.stdout.flush()  # the summary on stderr comes after the lines it speaks of
     if code == 1:
-        print(f"{PROG}: defects in the pulled tree; take in no file a line above names",
-              file=sys.stderr)
-    elif code != 0:
-        print(f"{PROG}: the check could not run; take in nothing from this pull", file=sys.stderr)
-        code = 2  # a crash or a signal must not read as clean or as "defects"
+        print(f"{PROG}: defects in the pulled tree; take in only the files a `{TAKE_IN.strip()}` "
+              "line names", file=sys.stderr)
     return code
 
 

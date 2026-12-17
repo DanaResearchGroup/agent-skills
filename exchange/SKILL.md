@@ -134,17 +134,28 @@ The peer is the folder name unless `--peer` names it. The term source is
 `--terms-via-push-guard` with the push guard beside this skill
 (`~/.claude/skills/push-guard/bin/pre-push`), unless `--terms FILE` or
 `--terms-via-push-guard PRE_PUSH` names another. `--planes` and `--push-guard-timeout` pass to
-the lint. It prints the lint's lines unchanged and exits with its code.
+the lint. It prints the lint's lines unchanged, then one `take in: <path>` line for each file
+under `to-hl/` that may be taken in, with the lint's escapes. Take in only the files those lines
+name, whatever the exit:
 
 | Exit | What the hub does |
 |---|---|
-| 0 | take the pull in |
-| 1 | take in no file that a defect line names; the line is printed, with a term as `[withheld]` |
-| 2 | take in nothing from this pull; the check could not run |
+| 0 | the scan is clean; a `take in:` line names every file in `to-hl/` |
+| 1 | take in only the files a `take in:` line names; each defect line is printed, a term as `[withheld]` |
+| 2 | take in nothing from this pull; no `take in:` line is printed |
 
-A path masked as `[withheld]` can stand for more than one file. Then take in none of the files
-it can stand for. No pull tool exists in the skills repo yet. When one is written, it runs this
-check after each pull and holds back what the check names.
+Only a scan that finished cleanly lets anything in: exit 0 with no output, or exit 1 with one
+or more defect lines, each line parsed, and nothing on stderr. Any other exit, a signal, a line
+that is not a defect line, text on stderr, or a tree that changed while the lint ran refuses
+the whole pull with exit 2. So a lint that crashes after printing some lines lets nothing in.
+
+A defect line rejects the path it names and everything below it, at any depth, compared without
+case or trailing slashes. So a term in a data item's folder name holds back every file in the
+item, though the lint names the folder only. `[withheld]` in a line stands for any text, so a
+masked path rejects every path it can stand for. A line that names no path in the tree (a file
+missing from its manifest) rejects the nearest folder above it that exists. A link is never
+taken in. No pull tool exists in the skills repo yet. When one is written, it runs this check
+after each pull and takes in only what the `take in:` lines name.
 
 ## The transfer stamp
 
