@@ -1242,7 +1242,12 @@ send_reload(){
       log "RELOAD sent in-cycle after $tries redraw tries"
       return 0
     fi
-    if [ "${MUX_REFUSAL_REASON:-}" = deadline ]; then
+    if [ "${MUX_REFUSAL_REASON:-}" = deadline ] && [ "${MUX_LINE_STAGED:-0}" = 1 ]; then
+      # tmux: past the deadline after the literal; send() saved it as staged.
+      log "RELOAD redraw try $tries/$RELOAD_REDRAW_TRIES: deadline passed before Enter; text left staged"
+      at_deadline=1
+      break
+    elif [ "${MUX_REFUSAL_REASON:-}" = deadline ]; then
       log "RELOAD redraw try $tries/$RELOAD_REDRAW_TRIES: deadline passed during the send guard; not sending"
       at_deadline=1
       break

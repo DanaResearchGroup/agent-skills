@@ -626,18 +626,23 @@ sandbox_rm
 # --- tmux: the same redraw retry, through the two-command send ----------------
 # tmux has no agent status, so "settled" is two equal reads; the retry's send
 # stages the literal and checks the composer again before Enter, as any send.
-echo "== tmux: a redraw just after the compaction lands in this cycle =="
-setup
-rm -f "$STATE/$SID.herdr-pane"
-printf '%%7\n' > "$STATE/$SID.tmux-pane"
-printf '%s\n' "$SID" > "$STATE/.paneowner-tmux-_7"
-: > "$SB/tmux-input.txt"
-cat > "$SB/fakebin/tmux" <<'STUB'
+# The fake tmux shows the same screen file as the fake herdr; an Enter is
+# logged as RUN <input>, so reload_typed counts it the same way. Once the
+# compaction is in (r3), a screen read takes stage-delay real seconds while a
+# literal is staged.
+enable_tmux() {
+  rm -f "$STATE/$SID.herdr-pane"
+  printf '%%7\n' > "$STATE/$SID.tmux-pane"
+  printf '%s\n' "$SID" > "$STATE/.paneowner-tmux-_7"
+  : > "$SB/tmux-input.txt"
+  cat > "$SB/fakebin/tmux" <<'STUB'
 #!/usr/bin/env bash
 H="$SB/herdr"
 case "${1:-}" in
   list-panes) printf '%%7\n' ;;
   capture-pane)
+    [ -f "$H/stage-delay" ] && [ -f "$H/postcompact" ] && [ -s "$SB/tmux-input.txt" ] &&
+      /bin/sleep "$(cat "$H/stage-delay")"
     # Staged input shows in the composer, as Claude Code draws it.
     INPUT=$(cat "$SB/tmux-input.txt" 2>/dev/null) awk '
       /^❯[[:space:]]*$/ && ENVIRON["INPUT"] != "" { print "❯ " ENVIRON["INPUT"]; next }
@@ -645,21 +650,30 @@ case "${1:-}" in
   send-keys)
     if [ "${4:-}" = -l ]; then
       printf '%s' "$5" >> "$SB/tmux-input.txt"
-    elif [ "${4:-}" = Enter ]; then
-      input=$(cat "$SB/tmux-input.txt" 2>/dev/null || true)
-      printf 'RUN %s\n' "$input" >> "$SB/typed.log"
-      : > "$SB/tmux-input.txt"
-      if [ "$input" = /compact ]; then
-        sleep 1.1
-        printf '{"session_id":"%s"}' "$SID" | bash "$SB/bin/sessionstart-compact.sh" > "$SB/hook.out"
-        : > "$H/postcompact"
+      printf 'TEXT %s\n' "$5" >> "$SB/tmux-keys.log"
+    else
+      printf 'KEY %s\n' "$4" >> "$SB/tmux-keys.log"
+      if [ "$4" = Enter ]; then
+        input=$(cat "$SB/tmux-input.txt" 2>/dev/null || true)
+        printf 'RUN %s\n' "$input" >> "$SB/typed.log"
+        date +%s >> "$SB/run-times"
+        : > "$SB/tmux-input.txt"
+        if [ "$input" = /compact ]; then
+          sleep 1.1
+          printf '{"session_id":"%s"}' "$SID" | bash "$SB/bin/sessionstart-compact.sh" > "$SB/hook.out"
+          : > "$H/postcompact"
+        fi
       fi
     fi ;;
   display-message) case "$*" in *pane_in_mode*) echo 0 ;; esac ;;
   *) echo "fake tmux: unhandled [$*]" >&2; exit 64 ;;
 esac
 STUB
-chmod +x "$SB/fakebin/tmux"
+  chmod +x "$SB/fakebin/tmux"
+}
+echo "== tmux: a redraw just after the compaction lands in this cycle =="
+setup
+enable_tmux
 script screen:redrawn
 cycle
 assert_eq "tmux: the reload was submitted once" "$(reload_typed)" 1
@@ -667,6 +681,52 @@ assert_contains "tmux: the redraw refusal is named" "$(LOG)" "RELOAD refused as 
 assert_contains "tmux: the reload landed in-cycle" "$(LOG)" "RELOAD sent in-cycle after 1 redraw tries"
 assert_no_file "tmux: no reload-pending marker is left" "$STATE/$SID.reload-pending"
 assert_no_file "tmux: no staged-input lock is left" "$STATE/$SID.reload-attempt"
+sandbox_rm
+
+# tmux reads the screen twice between the literal and Enter (a dialog check,
+# then the settle and the composer check), and neither read is bounded. Here
+# each takes 3 s, so Enter would land past a 5 s span that the check before
+# the literal passed. The check just before Enter refuses and sends no key;
+# the watcher saves the staged state, which locks every session send until the
+# pane is inspected.
+tmux_case() { # $1 = seconds each read takes while a literal is staged (0 = none)
+  setup
+  enable_tmux
+  export AUTODEV_RELOAD_REDRAW_SPAN=5 AUTODEV_RELOAD_SEND_WAIT=0
+  [ "$1" = 0 ] || printf '%s\n' "$1" > "$SB/herdr/stage-delay"
+  script screen:redrawn
+  cycle
+  refused=$(log_epoch "RELOAD refused as a redraw")
+}
+echo "== tmux: reads after the literal run past the deadline; Enter is not sent =="
+tmux_case 3
+assert_eq "no reload was submitted" "$(reload_typed)" 0
+assert_eq "the reload literal was staged once, and no key followed it" \
+  "$(grep -c . "$SB/tmux-keys.log") $(tail -n 1 "$SB/tmux-keys.log")" "3 TEXT $(reload_line)"
+assert_eq "the literal stays in the input line" "$(cat "$SB/tmux-input.txt")" "$(reload_line)"
+assert_contains "the guard refused just before Enter" "$(LOG)" \
+  "mux: refused: pane %7 deadline passed before Enter; text left staged"
+assert_contains "the retry logged its own line" "$(LOG)" \
+  "RELOAD redraw try 1/6: deadline passed before Enter; text left staged"
+assert_eq "the staged state is saved" "$(cat "$STATE/$SID.reload-attempt" 2>/dev/null)" staged
+assert_contains "every session send is locked" "$(LOG)" \
+  "TMUX input may contain staged text; every session send is locked pending inspection"
+assert_contains "the gave-up line names the deadline" "$(LOG)" \
+  "RELOAD redraw retry gave up at the deadline after 1 tries"
+assert_eq "the marker keeps the reload" "$(cat "$STATE/$SID.reload-pending" 2>/dev/null)" "$(reload_line)"
+deadline_unset
+sandbox_rm
+
+echo "== tmux control: no delay after the literal; Enter goes in time =="
+tmux_case 0
+assert_eq "the reload was submitted once" "$(reload_typed)" 1
+assert_contains "it landed in-cycle" "$(LOG)" "RELOAD sent in-cycle after 1 redraw tries"
+lag=$(( $(last_run_at) - refused ))
+assert_true "its Enter landed within the 5 s span ($lag s)" "[ $lag -le 5 ]"
+assert_not_contains "no deadline refusal" "$(LOG)" "deadline passed"
+assert_no_file "no staged state is left" "$STATE/$SID.reload-attempt"
+assert_no_file "no reload-pending marker is left" "$STATE/$SID.reload-pending"
+deadline_unset
 sandbox_rm
 
 finish
