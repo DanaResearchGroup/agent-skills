@@ -159,6 +159,29 @@ else
 fi
 sandbox_rm
 
+echo "== a key-file path that is a folder or a FIFO is refused in one line =="
+# os.open succeeds on a folder (and, with O_NONBLOCK, on a FIFO); the
+# regular-file check must run on the raw descriptor, before any wrap that
+# could raise first.
+setup_key
+mkdir "$SB/keydir"
+compose PM_NUDGE_KEY_FILE="$SB/keydir"
+assert_eq "a folder: exit 1" "$RC" 1
+assert_contains "the refusal names the folder and says why" "$ERR" \
+  "key file $SB/keydir is not a regular file"
+assert_not_contains "without a traceback" "$ERR" "Traceback"
+assert_eq "one line on stderr" "$(printf '%s\n' "$ERR" | wc -l)" 1
+assert_eq "no client was built" "$(sdk_log)" ""
+mkfifo "$SB/keyfifo"
+compose PM_NUDGE_KEY_FILE="$SB/keyfifo"
+assert_eq "a FIFO: exit 1" "$RC" 1
+assert_contains "the refusal names the FIFO and says why" "$ERR" \
+  "key file $SB/keyfifo is not a regular file"
+assert_not_contains "without a traceback" "$ERR" "Traceback"
+assert_eq "one line on stderr" "$(printf '%s\n' "$ERR" | wc -l)" 1
+assert_eq "no client was built" "$(sdk_log)" ""
+sandbox_rm
+
 echo "== no env key and no file: refused, naming every place it looked =="
 setup_key
 compose

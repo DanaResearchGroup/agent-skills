@@ -138,18 +138,38 @@ def load_key_file(path: str) -> "str | None":
         return None
     except OSError as exc:
         die(f"cannot open key file {path}: {exc.strerror}")
-    with os.fdopen(fd, "rb") as fh:
-        st = os.fstat(fh.fileno())
-        if not stat.S_ISREG(st.st_mode):
-            die(f"key file {path} is not a regular file; refusing it")
-        if st.st_uid != os.getuid():
-            die(f"key file {path} is not owned by uid {os.getuid()}; refusing it")
-        mode = stat.S_IMODE(st.st_mode)
-        if mode & 0o044:
-            die(f"key file {path} has mode {mode:03o}, readable by group or others; chmod 600 it")
-        if mode & 0o022:
-            die(f"key file {path} has mode {mode:03o}, writable by group or others; chmod 600 it")
-        raw = fh.read(KEY_FILE_MAX_BYTES + 1)
+
+    def refuse(msg: str) -> "None":
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        die(msg)
+
+    # Every check runs on the raw descriptor, before any wrap: os.fdopen raises
+    # IsADirectoryError on a folder, which would print a traceback, not a refusal.
+    try:
+        st = os.fstat(fd)
+    except OSError as exc:
+        refuse(f"cannot stat key file {path}: {exc.strerror}")
+    if not stat.S_ISREG(st.st_mode):
+        refuse(f"key file {path} is not a regular file; refusing it")
+    if st.st_uid != os.getuid():
+        refuse(f"key file {path} is not owned by uid {os.getuid()}; refusing it")
+    mode = stat.S_IMODE(st.st_mode)
+    if mode & 0o044:
+        refuse(f"key file {path} has mode {mode:03o}, readable by group or others; chmod 600 it")
+    if mode & 0o022:
+        refuse(f"key file {path} has mode {mode:03o}, writable by group or others; chmod 600 it")
+    try:
+        fh = os.fdopen(fd, "rb")
+    except OSError as exc:
+        refuse(f"cannot read key file {path}: {exc.strerror}")
+    with fh:
+        try:
+            raw = fh.read(KEY_FILE_MAX_BYTES + 1)
+        except OSError as exc:
+            die(f"cannot read key file {path}: {exc.strerror}")
     if len(raw) > KEY_FILE_MAX_BYTES:
         die(f"key file {path} is larger than {KEY_FILE_MAX_BYTES} bytes; refusing it")
     try:
