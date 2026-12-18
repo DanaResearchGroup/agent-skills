@@ -21,3 +21,10 @@ EXCHANGE_PULL_INBOX=<the reading seat's messages folder>
 EXCHANGE_PULL_STATE=<home>/.local/state/exchange-pull/<peer>
 # Optional: seconds the pull may run before it is killed (default 600).
 #EXCHANGE_PULL_TIMEOUT=600
+# Optional: the peer's heartbeat file, as a path in the tree under to-hl/ (not absolute). It
+# must pass the hub check, so give it a fixed dated name, e.g.
+# to-hl/gates/<plane>/2026.12.01 a Peer Health.json. Unset: no heartbeat check.
+#EXCHANGE_PULL_HEARTBEAT=to-hl/gates/<plane>/<YYYY.MM.DD a Title>.json
+# The page command, run with one argument (a one-line message) when the heartbeat is stale,
+# missing or malformed. Required when EXCHANGE_PULL_HEARTBEAT is set.
+#EXCHANGE_PULL_PAGE_CMD=<path to the page command>

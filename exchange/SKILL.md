@@ -212,8 +212,8 @@ updated after each pointer is in place. A write error partway through fails the 
 pointers already written stay recorded, so they are not sent again.
 
 **Alarm.** A failed run writes `YYYY-MM-DD-HHMM-from-exchange-pull-<peer>-alarm.md` into the
-same inbox. It names the step (`config`, `lock`, `log`, `pull`, `stamp`, `check` or
-`deliver`), the result (`exit N`, `signal SIGNAME`, or an error name), the run time, when the
+same inbox. It names the step (`config`, `lock`, `log`, `pull`, `stamp`, `check`, `deliver`
+or `page`), the result (`exit N`, `signal SIGNAME`, or an error name), the run time, when the
 failure began, and the log path (`exchange-pull.log` in the state folder, rolled to `.1` past
 1 MiB). For the check it gives the defect-line count. It copies no tool output, since a defect
 line can name a held file. Budget, kept in `alarm-episode.json`:
@@ -222,6 +222,33 @@ line can name a held file. Budget, kept in `alarm-episode.json`:
 - a changed step or result alarms again;
 - the same failure alarms again only every 6 h while it lasts;
 - the first clean run after an episode writes `...-alarm-cleared.md`.
+
+**Heartbeat.** With `EXCHANGE_PULL_HEARTBEAT` set, the peer writes a heartbeat file at that
+path in the tree, under `to-hl/`: a JSON object of exactly the keys `source`, `at` and `host`,
+each a string, `at` an ISO 8601 time with a zone, the file at most 4 KiB. The file must pass
+the hub check like any other, rule 4 included, so give it a dated name that never changes
+(for example `to-hl/gates/<plane>/2026.12.01 a Peer Health.json`). An undated name is a rule 4
+defect, so every check would fail and nothing would be delivered.
+
+- **Read.** Only on a run whose check exits 0, and only when a `take in:` line names it: a held
+  file is never read, by this check either. Good sets `last_at` in `heartbeat.json` in the state
+  folder. Absent is recorded as missing. Anything else is malformed: another or a missing key,
+  a value that is not a string, bad JSON, an `at` with no zone or more than 5 min ahead, a
+  link, not a regular file, more than 4 KiB, or not the file the check passed. The heartbeat
+  file gets no pointer: the tool reads it, no seat does.
+- **Judge.** On every run that reached the pull, whatever its result. The heartbeat is stale
+  when the last good one is more than 30 min old (`STALE_AFTER`), when the last read gave
+  missing or malformed, or when there is no good one on record yet (cause missing).
+- **Page.** While it is stale, it writes `YYYY-MM-DD-HHMM-from-exchange-pull-<peer>-heartbeat.md`
+  into the inbox and runs `EXCHANGE_PULL_PAGE_CMD` with no shell, a 60 s timeout, and one
+  argument: a one-line message naming the peer, the cause (stale, missing or malformed) and the
+  age of the last good heartbeat. Once per stale episode, again when the cause changes, and a
+  reminder every 6 h. The first fresh heartbeat after an episode sends a cleared line to the
+  page command and writes `...-heartbeat-cleared.md`.
+- **Page failure.** A failed file write, or a page command that fails or times out, is a run
+  alarm with step `page`, and the run exits 1. The notice stays owed, so the next run sends
+  both the file and the page again. When another step also failed, that step's alarm carries an
+  `also failed: page` line.
 
 **Exit.** 0 clean or lock held; 1 a failed run, so systemd shows the unit failed; 2 refused to
 start; 3 an alarm or cleared notice could not be written (one line on stderr, and the notice
@@ -238,13 +265,18 @@ stays owed to the next run).
 | `EXCHANGE_PULL_STATE` | lock, log, delivered record, alarm episode (a folder) |
 | `EXCHANGE_PULL_PEER` | the peer's slug |
 | `EXCHANGE_PULL_TIMEOUT` | optional, seconds for the pull, default 600 |
+| `EXCHANGE_PULL_HEARTBEAT` | optional, the heartbeat file's path in the tree, under `to-hl/` |
+| `EXCHANGE_PULL_PAGE_CMD` | the page command (a regular executable file); needed with a heartbeat |
 
 It refuses to start, exit 2, when a required setting is unset or empty, is relative, starts
 with `~`, holds `..`, names nothing or the wrong kind of thing, or resolves through a symbolic
 link (`~/.claude/skills` is one: name the real checkout); also on a peer that is not a slug or
-a timeout that is not a positive number. When the inbox is usable it also alarms, step
-`config`, within the budget when the state folder is usable. Without a usable state folder it
-alarms unless an alarm for this peer from the last 6 h is still in the inbox.
+a timeout that is not a positive number. `EXCHANGE_PULL_HEARTBEAT` is the one path given in the
+tree: it is refused when empty, absolute, starting with `~`, holding an empty part, `.` or `..`,
+or not under `to-hl/`. A heartbeat without `EXCHANGE_PULL_PAGE_CMD` is refused. When the
+inbox is usable it also alarms, step `config`, within the budget when the state folder is
+usable. Without a usable state folder it alarms unless an alarm for this peer from the last 6 h
+is still in the inbox.
 
 **Units.** `units/exchange-pull@.service` (oneshot; the settings file is
 `%h/.config/exchange/pull-%i.env`, the instance being the peer) and `units/exchange-pull@.timer`

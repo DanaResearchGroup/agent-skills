@@ -17,7 +17,7 @@ import sys
 import tempfile
 import time
 import unittest
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -423,6 +423,197 @@ class TestConfig(PullBase):
         for _ in range(3):
             self.assertRefused(self.run_pull(EXCHANGE_PULL_STATE="state"))
         self.assertEqual(len(self.alarms()), 1)
+
+HEARTBEAT = "to-hl/gates/beta/2026.12.01 a Peer Health.json"  # a name rule 4 accepts
+FAKE_PAGE = HERE / "fixtures" / "fake-page"
+HB_RE = re.compile(rf"^\d{{4}}-\d{{2}}-\d{{2}}-\d{{4}}-from-exchange-pull-{PEER}"
+                   r"-heartbeat(-\d+)?\.md$")
+HB_CLEARED_RE = re.compile(rf"^\d{{4}}-\d{{2}}-\d{{2}}-\d{{4}}-from-exchange-pull-{PEER}"
+                           r"-heartbeat-cleared(-\d+)?\.md$")
+
+
+def iso(t: float) -> str:
+    return datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class HeartbeatBase(PullBase):
+    def setUp(self):
+        super().setUp()
+        self.page_cmd = self.tmp / "tools" / "page"
+        shutil.copyfile(FAKE_PAGE, self.page_cmd)
+        os.chmod(self.page_cmd, 0o755)
+        self.page_log = self.tmp / "page.log"
+        self.env.update(EXCHANGE_PULL_HEARTBEAT=HEARTBEAT,
+                        EXCHANGE_PULL_PAGE_CMD=str(self.page_cmd),
+                        FAKE_PAGE_LOG=str(self.page_log))
+
+    def beat(self, age: float = 60, **fields):
+        body = {"source": "peer-probe", "at": iso(time.time() - age), "host": "peer-a"}
+        body.update(fields)
+        self.peer_writes(HEARTBEAT, json.dumps({k: v for k, v in body.items() if v is not None}))
+
+    def pages(self) -> list[str]:
+        if not self.page_log.exists():
+            return []
+        out = []
+        for line in self.page_log.read_text().splitlines():
+            argc, msg = line.split("\t", 1)
+            self.assertEqual(argc, "1", "the page command takes one argument")
+            out.append(msg)
+        return out
+
+    def hb_state(self) -> dict:
+        return json.loads((self.state / "heartbeat.json").read_text())
+
+    def set_hb_state(self, **fields):
+        (self.state / "heartbeat.json").write_text(json.dumps(fields))
+
+
+class TestHeartbeat(HeartbeatBase):
+    def test_a_fresh_heartbeat_pages_nothing_and_gets_no_pointer(self):
+        self.beat(age=60)
+        self.peer_writes(REPORT)
+        r = self.run_pull()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.pages(), [])
+        self.assertEqual(self.inbox_names(HB_RE), [])
+        self.assertEqual({p for p, _ in self.pointed_at()}, {str(self.tree / REPORT)})
+        self.assertEqual(self.hb_state()["last_read"], "good")
+
+    def test_a_stale_heartbeat_pages_once_per_episode(self):
+        self.beat(age=31 * 60)
+        r = self.run_pull()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        pages = self.pages()
+        self.assertEqual(len(pages), 1)
+        self.assertIn(PEER, pages[0])
+        self.assertIn("stale", pages[0])
+        self.assertRegex(pages[0], r"\b3[01] min\b")
+        self.assertEqual(len(self.inbox_names(HB_RE)), 1)
+        self.assertEqual(self.run_pull().returncode, 0)
+        self.assertEqual(len(self.pages()), 1)
+        self.assertEqual(len(self.inbox_names(HB_RE)), 1)
+
+    def test_a_reminder_every_six_hours(self):
+        self.beat(age=31 * 60)
+        self.assertEqual(self.run_pull().returncode, 0)
+        st = self.hb_state()
+        st["episode"]["last_page"] -= 6 * 3600 + 1
+        (self.state / "heartbeat.json").write_text(json.dumps(st))
+        self.assertEqual(self.run_pull().returncode, 0)
+        self.assertEqual(len(self.pages()), 2)
+
+    def test_missing_pages_with_its_cause(self):
+        self.peer_writes(REPORT)
+        self.assertEqual(self.run_pull().returncode, 0)
+        self.assertEqual(len(self.pages()), 1)
+        self.assertIn("missing", self.pages()[0])
+        self.assertEqual(self.hb_state()["last_read"], "missing")
+
+    def test_malformed_pages_with_its_cause(self):
+        cases = {"an extra key": {"extra": "x"},
+                 "a missing key": {"host": None},
+                 "a non-string": {"source": 7},
+                 "an at with no zone": {"at": "2026-12-01T00:00:00"},
+                 "an at in the future": {"at": iso(time.time() + 6 * 60)},
+                 "a bad at": {"at": "yesterday"}}
+        for why, fields in cases.items():
+            with self.subTest(why=why):
+                self.page_log.unlink(missing_ok=True)
+                (self.state / "heartbeat.json").unlink(missing_ok=True)
+                self.beat(**fields)
+                self.assertEqual(self.run_pull().returncode, 0)
+                self.assertEqual(len(self.pages()), 1)
+                self.assertIn("malformed", self.pages()[0])
+
+    def test_bad_json_and_a_big_file_are_malformed(self):
+        for text in ("{not json", json.dumps({"source": "x" * 5000, "at": iso(time.time()),
+                                              "host": "h"})):
+            with self.subTest(text=text[:10]):
+                self.page_log.unlink(missing_ok=True)
+                (self.state / "heartbeat.json").unlink(missing_ok=True)
+                self.peer_writes(HEARTBEAT, text)
+                self.assertEqual(self.run_pull().returncode, 0)
+                self.assertIn("malformed", self.pages()[0])
+
+    def test_a_held_heartbeat_is_not_read(self):
+        before = time.time() - 10 * 60
+        self.set_hb_state(last_at=before, last_read="good", episode=None)
+        self.beat(age=60, source=f"probe {TERM}")
+        r = self.run_pull()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(self.hb_state()["last_at"], before)
+        self.assertEqual(self.hb_state()["last_read"], "good")
+        self.assertEqual(self.pages(), [])
+
+    def test_a_failed_pull_still_evaluates(self):
+        self.set_hb_state(last_at=time.time() - 40 * 60, last_read="good", episode=None)
+        r = self.run_pull(FAKE_PULL_EXIT="23")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(len(self.pages()), 1)
+        self.assertIn("stale", self.pages()[0])
+        self.assertRegex(self.pages()[0], r"\b(39|40) min\b")
+        self.assertEqual(len(self.inbox_names(HB_RE)), 1)
+        self.assertEqual(len(self.alarms()), 1)
+
+    def test_fresh_after_stale_clears(self):
+        self.beat(age=31 * 60)
+        self.assertEqual(self.run_pull().returncode, 0)
+        self.beat(age=60)
+        r = self.run_pull()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        pages = self.pages()
+        self.assertEqual(len(pages), 2)
+        self.assertIn("cleared", pages[1])
+        self.assertEqual(len(self.inbox_names(HB_CLEARED_RE)), 1)
+        self.assertIsNone(self.hb_state()["episode"])
+        self.assertEqual(self.run_pull().returncode, 0)
+        self.assertEqual(len(self.pages()), 2)
+
+    def test_a_failing_page_command_alarms(self):
+        self.beat(age=31 * 60)
+        r = self.run_pull(FAKE_PAGE_EXIT="5")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(len(self.alarms()), 1)
+        text = (self.inbox / self.alarms()[0]).read_text()
+        self.assertRegex(text, r"(?m)^- step: page$")
+        self.assertRegex(text, r"(?m)^- result: exit 5$")
+        # Still owed: the next run pages again.
+        self.assertEqual(self.run_pull().returncode, 0)
+        self.assertEqual(len(self.pages()), 2)
+
+    def test_no_heartbeat_setting_means_no_check(self):
+        self.peer_writes(REPORT)
+        r = self.run_pull(EXCHANGE_PULL_HEARTBEAT=None)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.pages(), [])
+        self.assertFalse((self.state / "heartbeat.json").exists())
+
+
+class TestHeartbeatConfig(HeartbeatBase):
+    def assertRefused(self, r):
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("exchange-pull: ", r.stderr)
+        self.assertFalse(self.pull_log.exists(), "the pull ran on a refused config")
+        self.assertEqual(self.pages(), [])
+
+    def test_heartbeat_without_page_cmd_is_refused(self):
+        self.assertRefused(self.run_pull(EXCHANGE_PULL_PAGE_CMD=None))
+
+    def test_a_bad_page_cmd_is_refused(self):
+        link = self.tmp / "page-link"
+        link.symlink_to(self.page_cmd)
+        for value in ("page", "~/page", str(link), str(self.tmp)):
+            with self.subTest(value=value):
+                self.assertRefused(self.run_pull(EXCHANGE_PULL_PAGE_CMD=value))
+        os.chmod(self.page_cmd, 0o644)
+        self.assertRefused(self.run_pull())
+
+    def test_a_bad_heartbeat_path_is_refused(self):
+        for value in (str(self.tree / HEARTBEAT), "~/x.json", "to-hl/../to-lmf/x.json",
+                      "to-lmf/data/x.json", "to-hl", "to-hl/gates//x.json", ""):
+            with self.subTest(value=value):
+                self.assertRefused(self.run_pull(EXCHANGE_PULL_HEARTBEAT=value))
 
 
 if __name__ == "__main__":
