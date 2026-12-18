@@ -189,27 +189,47 @@ lock held exits 0 at once and writes one line to stderr, nothing else.
    timeout. The owner sets it up; it is the restricted rsync from the peer. It must not carry or
    delete `.last-transfer` or `AGENTS.md`. A nonzero exit, a signal or the timeout fails the
    run. At the timeout the command's process group gets SIGTERM, and SIGKILL 10 s later.
+   Whatever the result, once the command exits, whatever is left in its process group gets
+   SIGTERM, and SIGKILL 10 s later; so does any process that left the group or its session.
+   `exchange-pull` makes itself a child subreaper (Linux), so such a process comes back to it as
+   an orphan and is seen. Any process left behind fails the step (`exit 0; 1 process left
+   running`), since it could write into the tree after the stamp and the check. Where no
+   subreaper can be set, only the group is swept, and the log says so.
 2. **Stamp.** It writes `.last-transfer` atomically: the UTC time just after the pull exited 0,
    to the microsecond. A failed pull writes no stamp.
 3. **Check.** It runs `exchange-pull-check <tree> --peer <peer> --terms-via-push-guard
    <pre-push>`. Any exit but 0 fails the run. This is stricter than the table above: on exit 1
    a defect stops all delivery for that run, also of the files a `take in:` line names.
-4. **Deliver.** For each `take in:` path, decoded, it writes one pointer file into the inbox,
-   unless this exact path with this exact sha256 already got one. Every file is hashed first;
-   a file that changed since the check (inode, size or times) fails the run before any pointer.
+4. **Deliver.** For each `take in:` path, decoded, unless this exact path with this exact
+   sha256 already got a pointer, it copies the file into `taken/` in the state folder and
+   writes one pointer file into the inbox that names the copy. Every file is hashed first, and
+   every copy made, before the first pointer; a file that changed since the check (inode, size
+   or times) fails the run before any pointer.
 
 The stamp comes before the check because of rule 2: the lint marks every inbound file newer
 than the stamp, and every one when there is no stamp. A stamp written after the check would
 mark every file the pull just brought as a defect.
 
+**Checked copy.** A pointer never names the pulled file itself: the next pull can rewrite that
+path, and if that pull's check then fails or is still running, a reader would read bytes no
+check passed. So each file gets a copy at `<state>/taken/<sha12>-<file name>` (the name cut
+from the front to fit), mode 0444, in a `taken/` folder of mode 0700. The copy is hashed while
+it is written to a temporary name in `taken/`, and kept only when that hash equals the sha256
+recorded for the file and the source still matches the check's snapshot (inode, size, times)
+both before and after the copy. Otherwise the run alarms with step `deliver` and writes no
+pointer. The copy is then linked to its name, never over a copy already there: one with the
+same name and sha256 holds the same bytes and is used, and one that holds other bytes fails the
+step. The state folder (and the inbox) may not lie inside the tree. Nothing removes old copies.
+
 **Pointer.** `YYYY-MM-DD-HHMM-from-exchange-pull-<peer>-<sha12>.md` (local time, the run's
-start; `-2`, `-3` and so on when the name is taken). It holds the file's absolute hub path
-(with the escapes of § Check a tree), its sha256 and size, the run time (UTC), and the line
-"Read the file at that path; this pointer carries no content." It holds nothing from the file.
-It is written under a temporary dot name in the inbox and linked to its name, so it never
-replaces a file. The delivered record (`delivered.json`: path, sha256, pointer name) is
-updated after each pointer is in place. A write error partway through fails the run; the
-pointers already written stay recorded, so they are not sent again.
+start; `-2`, `-3` and so on when the name is taken). It holds the copy's absolute path, its
+sha256 and size, the file's path in the tree for provenance only (both paths with the escapes
+of § Check a tree), the run time (UTC), and the line "Read the copy at that path; it is the
+checked content. The tree path may since have changed." It holds nothing from the file. It is
+written under a temporary dot name in the inbox and linked to its name, so it never replaces a
+file. The delivered record (`delivered.json`: path, sha256, copy, pointer name) is updated after
+each pointer is in place. A write error partway through fails the run; the pointers already
+written stay recorded, so they are not sent again.
 
 **Alarm.** A failed run writes `YYYY-MM-DD-HHMM-from-exchange-pull-<peer>-alarm.md` into the
 same inbox. It names the step (`config`, `lock`, `log`, `pull`, `stamp`, `check`, `deliver`,
@@ -235,8 +255,9 @@ defect, so every check would fail and nothing would be delivered.
   file is never read, by this check either. Good sets `last_at` in `heartbeat.json` in the state
   folder. Absent is recorded as missing. Anything else is malformed: another or a missing key,
   a value that is not a string, bad JSON, an `at` with no zone or more than 5 min ahead, a
-  link, not a regular file, more than 4 KiB, or not the file the check passed. The heartbeat
-  file gets no pointer: the tool reads it, no seat does.
+  link, not a regular file, more than 4 KiB, or not the file the check passed. It is read
+  once, and the bytes judged are the bytes hashed: `last_sha256` in `heartbeat.json`. The
+  heartbeat file gets no pointer and no copy: the tool reads it, no seat does.
 - **Judge.** On every run that reached the pull, whatever its result. The heartbeat is stale
   when the last good one is more than 30 min old (`STALE_AFTER`), when the last read gave
   missing or malformed, or when there is no good one on record yet (cause missing).
@@ -251,16 +272,16 @@ defect, so every check would fail and nothing would be delivered.
   both the file and the page again. When another step also failed, that step's alarm carries an
   `also failed: page` line.
 
-**Alert files.** With `EXCHANGE_PULL_ALERT_GLOB` set (one or more `fnmatch` patterns, `:`
-between them, matched case-sensitively against the file name only), a file taken in whose name
-matches is an alert file. On a run whose check exits 0 it gets its pointer as usual, and one page
-through `EXCHANGE_PULL_PAGE_CMD`: `exchange alert from <peer>: <file name> (<hub path>)`, both
-with the escapes of § Check a tree. The page holds nothing from the file's content: the check
-passed the name, and nothing has read the content. Once per (path, sha256), kept as
-`alert_paged` in `delivered.json`. A page that fails is a run alarm with step `alert-page`, and
-the run exits 1; the pointer stays, and the next clean run pages again while the file is the
-same. A held alert file never pages: on a check exit 1 nothing is delivered, and the run's own
-alarm names the check step.
+**Alert files.** With `EXCHANGE_PULL_ALERT_GLOB` set (one or more `fnmatch` patterns, `:` between
+them, matched case-sensitively against the file name only), a file taken in whose name matches is an
+alert file. On a run whose check exits 0 it gets its pointer as usual, and one page through
+`EXCHANGE_PULL_PAGE_CMD`: `exchange alert from <peer>: <file name> (<copy path>)`, both with the
+escapes of § Check a tree; the copy is the one its pointer names. The page holds nothing from the
+file's content: the check passed the name, and the copy is only bytes moved. Once per (path,
+sha256), kept as `alert_paged` in `delivered.json`. A page that fails is a run alarm with step
+`alert-page`, and the run exits 1; the pointer stays, and the next clean run pages again while the
+file is the same. A held alert file never pages: on a check exit 1 nothing is delivered, and the
+run's own alarm names the check step.
 
 **Run status.** At the end of every run that took the lock, it writes `last-run.json` in the
 state folder atomically: `{"at", "ok", "step", "exit"}`. `at` is the end time (UTC, with a
@@ -280,24 +301,23 @@ stays owed to the next run).
 | `EXCHANGE_PULL_CMD` | the pull command (a regular executable file) |
 | `EXCHANGE_PULL_PRE_PUSH` | the push guard, the check's term source (a regular executable file) |
 | `EXCHANGE_PULL_INBOX` | the folder that gets pointers and alarms |
-| `EXCHANGE_PULL_STATE` | lock, log, delivered record, alarm episode (a folder) |
+| `EXCHANGE_PULL_STATE` | lock, log, delivered record, alarm episode, `taken/` copies (a folder outside the tree) |
 | `EXCHANGE_PULL_PEER` | the peer's slug |
 | `EXCHANGE_PULL_TIMEOUT` | optional, seconds for the pull, default 600 |
 | `EXCHANGE_PULL_HEARTBEAT` | optional, the heartbeat file's path in the tree, under `to-hl/` |
 | `EXCHANGE_PULL_PAGE_CMD` | the page command (a regular executable file); needed with a heartbeat or alert patterns |
 | `EXCHANGE_PULL_ALERT_GLOB` | optional, alert file name patterns, `:` between them |
 
-It refuses to start, exit 2, when a required setting is unset or empty, is relative, starts
-with `~`, holds `..`, names nothing or the wrong kind of thing, or resolves through a symbolic
-link (`~/.claude/skills` is one: name the real checkout); also on a peer that is not a slug or
-a timeout that is not a positive number. `EXCHANGE_PULL_HEARTBEAT` is the one path given in the
-tree: it is refused when empty, absolute, starting with `~`, holding an empty part, `.` or `..`,
-or not under `to-hl/`. `EXCHANGE_PULL_ALERT_GLOB` is refused when empty, holding an empty
-pattern, or a pattern with `/`. A heartbeat or alert patterns without `EXCHANGE_PULL_PAGE_CMD`
-are refused. When the
-inbox is usable it also alarms, step `config`, within the budget when the state folder is
-usable. Without a usable state folder it alarms unless an alarm for this peer from the last 6 h
-is still in the inbox.
+It refuses to start, exit 2, when a required setting is unset or empty, is relative, starts with
+`~`, holds `..`, names nothing or the wrong kind of thing, or resolves through a symbolic link
+(`~/.claude/skills` is one: name the real checkout); also on a peer that is not a slug or a timeout
+that is not a positive number, and when `EXCHANGE_PULL_STATE` or `EXCHANGE_PULL_INBOX` lies inside
+`EXCHANGE_PULL_TREE`. `EXCHANGE_PULL_HEARTBEAT` is the one path given in the tree: it is refused
+when empty, absolute, starting with `~`, holding an empty part, `.` or `..`, or not under `to-hl/`.
+`EXCHANGE_PULL_ALERT_GLOB` is refused when empty, holding an empty pattern, or a pattern with `/`. A
+heartbeat or alert patterns without `EXCHANGE_PULL_PAGE_CMD` are refused. When the inbox is usable
+it also alarms, step `config`, within the budget when the state folder is usable. Without a usable
+state folder it alarms unless an alarm for this peer from the last 6 h is still in the inbox.
 
 **Units.** `units/exchange-pull@.service` (oneshot; the settings file is
 `%h/.config/exchange/pull-%i.env`, the instance being the peer) and `units/exchange-pull@.timer`

@@ -4,19 +4,22 @@
 One run does four steps in order, under an exclusive lock in the state folder:
 
 1. pull: run the configured pull command (no shell, no argument, a timeout). A nonzero exit, a
-   signal or the timeout fails the run.
+   signal or the timeout fails the run. Whatever its result, what it left running is then
+   killed, and a process left behind fails the run too.
 2. stamp: write `<tree>/.last-transfer` (the time the pull exited, UTC) atomically. It comes
    before the check: lint rule 2 marks every inbound file newer than the stamp, so a stamp
    written after the check would mark every newly pulled file. A failed pull writes no stamp.
 3. check: `exchange-pull-check <tree> --peer <peer> --terms-via-push-guard <pre-push>`. Any exit
    but 0 fails the run: a defect stops all delivery for that run.
 4. deliver: for each `take in:` path, unless this path with this sha256 already got a pointer,
-   write one pointer file into the inbox: the path, its sha256 and size, the run time, and no
-   content. The delivered record in the state folder is updated after each pointer is in place.
+   copy the bytes the check passed into `taken/` in the state folder, then write one pointer
+   file into the inbox: the copy's path, its sha256 and size, the tree path for provenance, the
+   run time, and no content. The tree path may change at the next pull; the copy does not. The
+   delivered record in the state folder is updated after each pointer is in place.
 
 With EXCHANGE_PULL_ALERT_GLOB set, a delivered file whose name matches one of its patterns is
 an alert file: besides its pointer it pages once per (path, sha256) through the page command,
-with its name and hub path and nothing from its content.
+with its name and its copy's path and nothing from its content.
 
 Every run that took the lock ends by writing `last-run.json` in the state folder (end time, ok,
 failing step, exit code), which exchange-relay-watch reads from its own timer.
@@ -59,8 +62,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import exchangelib as xl  # noqa: E402
 from pulllib import (  # noqa: E402
     INBOX, REMIND, STATE, STATUS, Config, Refused, Run, age_text, errname,
-    notice_due, page, parse_iso, peer_name, read_config, read_small, result_of, run_timed, send_notice, take_lock,
-    timed_result, usable, write_json, write_new)
+    become_subreaper, notice_due, page, parse_iso, peer_name, read_config, read_small, result_of,
+    run_timed, send_notice, take_lock, timed_result, usable, write_json, write_new)
 
 PROG = "exchange-pull"
 PULL_CHECK = Path(__file__).resolve().parent / "exchange-pull-check"
@@ -71,6 +74,9 @@ LOG = "exchange-pull.log"
 LOG_MAX = 1 << 20  # the log rolls over to LOG.1 past this many bytes
 DELIVERED = "delivered.json"
 EPISODE = "alarm-episode.json"
+TAKEN = "taken"  # the checked copies a pointer names, in the state folder
+CHUNK = 1 << 20
+NAME_MAX = 255
 
 HB_STATE = "heartbeat.json"
 STALE_AFTER = 30 * 60  # a heartbeat older than this is stale
@@ -78,7 +84,8 @@ HB_MAX_BYTES = 4096
 HB_FUTURE = 5 * 60  # an `at` further ahead than this is malformed
 HB_KEYS = {"source", "at", "host"}
 
-POINTER_LINE = "Read the file at that path; this pointer carries no content."
+POINTER_LINE = ("Read the copy at that path; it is the checked content. "
+                "The tree path may since have changed.")
 CHECK_ENV = {"PYTHONIOENCODING": "utf-8:strict"}
 
 
@@ -94,15 +101,20 @@ class Failed(Exception):
 # The steps.
 
 def pull(cfg: Config, log) -> None:
+    """Run the pull command, then kill what it left running: a process left behind could write
+    into the tree after the stamp and the check, so it fails the step whatever the exit."""
     log.write(f"{PROG}: pull: start\n")
+    if not become_subreaper():
+        log.write(f"{PROG}: pull: no subreaper here; a process that leaves its session "
+                  "is not seen\n")
     try:
-        rc, timed_out = run_timed([str(cfg.cmd)], cfg.timeout, log)
+        rc, timed_out, left = run_timed([str(cfg.cmd)], cfg.timeout, log, sweep=True)
     except OSError as e:
         raise Failed("pull", f"could not start: {errname(e)}") from None
-    log.write(f"{PROG}: pull: {result_of(rc)}\n")
+    log.write(f"{PROG}: pull: {result_of(rc)}" + (f"; {left}" if left else "") + "\n")
     bad = timed_result(rc, timed_out, cfg.timeout)
-    if bad:
-        raise Failed("pull", bad)
+    if bad or left:
+        raise Failed("pull", "; ".join(filter(None, (bad or result_of(rc), left))))
 
 
 def write_stamp(cfg: Config) -> str:
@@ -186,7 +198,8 @@ def load_delivered(cfg: Config) -> list[dict]:
                      + (f" ({errname(e)})" if isinstance(e, OSError) else "")) from None
     if not (isinstance(data, list) and all(
             isinstance(d, dict) and isinstance(d.get("path"), str)
-            and isinstance(d.get("sha256"), str) for d in data)):
+            and isinstance(d.get("sha256"), str) and isinstance(d.get("copy"), str)
+            for d in data)):
         raise Failed("deliver", "the delivered record is unreadable")
     return data
 
@@ -208,14 +221,110 @@ def hash_file(path: Path, seen: tuple) -> tuple[str, int]:
     return digest.hexdigest(), after.st_size
 
 
-def pointer_text(cfg: Config, path: Path, sha: str, size: int, run: Run) -> str:
+class Changed(Exception):
+    """The source is not the file the check passed, or its copy is not those bytes."""
+
+
+def snap(st: os.stat_result) -> tuple:
+    return st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def read_chunk(fd: int) -> bytes:
+    """One chunk of a file being copied: the seam the copy-integrity tests replace."""
+    return os.read(fd, CHUNK)
+
+
+def taken_folder(cfg: Config) -> Path:
+    """`taken/` in the state folder, 0700 and this user's, with no temporary file left in it
+    by a run that died mid-copy (the lock is held, so none is in use)."""
+    folder = cfg.state / TAKEN
+    with contextlib.suppress(FileExistsError):
+        os.mkdir(folder, 0o700)
+    st = os.lstat(folder)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
+        raise Failed("deliver", f"{TAKEN}/ is not a folder of this user")
+    if stat.S_IMODE(st.st_mode) != 0o700:
+        os.chmod(folder, 0o700)
+    for entry in os.scandir(folder):
+        if entry.name.startswith(".tmp."):
+            os.unlink(entry.path)
+    return folder
+
+
+def copy_name(sha: str, name: str) -> str:
+    """`<sha12>-<name>`, cut from the front of the name to fit one file name."""
+    head = f"{sha[:12]}-"
+    raw = os.fsencode(name)
+    return head + os.fsdecode(raw[-(NAME_MAX - len(head)):])
+
+
+def same_copy(path: Path, sha: str) -> bool:
+    """Whether the copy already at `path` is a regular file holding bytes with this sha256."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NOCTTY | os.O_NONBLOCK)
+    except OSError:
+        return False
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return False
+        digest = hashlib.sha256()
+        while chunk := os.read(fd, CHUNK):
+            digest.update(chunk)
+        return digest.hexdigest() == sha
+    finally:
+        os.close(fd)
+
+
+def take_copy(folder: Path, path: Path, seen: tuple, sha: str) -> Path:
+    """Copy the file the check passed into `folder` as `<sha12>-<name>`, mode 0444, hashing
+    while copying. Kept only when the source matches the check's snapshot `seen` before and
+    after, and the bytes copied hash to `sha`; else Changed. A copy already at that name is
+    never overwritten: it is used when it holds the same bytes, and fails the step if not."""
+    final = folder / copy_name(sha, path.name)
+    if os.path.lexists(final):
+        if not same_copy(final, sha):
+            raise Failed("deliver", f"a copy in {TAKEN}/ holds other bytes")
+        return final
+    src = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NOCTTY | os.O_NONBLOCK)
+    tmp = folder / f".tmp.{os.getpid()}.{sha[:12]}"
+    try:
+        if snap(os.fstat(src)) != seen:
+            raise Changed
+        dst = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            digest = hashlib.sha256()
+            while chunk := read_chunk(src):
+                digest.update(chunk)
+                view = memoryview(chunk)
+                while view:
+                    view = view[os.write(dst, view):]
+            if snap(os.fstat(src)) != seen or digest.hexdigest() != sha:
+                raise Changed
+            os.fchmod(dst, 0o444)
+            os.fsync(dst)
+        finally:
+            os.close(dst)
+        try:
+            os.link(tmp, final)
+        except FileExistsError:
+            if not same_copy(final, sha):
+                raise Failed("deliver", f"a copy in {TAKEN}/ holds other bytes") from None
+    finally:
+        os.close(src)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+    return final
+
+
+def pointer_text(cfg: Config, copy: Path, source: Path, sha: str, size: int, run: Run) -> str:
     return (f"# exchange-pull: a file from {cfg.peer}\n\n"
-            f"- path: {xl.escape_path(str(path))}\n"
+            f"- copy: {xl.escape_path(str(copy))}\n"
             f"- sha256: {sha}\n"
             f"- size: {size} bytes\n"
+            f"- source (provenance only): {xl.escape_path(str(source))}\n"
             f"- run: {run.iso}\n\n"
             f"{POINTER_LINE}\n"
-            "The path prints with the escapes of the exchange skill (SKILL.md § Check a tree).\n")
+            "The paths print with the escapes of the exchange skill (SKILL.md § Check a tree).\n")
 
 
 def is_alert(cfg: Config, rel: str) -> bool:
@@ -225,9 +334,11 @@ def is_alert(cfg: Config, rel: str) -> bool:
 
 def deliver(cfg: Config, take: list[str], seen: dict[str, tuple], run: Run,
             log) -> tuple[int, Failed | None]:
-    """A pointer per file not yet pointed at with this sha256, then a page per alert file not
-    yet paged with it. The count of pointers written, and the first alert page that failed: its
-    pointer stays, and the page is retried on the next clean run while the file is the same."""
+    """A checked copy and a pointer to it per file not yet pointed at with this sha256, then a
+    page per alert file not yet paged with it. Every file is hashed, and every copy made, before
+    the first pointer, so a file that changed stops them all. The count of pointers written,
+    and the first alert page that failed: its pointer stays, and the page is retried on the
+    next clean run while the file is the same."""
     record = load_delivered(cfg)
     done = {(d["path"], d["sha256"]) for d in record}
     todo = []
@@ -242,16 +353,26 @@ def deliver(cfg: Config, take: list[str], seen: dict[str, tuple], run: Run,
             raise Failed("deliver", f"cannot read a file ({errname(e)})") from None
         current.append((rel, path, sha))
         if (str(path), sha) not in done:
-            todo.append((path, sha, size, is_alert(cfg, rel)))
+            todo.append((rel, path, sha, size, is_alert(cfg, rel)))
+    copies = []
+    if todo:
+        try:
+            folder = taken_folder(cfg)
+            for rel, path, sha, size, alert in todo:
+                copies.append((path, take_copy(folder, path, seen[rel], sha), sha, size, alert))
+        except Changed:
+            raise Failed("deliver", "a file changed while it was copied") from None
+        except OSError as e:
+            raise Failed("deliver", f"copy {errname(e)}") from None
     written = 0
-    for path, sha, size, alert in todo:
+    for path, copy, sha, size, alert in copies:
         stem = f"{run.prefix}-from-exchange-pull-{cfg.peer}-{sha[:12]}"
         try:
-            name = write_new(cfg.inbox, stem, pointer_text(cfg, path, sha, size, run))
+            name = write_new(cfg.inbox, stem, pointer_text(cfg, copy, path, sha, size, run))
         except OSError as e:
             raise Failed("deliver", f"pointer write {errname(e)}", delivered=written) from None
         written += 1
-        record.append({"path": str(path), "sha256": sha, "pointer": name,
+        record.append({"path": str(path), "sha256": sha, "copy": str(copy), "pointer": name,
                        **({"alert_paged": False} if alert else {})})
         save_delivered(cfg, record, written)
         log.write(f"{PROG}: deliver: {name}\n")
@@ -261,9 +382,10 @@ def deliver(cfg: Config, take: list[str], seen: dict[str, tuple], run: Run,
         entry = entries.get((str(path), sha))
         if entry is None or entry.get("alert_paged", True) or not is_alert(cfg, rel):
             continue
-        # The name and the path only: the check passed the name, and nothing reads the content.
+        # The name and the copy's path only: the check passed the name, and nothing here
+        # reads the content.
         line = (f"exchange alert from {cfg.peer}: {xl.escape_path(path.name)} "
-                f"({xl.escape_path(str(path))})")
+                f"({xl.escape_path(entry['copy'])})")
         log.write(f"{PROG}: alert page: start\n")
         bad = page(cfg.page_cmd, line, log)
         if bad:
@@ -305,20 +427,21 @@ def parse_heartbeat(data: bytes, now: float) -> tuple[str, float | None]:
 
 
 def read_heartbeat(cfg: Config, take: list[str], seen: dict[str, tuple],
-                   run: Run) -> tuple[str, float | None]:
+                   run: Run) -> tuple[str, float | None, str | None]:
     """Only on a run whose check exited 0, and only the file a `take in:` line names: a held
-    file is never read. ("good", at), ("missing", None) or ("malformed", None)."""
+    file is never read. Read once; the bytes judged are the bytes hashed. ("good", at, sha256),
+    ("missing", None, None) or ("malformed", None, sha256 or None)."""
     rel = cfg.heartbeat
     path = cfg.tree / rel
     if rel not in take:
         # On exit 0 every file under to-hl/ is named, so what is there unnamed is no file.
-        return ("malformed" if os.path.lexists(path) else "missing"), None
+        return ("malformed" if os.path.lexists(path) else "missing"), None, None
     kind, data, st = read_small(path, HB_MAX_BYTES)
     if kind != "read":
-        return kind, None
-    if (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns) != seen.get(rel):
-        return "malformed", None  # not the file the check passed
-    return parse_heartbeat(data, run.t)
+        return kind, None, None
+    if snap(st) != seen.get(rel):
+        return "malformed", None, None  # not the file the check passed
+    return (*parse_heartbeat(data, run.t), hashlib.sha256(data).hexdigest())
 
 
 def load_hb_state(state: Path) -> dict:
@@ -354,14 +477,14 @@ def heartbeat_notice(cfg: Config, run: Run, log, suffix: str, line: str,
     return Failed("page", bad) if bad else None
 
 
-def heartbeat_step(cfg: Config, read: tuple[str, float | None] | None, run: Run,
+def heartbeat_step(cfg: Config, read: tuple[str, float | None, str | None] | None, run: Run,
                    log) -> Failed | None:
     """Record what this run read (None: nothing was read), judge the heartbeat, and page within
     the budget: once per stale episode, again when the cause changes, a reminder every 6 h,
     and a cleared line after. A notice that fails stays owed to the next run."""
     st = load_hb_state(cfg.state)
     if read is not None:
-        st["last_read"], st["last_read_at"] = read[0], run.t
+        st["last_read"], st["last_read_at"], st["last_sha256"] = read[0], run.t, read[2]
         if read[0] == "good":
             st["last_at"] = read[1]
     cause, age = staleness(st, run.t)

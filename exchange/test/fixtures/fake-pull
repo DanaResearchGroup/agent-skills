@@ -5,11 +5,14 @@ It copies every file under FAKE_PULL_SRC to the same path under FAKE_PULL_DEST (
 sets each copied file's times to FAKE_PULL_MTIME (epoch seconds), as `rsync -t` keeps the peer's
 times. FAKE_PULL_SLEEP sleeps that many seconds first; FAKE_PULL_EXIT exits with that code
 before copying anything. FAKE_PULL_LOG names a file that gets one line per call: `pull`, a tab,
-and the count of arguments it got.
+and the count of arguments it got. FAKE_PULL_LEAVE starts a child that sleeps on after this
+command exits: `group` keeps it in this command's process group, `session` puts it in a session
+of its own. FAKE_PULL_CHILD_PID names a file that gets the child's pid.
 """
 
 import os
 import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -34,6 +37,11 @@ def main() -> int:
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(path, target)
             os.utime(target, (mtime, mtime))
+    leave = os.environ.get("FAKE_PULL_LEAVE")
+    if leave:
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"],
+                                 stdin=subprocess.DEVNULL, start_new_session=leave == "session")
+        Path(os.environ["FAKE_PULL_CHILD_PID"]).write_text(f"{child.pid}\n")
     return 0
 
 

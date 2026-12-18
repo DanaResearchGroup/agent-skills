@@ -15,9 +15,11 @@ EXCHANGE_PULL_TREE=<home>/exchange/<peer>
 EXCHANGE_PULL_CMD=<path to the pull command>
 # The push guard, the term source of the hub check.
 EXCHANGE_PULL_PRE_PUSH=<real push-guard checkout>/bin/pre-push
-# The folder of the seat that reads what passed: pointers and alarms land here.
+# The folder of the seat that reads what passed: pointers and alarms land here. A pointer
+# names a checked copy in taken/ under the state folder, never the file in the tree.
 EXCHANGE_PULL_INBOX=<the reading seat's messages folder>
-# exchange-pull's own folder: lock, log, delivered record, alarm episode.
+# exchange-pull's own folder: lock, log, delivered record, alarm episode, and taken/, the
+# checked copies that pointers name (read only, kept). Outside the tree, as is the inbox.
 EXCHANGE_PULL_STATE=<home>/.local/state/exchange-pull/<peer>
 # Optional: seconds the pull may run before it is killed (default 600).
 #EXCHANGE_PULL_TIMEOUT=600

@@ -6,18 +6,25 @@ folder so no setting resolves through a link. Peer, plane and term names are syn
 scratch folder holding the planes file, so no case reads this machine's own.
 """
 
+import contextlib
 import fcntl
 import hashlib
+import importlib.machinery
+import importlib.util
+import io
 import json
 import os
 import re
 import shutil
+import signal
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
 from datetime import datetime, timezone
+from unittest import mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -49,12 +56,24 @@ ALARM_RE = re.compile(rf"^\d{{4}}-\d{{2}}-\d{{2}}-\d{{4}}-from-exchange-pull-{PE
                       r"-alarm(-\d+)?\.md$")
 CLEARED_RE = re.compile(rf"^\d{{4}}-\d{{2}}-\d{{2}}-\d{{4}}-from-exchange-pull-{PEER}"
                         r"-alarm-cleared(-\d+)?\.md$")
+POINTER_LINE = ("Read the copy at that path; it is the checked content. "
+                "The tree path may since have changed.")
 SETTINGS = ("EXCHANGE_PULL_TREE", "EXCHANGE_PULL_CMD", "EXCHANGE_PULL_PRE_PUSH",
             "EXCHANGE_PULL_INBOX", "EXCHANGE_PULL_STATE", "EXCHANGE_PULL_PEER")
 
 
 def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def load_tool():
+    """exchange-pull as a module, for the cases that need a seam inside one run."""
+    sys.dont_write_bytecode = True
+    loader = importlib.machinery.SourceFileLoader("exchange_pull_tool", str(TOOL))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
 
 
 class PullBase(unittest.TestCase):
@@ -137,14 +156,19 @@ class PullBase(unittest.TestCase):
     def alarms(self) -> list[str]:
         return self.inbox_names(ALARM_RE)
 
+    def pointer_fields(self, name: str) -> dict[str, str]:
+        text = (self.inbox / name).read_text()
+        return {"copy": re.search(r"^- copy: (.+)$", text, re.M)[1],
+                "sha256": re.search(r"^- sha256: ([0-9a-f]{64})$", text, re.M)[1],
+                "source": re.search(r"^- source \(provenance only\): (.+)$", text, re.M)[1]}
+
     def pointed_at(self) -> set[tuple[str, str]]:
-        """Each pointer's (path line, sha256 line)."""
-        out = set()
-        for name in self.pointers():
-            text = (self.inbox / name).read_text()
-            out.add((re.search(r"^- path: (.+)$", text, re.M)[1],
-                     re.search(r"^- sha256: ([0-9a-f]{64})$", text, re.M)[1]))
-        return out
+        """Each pointer's (source path line, sha256 line)."""
+        return {(f["source"], f["sha256"]) for f in map(self.pointer_fields, self.pointers())}
+
+    def copies(self) -> list[Path]:
+        """The copy each pointer names, in pointer order."""
+        return [Path(self.pointer_fields(n)["copy"]) for n in self.pointers()]
 
     def stamp(self) -> str:
         return (self.tree / ".last-transfer").read_text()
@@ -226,7 +250,7 @@ class TestCleanPull(PullBase):
             text = (self.inbox / name).read_text()
             self.assertNotIn(CONTENT_MARK, text)
             self.assertNotIn("# Weekly", text)
-            self.assertIn("Read the file at that path; this pointer carries no content.", text)
+            self.assertIn(POINTER_LINE, text)
             self.assertRegex(text, r"(?m)^- size: \d+ bytes$")
             self.assertRegex(text, r"(?m)^- run: \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
             sha = re.search(r"^- sha256: (\w+)$", text, re.M)[1]
@@ -254,8 +278,8 @@ class TestCleanPull(PullBase):
         self.peer_writes(REPORT)
         self.assertEqual(self.run_pull().returncode, 0)
         record = json.loads((self.state / "delivered.json").read_text())
-        self.assertEqual([(e["path"], e["pointer"]) for e in record],
-                         [(str(self.tree / REPORT), self.pointers()[0])])
+        self.assertEqual([(e["path"], e["copy"], e["pointer"]) for e in record],
+                         [(str(self.tree / REPORT), str(self.copies()[0]), self.pointers()[0])])
 
     def test_a_pointer_is_never_left_as_a_temporary_file(self):
         self.peer_writes(REPORT)
@@ -263,6 +287,161 @@ class TestCleanPull(PullBase):
         self.assertEqual([n for n in os.listdir(self.inbox) if n.startswith(".")], [])
         self.assertEqual([n for n in os.listdir(self.tree) if n.startswith(".last-transfer.")],
                          [])
+
+
+class TestCheckedCopy(PullBase):
+    """A pointer names a copy in <state>/taken/, made from the bytes the check passed."""
+
+    def test_a_copy_holds_the_checked_bytes_read_only(self):
+        a = self.peer_writes(REPORT, f"# Weekly\n{CONTENT_MARK}\n")
+        r = self.run_pull()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [name] = self.pointers()
+        fields = self.pointer_fields(name)
+        copy = Path(fields["copy"])
+        self.assertEqual(copy, self.state / "taken" / f"{sha256(a)[:12]}-{Path(REPORT).name}")
+        self.assertEqual(copy.read_bytes(), a.read_bytes())
+        self.assertEqual(fields["sha256"], sha256(a))
+        self.assertEqual(fields["source"], str(self.tree / REPORT))
+        self.assertEqual(stat.S_IMODE(copy.stat().st_mode), 0o444)
+        self.assertEqual(stat.S_IMODE((self.state / "taken").stat().st_mode), 0o700)
+        self.assertEqual([n for n in os.listdir(self.state / "taken") if n.startswith(".")], [])
+
+    def test_a_file_changed_after_delivery_keeps_its_checked_copy(self):
+        self.peer_writes(REPORT, "# Weekly\nchecked\n")
+        self.assertEqual(self.run_pull().returncode, 0)
+        [copy] = self.copies()
+        checked = copy.read_bytes()
+        self.peer_writes(REPORT, f"# Weekly\nthe {TERM} plan\n")  # the next pull holds it
+        r = self.run_pull()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(len(self.pointers()), 1, "a held file got a pointer")
+        self.assertEqual(self.copies(), [copy])
+        self.assertEqual(copy.read_bytes(), checked)
+        self.assertEqual(copy.read_bytes(), b"# Weekly\nchecked\n")
+        self.assertIn(TERM, (self.tree / REPORT).read_text())
+        self.assertEqual(os.listdir(self.state / "taken"), [copy.name])
+
+    def test_the_same_name_and_sha_share_one_copy(self):
+        self.peer_writes("to-hl/artifacts/alpha/2026.12.01 a Same.md", "same\n")
+        self.peer_writes("to-hl/artifacts/beta/2026.12.01 a Same.md", "same\n")
+        self.assertEqual(self.run_pull().returncode, 0)
+        self.assertEqual(len(self.pointers()), 2)
+        self.assertEqual(len(set(self.copies())), 1)
+        self.assertEqual(len(os.listdir(self.state / "taken")), 1)
+
+    def test_a_copy_with_other_bytes_is_never_overwritten(self):
+        a = self.peer_writes(REPORT, "# Weekly\n")
+        taken = self.state / "taken"
+        taken.mkdir(mode=0o700)
+        squatter = taken / f"{sha256(a)[:12]}-{Path(REPORT).name}"
+        squatter.write_text("other bytes\n")
+        text = self.assertFailedRun(self.run_pull(), "deliver")
+        self.assertNotIn(str(self.tree), text)
+        self.assertEqual(squatter.read_text(), "other bytes\n")
+
+    def test_a_state_folder_inside_the_tree_is_refused(self):
+        inside = self.tree / "hub-state"
+        inside.mkdir()
+        r = self.run_pull(EXCHANGE_PULL_STATE=str(inside))
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertFalse(self.pull_log.exists())
+
+
+class TestCopyIntegrity(PullBase):
+    """A source that changes while it is copied gets no pointer, and the run alarms."""
+
+    def run_in_process(self, tool, read_chunk) -> int:
+        env = {**self.env, "FAKE_PULL_MTIME": str(self.mtime)}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(tool, "read_chunk", read_chunk), \
+                mock.patch.object(tool, "become_subreaper", lambda: False), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            return tool.main()
+
+    def test_a_source_written_during_its_copy_gets_no_pointer(self):
+        self.peer_writes(REPORT, "# Weekly\n")
+        tool = load_tool()
+        target = self.tree / REPORT
+
+        written = []
+
+        def read_chunk(fd):
+            chunk = tool.os.read(fd, tool.CHUNK)
+            if chunk and not written:
+                with open(target, "a") as fh:
+                    fh.write("appended mid-copy\n")
+                written.append(True)
+            return chunk
+
+        rc = self.run_in_process(tool, read_chunk)
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.pointers(), [])
+        self.assertEqual(len(self.alarms()), 1)
+        text = (self.inbox / self.alarms()[0]).read_text()
+        self.assertRegex(text, r"(?m)^- step: deliver$")
+        self.assertEqual([n for n in os.listdir(self.state / "taken")], [])
+
+    def test_bytes_that_do_not_hash_to_the_record_get_no_pointer(self):
+        self.peer_writes(REPORT, "# Weekly\n")
+        tool = load_tool()
+
+        def read_chunk(fd):
+            chunk = tool.os.read(fd, tool.CHUNK)
+            return chunk[:-1] + b"X" if chunk else chunk
+
+        rc = self.run_in_process(tool, read_chunk)
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.pointers(), [])
+        text = (self.inbox / self.alarms()[0]).read_text()
+        self.assertRegex(text, r"(?m)^- step: deliver$")
+        self.assertEqual([n for n in os.listdir(self.state / "taken")], [])
+
+
+class TestLeftoverProcess(PullBase):
+    """What the pull command leaves running is killed, and the pull step fails."""
+
+    def child(self, pidfile: Path) -> int:
+        pid = int(pidfile.read_text())
+        self.addCleanup(self._kill, pid)
+        return pid
+
+    @staticmethod
+    def _kill(pid: int) -> None:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
+
+    def assertGone(self, pid: int) -> None:
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            with contextlib.suppress(OSError):  # dead but not yet reaped by its new parent
+                if Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] == "Z":
+                    return
+            time.sleep(0.05)
+        self.fail(f"the child {pid} is still running")
+
+    def check_left(self, mode: str, want: str) -> None:
+        self.peer_writes(REPORT)
+        pidfile = self.tmp / "child.pid"
+        r = self.run_pull(FAKE_PULL_LEAVE=mode, FAKE_PULL_CHILD_PID=str(pidfile))
+        pid = self.child(pidfile)
+        text = self.assertFailedRun(r, "pull")
+        self.assertRegex(text, rf"(?m)^- result: exit 0; {want}$")
+        self.assertEqual(self.stamp(), STAMP + "\n")
+        self.assertFalse(self.guard_log.exists(), "the check ran after a pull that left a child")
+        self.assertGone(pid)
+
+    def test_a_child_left_in_the_group_fails_the_pull_and_is_killed(self):
+        self.check_left("group", "1 process left running")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "needs a child subreaper")
+    def test_a_child_that_left_its_session_fails_the_pull_and_is_killed(self):
+        self.check_left("session", "1 process left running, 1 outside its process group")
 
 
 class TestStampBeforeCheck(PullBase):
@@ -297,7 +476,8 @@ class TestLock(PullBase):
             fcntl.flock(fh, fcntl.LOCK_EX)
             self.assertEqual(self.run_pull().returncode, 0)
             (self.state / "delivered.json").write_text(json.dumps(
-                [{"path": str(self.tree / REPORT), "sha256": sha256(p), "pointer": "x.md"}]))
+                [{"path": str(self.tree / REPORT), "sha256": sha256(p),
+                  "copy": str(self.state / "taken" / "x"), "pointer": "x.md"}]))
         self.assertEqual(self.run_pull().returncode, 0)
         self.assertEqual(self.pointers(), [])
 
@@ -525,6 +705,9 @@ class TestHeartbeat(HeartbeatBase):
         self.assertEqual(self.inbox_names(HB_RE), [])
         self.assertEqual({p for p, _ in self.pointed_at()}, {str(self.tree / REPORT)})
         self.assertEqual(self.hb_state()["last_read"], "good")
+        self.assertEqual(self.hb_state()["last_sha256"], sha256(self.tree / HEARTBEAT))
+        self.assertFalse((self.state / "taken").exists() and any(
+            "Peer Health" in n for n in os.listdir(self.state / "taken")))
 
     def test_a_stale_heartbeat_pages_once_per_episode(self):
         self.beat(age=31 * 60)
@@ -657,8 +840,10 @@ class TestAlertPage(HeartbeatBase):
         self.peer_writes(REPORT)
         r = self.run_pull()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        copy = self.state / "taken" / f"{sha256(self.tree / ALERT)[:12]}-{Path(ALERT).name}"
         self.assertEqual(self.pages(), [f"exchange alert from {PEER}: "
-                                        f"{Path(ALERT).name} ({self.tree / ALERT})"])
+                                        f"{Path(ALERT).name} ({copy})"])
+        self.assertNotIn(str(self.tree), self.pages()[0])
         self.assertEqual(len(self.pointers()), 2)
         self.assertEqual(self.run_pull().returncode, 0)
         self.assertEqual(len(self.pages()), 1)
@@ -688,7 +873,8 @@ class TestAlertPage(HeartbeatBase):
         self.peer_writes(REPORT)
         self.assertEqual(self.run_pull().returncode, 0)
         self.assertEqual(sorted(self.pages()), sorted(
-            f"exchange alert from {PEER}: {Path(rel).name} ({self.tree / rel})"
+            f"exchange alert from {PEER}: {Path(rel).name} "
+            f"({self.state / 'taken' / (sha256(self.tree / rel)[:12] + '-' + Path(rel).name)})"
             for rel in (ALERT, ALERT_TWO)))
 
     def test_no_pattern_means_a_pointer_only(self):
