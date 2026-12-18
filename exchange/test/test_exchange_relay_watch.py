@@ -266,5 +266,114 @@ class TestWatchConfig(WatchBase):
                 self.assertRefused(self.watch(**env))
 
 
+REFUSED_RE = re.compile(rf"^\d{{4}}-\d\d-\d\d-\d{{4}}-from-exchange-relay-watch-{PEER}"
+                        r"-refused(-\d+)?\.md$")
+
+
+class TestWatchOwnSettings(WatchBase):
+    """The watch reads only the settings it uses, so a broken pull program cannot silence it."""
+
+    def no_exec_cmd(self) -> str:
+        path = self.tmp / "tools" / "pull-0644"
+        shutil.copyfile(self.tmp / "tools" / "pull", path)
+        os.chmod(path, 0o644)
+        return str(path)
+
+    def bad_programs(self) -> list[dict]:
+        return [{"EXCHANGE_PULL_PRE_PUSH": str(self.tmp / "tools" / "no-such-pre-push")},
+                {"EXCHANGE_PULL_CMD": self.no_exec_cmd()}]
+
+    def test_a_missing_or_unusable_pull_program_still_pages_the_staleness(self):
+        self.stamp(31 * 60)
+        for bad, name in zip(self.bad_programs(),
+                             ("EXCHANGE_PULL_PRE_PUSH", "EXCHANGE_PULL_CMD")):
+            with self.subTest(bad=name):
+                self.page_log.unlink(missing_ok=True)
+                (self.state / STATE_FILE).unlink(missing_ok=True)
+                for n in self.notes():
+                    (self.inbox / n).unlink()
+                r = self.watch(**bad)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(len(self.pages()), 1, r.stdout + r.stderr)
+                for word in (PEER, "stamp", "stale", "31 min", name):
+                    self.assertIn(word, self.pages()[0])
+                self.assertEqual(len(self.notes()), 1)
+                self.watch(**bad)
+                self.assertEqual(len(self.pages()), 1, "paged twice in one episode")
+
+    def test_the_pull_still_refuses_those_settings(self):
+        pull = BIN / "exchange-pull"
+        for bad in self.bad_programs():
+            with self.subTest(bad=sorted(bad)):
+                r = subprocess.run([sys.executable, str(pull)], env={**self.env, **bad},
+                                   capture_output=True, text=True, timeout=60)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn("refused to start", r.stderr)
+
+    def test_a_bad_pull_setting_alone_pages_as_its_own_cause_then_clears(self):
+        r = self.watch(EXCHANGE_PULL_PRE_PUSH=str(self.tmp / "nothing"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len(self.pages()), 1)
+        self.assertIn("EXCHANGE_PULL_PRE_PUSH", self.pages()[0])
+        self.assertNotIn(str(self.tmp), self.pages()[0])  # names the setting, not its value
+        r = self.watch()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len(self.pages()), 2)
+        self.assertIn("cleared", self.pages()[1])
+
+    def test_bad_pull_only_values_do_not_stop_the_watch(self):
+        self.stamp(31 * 60)
+        for bad in ({"EXCHANGE_PULL_TIMEOUT": "soon"}, {"EXCHANGE_PULL_CMD": None},
+                    {"EXCHANGE_PULL_HEARTBEAT": "/abs"}, {"EXCHANGE_PULL_ALERT_GLOB": ""}):
+            with self.subTest(bad=bad):
+                self.page_log.unlink(missing_ok=True)
+                (self.state / STATE_FILE).unlink(missing_ok=True)
+                r = self.watch(**bad)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(len(self.pages()), 1)
+                self.assertIn("stale", self.pages()[0])
+                self.assertIn(next(iter(bad)), self.pages()[0])
+
+
+class TestWatchRefusalNotice(WatchBase):
+    """A watch that cannot start says so in the inbox, within the budget."""
+
+    def test_a_refusal_writes_one_notice_then_clears(self):
+        for _ in range(3):
+            r = self.watch(EXCHANGE_PULL_PAGE_CMD=None)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn("exchange-relay-watch: refused to start", r.stderr)
+        self.assertEqual(len(self.notes(REFUSED_RE)), 1)
+        text = (self.inbox / self.notes(REFUSED_RE)[0]).read_text()
+        self.assertIn("EXCHANGE_PULL_PAGE_CMD", text)
+        self.assertEqual(self.pages(), [])
+        r = self.watch()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len(self.notes(CLEARED_RE)), 1)
+
+    def test_a_changed_refusal_writes_another(self):
+        self.watch(EXCHANGE_PULL_PAGE_CMD=None)
+        self.watch(EXCHANGE_PULL_PAGE_CMD="page")
+        self.assertEqual(len(self.notes(REFUSED_RE)), 2)
+
+    def test_without_a_usable_state_folder_one_notice_per_six_hours(self):
+        for _ in range(2):
+            r = self.watch(EXCHANGE_PULL_PAGE_CMD=None, EXCHANGE_PULL_STATE="state")
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertEqual(len(self.notes(REFUSED_RE)), 1)
+
+    def test_an_unusable_inbox_writes_nothing(self):
+        link = self.tmp / "inbox-link"
+        link.symlink_to(self.inbox)
+        r = self.watch(EXCHANGE_PULL_PAGE_CMD=None, EXCHANGE_PULL_INBOX=str(link))
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertEqual(os.listdir(self.inbox), [])
+
+    def test_a_refused_test_page_writes_no_notice(self):
+        r = self.watch("--test-page", EXCHANGE_PULL_PAGE_CMD=None)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertEqual(os.listdir(self.inbox), [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -9,7 +9,10 @@ It reads two files and writes nothing in the tree. The relay is dead when any of
   lock) is missing, malformed, or older than RELAY_STALE_AFTER;
 - `last-run.json` has `ok` false.
 
-That covers a pull unit that failed, was disabled, hangs, or keeps failing. A dead relay runs
+That covers a pull unit that failed, was disabled, hangs, or keeps failing. A pull whose own
+settings it would refuse (a pull command or push guard gone or not executable, any pull-only
+setting bad) is a cause too, named beside any staleness, since such a pull is dead. A dead relay
+runs
 EXCHANGE_PULL_PAGE_CMD with one line (the peer, the cause, the age) and writes
 `YYYY-MM-DD-HHMM-from-exchange-relay-watch-<peer>.md` into the inbox: once per episode, again on
 a changed cause, a reminder every 6 h, and a cleared line when the relay is alive again. The
@@ -18,7 +21,11 @@ episode lives in `relay-watch.json` in the state folder, apart from the pull's o
 `--test-page` sends one test line and writes one `...-test.md` file, then exits; it reads and
 changes no episode state.
 
-It reads the pull's settings, with the same refusals, and needs EXCHANGE_PULL_PAGE_CMD.
+It reads and checks only the settings it uses: the tree, the state folder, the inbox, the peer
+and EXCHANGE_PULL_PAGE_CMD, which it needs. A bad pull-only setting is a page, never a refusal.
+When it cannot start it exits 2 with one stderr line and, when the inbox is usable, writes
+`...-<peer>-refused.md` there within the same episode budget (without a usable state folder: one
+every 6 h); `--test-page` writes none.
 Exit 0 checked (paged or not), or another watch holds the lock; 1 a page or notice file failed
 (still owed to the next run); 2 refused to start.
 """
@@ -34,8 +41,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import exchangelib as xl  # noqa: E402
 from pulllib import (  # noqa: E402
-    PAGE_CMD, STATUS, Config, Refused, Run, notice_due, parse_iso, read_config, read_small,
-    send_notice, take_lock, write_json)
+    INBOX, PAGE_CMD, STATE, STATUS, Refused, Run, Shared, errname, notice_due, notice_within,
+    parse_iso, peer_name, read_config, read_shared, read_small, send_notice, take_lock, usable,
+    write_json, write_new)
 
 PROG = "exchange-relay-watch"
 RELAY_STALE_AFTER = 30 * 60  # a stamp or a run status older than this means a dead relay
@@ -66,7 +74,7 @@ def stale(age: float) -> bool:
     return age > RELAY_STALE_AFTER
 
 
-def judge(cfg: Config, now: float) -> tuple[str, str, float | None] | None:
+def judge(cfg: Shared, now: float) -> tuple[str, str, float | None] | None:
     """(cause key, cause text, age in seconds) for a dead relay; None when it is alive."""
     kind, data, _ = read_small(cfg.state / STATUS, MAX_BYTES)
     if kind != "read":
@@ -96,6 +104,26 @@ def judge(cfg: Config, now: float) -> tuple[str, str, float | None] | None:
     return None
 
 
+def pull_refusal(env: dict[str, str]) -> tuple[str, str] | None:
+    """(cause key, cause text) when the pull would refuse its settings; None when it would start.
+    The refusal names a setting, never its value."""
+    try:
+        read_config(env)
+    except Refused as e:
+        return f"pull-settings:{e}", f"the pull refuses its settings: {e}"
+    return None
+
+
+def cause_of(dead: tuple[str, str, float | None] | None,
+             bad: tuple[str, str] | None) -> tuple[str, str, float | None] | None:
+    """The relay's cause and the pull-settings cause as one, both named when both hold."""
+    if bad is None:
+        return dead
+    if dead is None:
+        return bad[0], bad[1], None
+    return f"{dead[0]}+{bad[0]}", f"{dead[1]}; and {bad[1]}", dead[2]
+
+
 def age_part(age: float | None) -> str:
     return "age unknown" if age is None else f"age {int(max(age, 0) // 60)} min"
 
@@ -110,7 +138,7 @@ def load_state(state: Path) -> dict:
     return st if isinstance(st, dict) else {}
 
 
-def notice(cfg: Config, run: Run, suffix: str, line: str, text: str) -> bool:
+def notice(cfg: Shared, run: Run, suffix: str, line: str, text: str) -> bool:
     stem = f"{run.prefix}-from-{PROG}-{cfg.peer}{suffix}"
     bad = send_notice(cfg.inbox, stem, text, cfg.page_cmd, line, sys.stderr)
     if bad:
@@ -119,17 +147,17 @@ def notice(cfg: Config, run: Run, suffix: str, line: str, text: str) -> bool:
     return True
 
 
-def test_page(cfg: Config, run: Run) -> int:
+def test_page(cfg: Shared, run: Run) -> int:
     line = f"{PROG}: test page for the relay watch of {cfg.peer}; no action needed"
     text = (f"# {PROG}: test page for {cfg.peer}\n\n- run: {run.iso}\n\n"
             "A test of the page command and this inbox; no action needed.\n")
     return 0 if notice(cfg, run, "-test", line, text) else 1
 
 
-def watch(cfg: Config, run: Run) -> int:
+def watch(cfg: Shared, run: Run, env: dict[str, str]) -> int:
     st = load_state(cfg.state)
     ep = st.get("episode") if isinstance(st.get("episode"), dict) else None
-    dead = judge(cfg, run.t)
+    dead = cause_of(judge(cfg, run.t), pull_refusal(env))
     ok = True
     if dead is not None:
         key, cause, age = dead
@@ -140,8 +168,9 @@ def watch(cfg: Config, run: Run) -> int:
                     f"- cause: {cause}\n- {age_part(age)}\n- run: {run.iso}\n- page: {kind}\n\n"
                     f"Dead means: the transfer stamp or the pull status ({STATUS} in the "
                     f"state folder) is missing, malformed or older than "
-                    f"{RELAY_STALE_AFTER // 60} min, or the last pull failed. Look at the "
-                    "pull unit (failed, disabled, hung) and its log in the state folder.\n")
+                    f"{RELAY_STALE_AFTER // 60} min, or the last pull failed, or the pull "
+                    "would refuse its settings. Look at the pull unit (failed, disabled, hung), "
+                    "its settings file, and its log in the state folder.\n")
             ok = notice(cfg, run, "", line, text)
             if ok:
                 st["episode"] = {"cause": key, "since": ep["since"] if ep else run.t,
@@ -165,19 +194,76 @@ def watch(cfg: Config, run: Run) -> int:
     return 0 if ok else 1
 
 
+def refusal_text(peer: str, reason: str, run: Run, kind: str) -> str:
+    return (f"# {PROG}: the relay watch for {peer} cannot start\n\n- reason: {reason}\n"
+            f"- run: {run.iso}\n- notice: {kind}\n\nWhile it cannot start, nothing pages when "
+            "the relay stops. Fix the settings file the watch unit reads.\n")
+
+
+def refuse(env: dict[str, str], reason: str, run: Run) -> int:
+    """The watch cannot start: exit 2 with one stderr line, and a notice in the inbox when it is
+    usable. With a usable state folder the budget is the episode's, under the watch lock, so the
+    first run that starts again sends the cleared line. Without one, no notice while an earlier
+    one from the last 6 h is in the inbox. Exit 2 whatever the notice did."""
+    print(f"{PROG}: refused to start: {reason}", file=sys.stderr)
+    inbox = usable(INBOX, env)
+    if inbox is None:
+        return 2
+    try:
+        peer = peer_name(env)
+    except Refused:
+        peer = "unknown"
+    stem = f"{run.prefix}-from-{PROG}-{peer}-refused"
+    state = usable(STATE, env)
+    fd = None
+    if state is not None:
+        try:
+            fd = take_lock(state / WATCH_LOCK)
+        except OSError:
+            state = None  # the lock cannot open: fall back to the inbox, as with no state folder
+        else:
+            if fd is None:
+                return 2  # the watch that holds the lock writes the notice
+    try:
+        if state is not None:
+            st = load_state(state)
+            ep = st.get("episode") if isinstance(st.get("episode"), dict) else None
+            key = f"watch-refused:{reason}"
+            kind = notice_due(ep, key, run.t)
+            if kind is None:
+                return 2
+            write_new(inbox, stem, refusal_text(peer, reason, run, kind))
+            st["episode"] = {"cause": key, "since": ep["since"] if ep else run.t,
+                             "last_page": run.t}
+            write_json(state / WATCH_STATE, st)
+            return 2
+        if notice_within(inbox, f"-from-{PROG}-{peer}-refused", run.t):
+            return 2
+        write_new(inbox, stem, refusal_text(
+            peer, reason, run, "no usable state folder, so one every 6 h while it lasts"))
+    except OSError as e:
+        print(f"{PROG}: the refusal notice failed: {errname(e)}", file=sys.stderr)
+    finally:
+        if fd is not None:
+            os.close(fd)
+    return 2
+
+
 def main(argv: list[str]) -> int:
     if argv not in ([], ["--test-page"]):
         print(f"{PROG}: usage: {PROG} [--test-page]", file=sys.stderr)
         return 2
     env = dict(os.environ)
+    run = Run(time.time())
     try:
-        cfg = read_config(env)
+        cfg = read_shared(env)
         if cfg.page_cmd is None:
             raise Refused(f"{PAGE_CMD} is not set; the watch pages through it")
     except Refused as e:
-        print(f"{PROG}: refused to start: {e}", file=sys.stderr)
-        return 2
-    run = Run(time.time())
+        if argv:
+            print(f"{PROG}: refused to start: {e}", file=sys.stderr)
+            return 2
+        return refuse(env, str(e), run)
     if argv:
         return test_page(cfg, run)
     try:
@@ -189,7 +275,7 @@ def main(argv: list[str]) -> int:
         print(f"{PROG}: {cfg.peer}: another watch holds the lock; nothing done", file=sys.stderr)
         return 0
     try:
-        return watch(cfg, run)
+        return watch(cfg, run, env)
     finally:
         os.close(fd)
 

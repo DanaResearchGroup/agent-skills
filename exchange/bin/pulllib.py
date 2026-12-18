@@ -1,6 +1,6 @@
-"""Shared parts of exchange-pull and exchange-relay-watch: the settings, both read from one env
-file with the same refusals; atomic notice and state writes; a timed command with no shell, and
-the sweep of what a command left running.
+"""Shared parts of exchange-pull and exchange-relay-watch: the settings, read from one env file
+(the shared part both check, and the pull-only part only the pull checks); atomic notice and
+state writes; a timed command with no shell, and the sweep of what a command left running.
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ import fcntl
 import json
 import math
 import os
+import re
 import signal
 import stat
 import subprocess
@@ -41,6 +42,16 @@ PAGE_TIMEOUT = 60.0
 
 class Refused(Exception):
     """A setting is unusable: refuse to start, exit 2."""
+
+
+@dataclass
+class Shared:
+    """The settings both units read: what the relay watch needs, and no more."""
+    tree: Path
+    inbox: Path
+    state: Path
+    peer: str
+    page_cmd: Path | None = None
 
 
 @dataclass
@@ -167,23 +178,33 @@ def alert_patterns(env: dict[str, str]) -> tuple[str, ...]:
     return patterns
 
 
-def read_config(env: dict[str, str]) -> Config:
+def read_shared(env: dict[str, str]) -> Shared:
+    """The shared settings, with their refusals. The relay watch reads these alone, so a pull-only
+    setting that breaks (a pull command gone, a guard that lost its execute bit) cannot stop the
+    watch that should page about it."""
     folders = {name: real_path(name, env, "folder") for name in FOLDERS}
-    programs = {name: real_path(name, env, "program") for name in PROGRAMS}
     peer = peer_name(env)
-    heartbeat = heartbeat_path(env, peer)
     page_cmd = real_path(PAGE_CMD, env, "program") if PAGE_CMD in env else None
-    if heartbeat is not None and page_cmd is None:
-        raise Refused(f"{PAGE_CMD} is not set; {HEARTBEAT} needs it")
-    alerts = alert_patterns(env)
-    if alerts and page_cmd is None:
-        raise Refused(f"{PAGE_CMD} is not set; {ALERT_GLOB} needs it")
     for name in (STATE, INBOX):  # a pull may rewrite anything in the tree
         if folders[name].is_relative_to(folders[TREE]):
             raise Refused(f"{name} is inside {TREE}")
-    return Config(tree=folders[TREE], cmd=programs[CMD], pre_push=programs[PRE_PUSH],
-                  inbox=folders[INBOX], state=folders[STATE], peer=peer,
-                  timeout=timeout(env), heartbeat=heartbeat, page_cmd=page_cmd,
+    return Shared(tree=folders[TREE], inbox=folders[INBOX], state=folders[STATE], peer=peer,
+                  page_cmd=page_cmd)
+
+
+def read_config(env: dict[str, str]) -> Config:
+    """The pull's settings: the shared ones, then the pull-only ones, each with its refusal."""
+    shared = read_shared(env)
+    programs = {name: real_path(name, env, "program") for name in PROGRAMS}
+    heartbeat = heartbeat_path(env, shared.peer)
+    if heartbeat is not None and shared.page_cmd is None:
+        raise Refused(f"{PAGE_CMD} is not set; {HEARTBEAT} needs it")
+    alerts = alert_patterns(env)
+    if alerts and shared.page_cmd is None:
+        raise Refused(f"{PAGE_CMD} is not set; {ALERT_GLOB} needs it")
+    return Config(tree=shared.tree, cmd=programs[CMD], pre_push=programs[PRE_PUSH],
+                  inbox=shared.inbox, state=shared.state, peer=shared.peer,
+                  timeout=timeout(env), heartbeat=heartbeat, page_cmd=shared.page_cmd,
                   alerts=alerts)
 
 
@@ -210,6 +231,19 @@ def write_new(folder: Path, stem: str, text: str) -> str:
     finally:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(tmp)
+
+
+def notice_within(inbox: Path, tail: str, now: float, window: float = REMIND) -> bool:
+    """Whether the inbox holds a notice `YYYY-MM-DD-HHMM<tail>.md` (or `-N.md`) written less than
+    `window` ago: the budget of a refusal notice when no usable state folder keeps an episode.
+    An inbox that cannot be listed holds none."""
+    earlier = re.compile(rf"^\d{{4}}-\d\d-\d\d-\d{{4}}{re.escape(tail)}(-\d+)?\.md$")
+    with contextlib.suppress(OSError):
+        for entry in os.scandir(inbox):
+            if (earlier.match(entry.name)
+                    and now - entry.stat(follow_symlinks=False).st_mtime < window):
+                return True
+    return False
 
 
 def write_json(path: Path, data) -> None:

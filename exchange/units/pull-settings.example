@@ -4,33 +4,35 @@
 # Each path: absolute, no leading ~, no .., and no symbolic link anywhere on the way
 # (~/.claude/skills is a link: name the real skills checkout instead). exchange-pull refuses
 # to start (exit 2) on any setting that breaks this.
+# Read by: [both] exchange-pull and exchange-relay-watch check the key; [pull] only
+# exchange-pull does. A bad [pull] key never stops the watch: it pages it as a cause.
 
-# The peer's slug, as in the tree's AGENTS.md.
+# [both] The peer's slug, as in the tree's AGENTS.md.
 EXCHANGE_PULL_PEER=<peer>
-# The hub's tree for this peer, written by exchange-init --side hl.
+# [both] The hub's tree for this peer, written by exchange-init --side hl.
 EXCHANGE_PULL_TREE=<home>/exchange/<peer>
-# The owner's pull command: one executable file, run with no shell and no argument, that
+# [pull] The owner's pull command: one executable file, run with no shell and no argument, that
 # pulls the peer's to-hl/ into the tree (the restricted rsync). It must not carry or delete
 # .last-transfer or AGENTS.md.
 EXCHANGE_PULL_CMD=<path to the pull command>
-# The push guard, the term source of the hub check.
+# [pull] The push guard, the term source of the hub check.
 EXCHANGE_PULL_PRE_PUSH=<real push-guard checkout>/bin/pre-push
-# The folder of the seat that reads what passed: pointers and alarms land here. A pointer
+# [both] The folder of the seat that reads what passed: pointers and alarms land here. A pointer
 # names a checked copy in taken/ under the state folder, never the file in the tree.
 EXCHANGE_PULL_INBOX=<the reading seat's messages folder>
-# exchange-pull's own folder: lock, log, delivered record, alarm episode, and taken/, the
+# [both] exchange-pull's own folder: lock, log, delivered record, alarm episode, and taken/, the
 # checked copies that pointers name (read only, kept). Outside the tree, as is the inbox.
 EXCHANGE_PULL_STATE=<home>/.local/state/exchange-pull/<peer>
-# Optional: seconds the pull may run before it is killed (default 600).
+# [pull] Optional: seconds the pull may run before it is killed (default 600).
 #EXCHANGE_PULL_TIMEOUT=600
-# Optional: the peer's heartbeat file, as a path in the tree under to-hl/ (not absolute). It
-# must pass the hub check, so give it a fixed dated name, e.g.
+# [pull] Optional: the peer's heartbeat file, as a path in the tree under to-hl/ (not
+# absolute). It must pass the hub check, so give it a fixed dated name, e.g.
 # to-hl/gates/<plane>/2026.12.01 a Peer Health.json. Unset: no heartbeat check.
 #EXCHANGE_PULL_HEARTBEAT=to-hl/gates/<plane>/<YYYY.MM.DD a Title>.json
-# The page command, run with one argument (a one-line message) when the heartbeat is stale,
-# missing or malformed, and by exchange-relay-watch when the relay looks dead. Required by the
-# relay watch, and when EXCHANGE_PULL_HEARTBEAT or EXCHANGE_PULL_ALERT_GLOB is set.
+# [both] The page command, run with one argument (a one-line message) when the heartbeat is
+# stale, missing or malformed, and by exchange-relay-watch when the relay looks dead. Required
+# by the relay watch, and when EXCHANGE_PULL_HEARTBEAT or EXCHANGE_PULL_ALERT_GLOB is set.
 EXCHANGE_PULL_PAGE_CMD=<path to the page command>
-# Optional: alert file name patterns (fnmatch, on the file name only), ':' between them. A file
-# taken in whose name matches also pages once per content. Unset: no alert pages.
+# [pull] Optional: alert file name patterns (fnmatch, on the file name only), ':' between
+# them. A file taken in whose name matches also pages once per content. Unset: no alert pages.
 #EXCHANGE_PULL_ALERT_GLOB=<first name form>:<second name form>

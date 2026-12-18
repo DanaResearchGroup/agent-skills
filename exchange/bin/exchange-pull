@@ -50,7 +50,6 @@ import fnmatch
 import hashlib
 import json
 import os
-import re
 import stat
 import subprocess
 import sys
@@ -62,8 +61,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import exchangelib as xl  # noqa: E402
 from pulllib import (  # noqa: E402
     INBOX, REMIND, STATE, STATUS, Config, Refused, Run, age_text, errname,
-    become_subreaper, notice_due, page, parse_iso, peer_name, read_config, read_small, result_of,
-    run_timed, send_notice, take_lock, timed_result, usable, write_json, write_new)
+    become_subreaper, notice_due, notice_within, page, parse_iso, peer_name, read_config,
+    read_small, result_of, run_timed, send_notice, take_lock, timed_result, usable, write_json,
+    write_new)
 
 PROG = "exchange-pull"
 PULL_CHECK = Path(__file__).resolve().parent / "exchange-pull-check"
@@ -644,12 +644,8 @@ def refuse(env: dict[str, str], reason: str, run: Run, have_lock: bool = False) 
             finally:
                 os.close(fd)
     prefix = f"-from-exchange-pull-{peer}-alarm"
-    earlier = re.compile(rf"^\d{{4}}-\d\d-\d\d-\d{{4}}{re.escape(prefix)}(-\d+)?\.md$")
-    with contextlib.suppress(OSError):
-        for entry in os.scandir(inbox):
-            if (earlier.match(entry.name)
-                    and run.t - entry.stat(follow_symlinks=False).st_mtime < REMIND):
-                return 2
+    if notice_within(inbox, prefix, run.t):
+        return 2
     try:
         write_new(inbox, f"{run.prefix}{prefix}",
                   alarm_text(peer, f, run, run.iso, "the first of this failure; no usable "

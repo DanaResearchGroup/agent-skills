@@ -293,20 +293,22 @@ The relay watch (next section) reads it.
 start; 3 an alarm or cleared notice could not be written (one line on stderr, and the notice
 stays owed to the next run).
 
-**Settings**, from the environment only (the unit's EnvironmentFile):
+**Settings**, from the environment only (the unit's EnvironmentFile). Read by: `both` units
+check the key, `pull` only exchange-pull; the relay watch never reads a `pull` key as its own
+setting.
 
-| Name | What |
-|---|---|
-| `EXCHANGE_PULL_TREE` | the hub's tree for this peer (a folder) |
-| `EXCHANGE_PULL_CMD` | the pull command (a regular executable file) |
-| `EXCHANGE_PULL_PRE_PUSH` | the push guard, the check's term source (a regular executable file) |
-| `EXCHANGE_PULL_INBOX` | the folder that gets pointers and alarms |
-| `EXCHANGE_PULL_STATE` | lock, log, delivered record, alarm episode, `taken/` copies (a folder outside the tree) |
-| `EXCHANGE_PULL_PEER` | the peer's slug |
-| `EXCHANGE_PULL_TIMEOUT` | optional, seconds for the pull, default 600 |
-| `EXCHANGE_PULL_HEARTBEAT` | optional, the heartbeat file's path in the tree, under `to-hl/` |
-| `EXCHANGE_PULL_PAGE_CMD` | the page command (a regular executable file); needed with a heartbeat or alert patterns |
-| `EXCHANGE_PULL_ALERT_GLOB` | optional, alert file name patterns, `:` between them |
+| Name | Read by | What |
+|---|---|---|
+| `EXCHANGE_PULL_TREE` | both | the hub's tree for this peer (a folder) |
+| `EXCHANGE_PULL_CMD` | pull | the pull command (a regular executable file) |
+| `EXCHANGE_PULL_PRE_PUSH` | pull | the push guard, the check's term source (a regular executable file) |
+| `EXCHANGE_PULL_INBOX` | both | the folder that gets pointers and alarms |
+| `EXCHANGE_PULL_STATE` | both | lock, log, delivered record, alarm episode, `taken/` copies (a folder outside the tree) |
+| `EXCHANGE_PULL_PEER` | both | the peer's slug |
+| `EXCHANGE_PULL_TIMEOUT` | pull | optional, seconds for the pull, default 600 |
+| `EXCHANGE_PULL_HEARTBEAT` | pull | optional, the heartbeat file's path in the tree, under `to-hl/` |
+| `EXCHANGE_PULL_PAGE_CMD` | both | the page command (a regular executable file); needed by the relay watch, and with a heartbeat or alert patterns |
+| `EXCHANGE_PULL_ALERT_GLOB` | pull | optional, alert file name patterns, `:` between them |
 
 It refuses to start, exit 2, when a required setting is unset or empty, is relative, starts with
 `~`, holds `..`, names nothing or the wrong kind of thing, or resolves through a symbolic link
@@ -328,16 +330,24 @@ copies both units into `~/.config/systemd/user/` and enables `exchange-pull@<pee
 ## The relay watch: exchange-relay-watch
 
 A relay that stops must not look like a quiet peer. `bin/exchange-relay-watch` checks, from its
-own timer, that the pull still runs and works. It reads the same settings file, with the same
-refusals, and refuses to start (exit 2) without `EXCHANGE_PULL_PAGE_CMD`. It writes nothing in
-the tree.
+own timer, that the pull still runs and works. It writes nothing in the tree.
+
+**Its settings.** It reads the same settings file, but reads and checks only the `both` keys of
+§ Settings: the tree, the state folder, the inbox, the peer and `EXCHANGE_PULL_PAGE_CMD`, with
+the pull's refusals for those keys. It also refuses to start without `EXCHANGE_PULL_PAGE_CMD`.
+A `pull` key with a bad value never stops it: a watch that shared the pull's checks would refuse
+to start, and page nothing, exactly when a missing pull command or push guard stops the pull.
 
 **Dead relay.** Any of these, with 30 min as `RELAY_STALE_AFTER`:
 
 - `last-run.json` is missing, malformed, or its `at` is older than 30 min: the pull unit
   failed before a run finished, was disabled, or hangs;
 - `last-run.json` has `ok` false: the runs keep failing;
-- `.last-transfer` is missing, malformed, or older than 30 min: no pull has worked since.
+- `.last-transfer` is missing, malformed, or older than 30 min: no pull has worked since;
+- the pull would refuse its own settings (a pull command or push guard missing or not
+  executable, or any other setting the pull refuses): such a pull is dead now, before its stamp
+  goes stale. The cause gives the refusal, which names the setting and never its value. When the
+  relay is also stale or failed, the one page names both causes.
 
 Malformed covers bad JSON, other keys or types, a time with no zone or more than 5 min ahead,
 a link, and a file that is not regular.
@@ -348,6 +358,13 @@ episode, again when the cause changes, a reminder every 6 h, and a cleared line
 (`...-<peer>-cleared.md`) once the relay is alive again. The episode lives in
 `relay-watch.json` in the state folder, apart from the pull's files, under its own lock. A page
 or file that fails exits 1 and stays owed to the next run.
+
+**A watch that cannot start.** Exit 2 and one line on stderr, as before. When the inbox is
+usable it also writes `...-relay-watch-<peer>-refused.md` there, naming the reason, within the
+same budget: the refusal is the episode's cause, so a changed reason writes again, the same one
+only every 6 h, and the first run that starts writes the cleared line when the relay is alive.
+Without a usable state folder it writes one unless an earlier one from the last 6 h is in the
+inbox. `--test-page` writes no refusal notice: whoever runs it reads stderr.
 
 **`--test-page`.** Sends one test line through the page command and writes one
 `...-relay-watch-<peer>-test.md`, then exits 0, or 1 when either fails. It reads and changes no
