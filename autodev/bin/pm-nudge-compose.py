@@ -25,12 +25,22 @@ snapshots; the bundled claude-api reference carries a standing warning against
 appending them, and the same bare id is what the plugin tree's own pricing table
 keys on ($1.00 / $5.00 per 1M input / output tokens).
 
+WHERE THE KEY COMES FROM. ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN in the
+environment, when either is set (the SDK reads them itself). Otherwise the
+ANTHROPIC_API_KEY line of a key file: $PM_NUDGE_KEY_FILE, else
+~/.config/anthropic/env. Launchers strip secret-named variables before a worker
+starts, so a tool that needs a key loads it from its own file (I-1116). The
+file is parsed for that one name, never sourced; it must be a regular file the
+user owns that no group or other user can read or write. No message ever
+carries the key or any line of the file.
+
 Usage:  echo '<facts json>' | pm-nudge-compose.py [--facts FILE] [--dry-prompt]
 """
 
 import json
 import os
 import re
+import stat
 import sys
 
 MODEL = "claude-haiku-4-5"
@@ -100,6 +110,85 @@ _FINISHED_CLAIM_RE = re.compile(
 def die(msg: str) -> "None":
     print(f"pm-nudge-compose: {msg}", file=sys.stderr)
     sys.exit(1)
+
+
+ENV_KEY_NAMES = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
+KEY_FILE_VAR = "PM_NUDGE_KEY_FILE"
+DEFAULT_KEY_FILE = "~/.config/anthropic/env"
+KEY_FILE_MAX_BYTES = 64 * 1024
+# `export ANTHROPIC_API_KEY=v` or `ANTHROPIC_API_KEY=v`, v optionally quoted.
+_KEY_LINE_RE = re.compile(r"^\s*(?:export\s+)?ANTHROPIC_API_KEY=(.*?)\s*$")
+
+
+def key_file_path() -> str:
+    return os.path.expanduser(os.environ.get(KEY_FILE_VAR) or DEFAULT_KEY_FILE)
+
+
+def load_key_file(path: str) -> "str | None":
+    """Return the ANTHROPIC_API_KEY value in `path`, or None if absent.
+
+    The checks run on the open descriptor (fstat), so the file that is checked
+    is the file that is read. Every message names the path and the reason only,
+    never a line of the file: a parse error that quoted its input would print
+    the key.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0))
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        die(f"cannot open key file {path}: {exc.strerror}")
+
+    def refuse(msg: str) -> "None":
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        die(msg)
+
+    # Every check runs on the raw descriptor, before any wrap: os.fdopen raises
+    # IsADirectoryError on a folder, which would print a traceback, not a refusal.
+    try:
+        st = os.fstat(fd)
+    except OSError as exc:
+        refuse(f"cannot stat key file {path}: {exc.strerror}")
+    if not stat.S_ISREG(st.st_mode):
+        refuse(f"key file {path} is not a regular file; refusing it")
+    if st.st_uid != os.getuid():
+        refuse(f"key file {path} is not owned by uid {os.getuid()}; refusing it")
+    # Any group or other bit refuses the file: the three checks cover mode & 0o077.
+    mode = stat.S_IMODE(st.st_mode)
+    if mode & 0o044:
+        refuse(f"key file {path} has mode {mode:03o}, readable by group or others; chmod 600 it")
+    if mode & 0o022:
+        refuse(f"key file {path} has mode {mode:03o}, writable by group or others; chmod 600 it")
+    if mode & 0o011:
+        refuse(f"key file {path} has mode {mode:03o}, executable by group or others; chmod 600 it")
+    try:
+        fh = os.fdopen(fd, "rb")
+    except OSError as exc:
+        refuse(f"cannot read key file {path}: {exc.strerror}")
+    with fh:
+        try:
+            raw = fh.read(KEY_FILE_MAX_BYTES + 1)
+        except OSError as exc:
+            die(f"cannot read key file {path}: {exc.strerror}")
+    if len(raw) > KEY_FILE_MAX_BYTES:
+        die(f"key file {path} is larger than {KEY_FILE_MAX_BYTES} bytes; refusing it")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        die(f"key file {path} is not UTF-8 text")
+    key = None
+    for line in text.splitlines():
+        m = _KEY_LINE_RE.match(line)
+        if not m:
+            continue
+        val = m.group(1)
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in "'\"":
+            val = val[1:-1]
+        key = val  # the last assignment wins, as when a shell sources the file
+    return key or None
 
 
 def load_facts() -> dict:
@@ -215,13 +304,20 @@ def main() -> int:
     except ImportError as exc:
         die(f"anthropic SDK unavailable in {sys.executable}: {exc}")
 
-    if not (os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN")):
-        die("ANTHROPIC_API_KEY is not set")
+    client_kwargs = {"timeout": HTTP_TIMEOUT_SECONDS, "max_retries": HTTP_MAX_RETRIES}
+    if not any(os.environ.get(n) for n in ENV_KEY_NAMES):
+        path = key_file_path()
+        api_key = load_key_file(path)
+        if not api_key:
+            die(
+                f"no API key: {' and '.join(ENV_KEY_NAMES)} are unset, and the key file "
+                f"{path} ({KEY_FILE_VAR}, else {DEFAULT_KEY_FILE}) is missing or has no "
+                f"ANTHROPIC_API_KEY= line"
+            )
+        client_kwargs["api_key"] = api_key
 
     try:
-        client = anthropic.Anthropic(
-            timeout=HTTP_TIMEOUT_SECONDS, max_retries=HTTP_MAX_RETRIES
-        )
+        client = anthropic.Anthropic(**client_kwargs)
         resp = client.messages.create(
             model=MODEL,
             max_tokens=MAX_TOKENS,

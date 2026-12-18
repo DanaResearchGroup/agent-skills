@@ -7,6 +7,7 @@
 
 TESTS_RUN=0
 TESTS_FAIL=0
+TESTS_SKIP=0
 SKILL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 # See the guard block below (near the assertion helpers) for why this file
@@ -164,6 +165,12 @@ _fail() {
   TESTS_FAIL=$((TESTS_FAIL + 1))
   printf '  \033[31mFAIL\033[0m %s\n        %s\n' "$1" "${2:-}"
 }
+# A case this host cannot set up. It is counted apart, never as run or passed,
+# and the reason is printed so a skip is never silent.
+_skip() {
+  TESTS_SKIP=$((TESTS_SKIP + 1))
+  printf '  \033[33mSKIP\033[0m %s\n        %s\n' "$1" "${2:-}"
+}
 
 assert_eq()           { [ "$2" = "$3" ] && _pass "$1" || _fail "$1" "expected [$3], got [$2]"; }
 assert_contains()     { case "$2" in *"$3"*) _pass "$1";; *) _fail "$1" "expected to contain [$3], got [$2]";; esac; }
@@ -231,6 +238,10 @@ finish() {
   fi
   rm -f "$HARNESS_FAULTS"
 
-  printf '\n%s: %d run, %d failed\n' "${0##*/}" "$TESTS_RUN" "$TESTS_FAIL"
+  if [ "$TESTS_SKIP" -gt 0 ]; then
+    printf '\n%s: %d run, %d failed, %d skipped\n' "${0##*/}" "$TESTS_RUN" "$TESTS_FAIL" "$TESTS_SKIP"
+  else
+    printf '\n%s: %d run, %d failed\n' "${0##*/}" "$TESTS_RUN" "$TESTS_FAIL"
+  fi
   [ "$TESTS_FAIL" -eq 0 ]
 }
