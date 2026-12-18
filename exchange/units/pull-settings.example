@@ -1,0 +1,23 @@
+# exchange-pull settings for one peer, by role. Copy this file to the path the service's
+# EnvironmentFile names (pull-<peer> under ~/.config/exchange/), one KEY=VALUE per line, and
+# give every <...> its value. systemd expands nothing in it.
+# Each path: absolute, no leading ~, no .., and no symbolic link anywhere on the way
+# (~/.claude/skills is a link: name the real skills checkout instead). exchange-pull refuses
+# to start (exit 2) on any setting that breaks this.
+
+# The peer's slug, as in the tree's AGENTS.md.
+EXCHANGE_PULL_PEER=<peer>
+# The hub's tree for this peer, written by exchange-init --side hl.
+EXCHANGE_PULL_TREE=<home>/exchange/<peer>
+# The owner's pull command: one executable file, run with no shell and no argument, that
+# pulls the peer's to-hl/ into the tree (the restricted rsync). It must not carry or delete
+# .last-transfer or AGENTS.md.
+EXCHANGE_PULL_CMD=<path to the pull command>
+# The push guard, the term source of the hub check.
+EXCHANGE_PULL_PRE_PUSH=<real push-guard checkout>/bin/pre-push
+# The folder of the seat that reads what passed: pointers and alarms land here.
+EXCHANGE_PULL_INBOX=<the reading seat's messages folder>
+# exchange-pull's own folder: lock, log, delivered record, alarm episode.
+EXCHANGE_PULL_STATE=<home>/.local/state/exchange-pull/<peer>
+# Optional: seconds the pull may run before it is killed (default 600).
+#EXCHANGE_PULL_TIMEOUT=600

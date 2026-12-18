@@ -11,8 +11,9 @@ HL it is `~/exchange/<peer>/`; on the peer it is `~/exchange/hl/`. The tree is t
 ends. Its `AGENTS.md`, written from [`templates/AGENTS.md.tmpl`](templates/AGENTS.md.tmpl), states
 the tree and the nine rules for an agent that lands there. Read that template for the rules.
 
-This skill has no transport. Nothing here copies, syncs or schedules. Whatever pulls a peer's
-files to HL runs the hub check after each pull (below).
+This skill carries no transport of its own. On HL, `exchange-pull` (§ The timed pull) runs the
+owner's pull command on a user timer, then the hub check, and points a reader at what passed.
+Whatever else pulls a peer's files to HL runs the hub check after each pull (below).
 
 ## Write a tree
 
@@ -175,15 +176,89 @@ missing from its manifest) rejects the folder that surely holds it: the nearest 
 by exact name, among the folders before the first `[withheld]`. A masked path outside rule 7
 rejects that folder too, since it may name nothing; rule 7's lines always name what exists.
 When no folder surely holds the path, the whole pull is refused with exit 2. A link is never
-taken in. No pull tool exists in the skills repo yet. When one is written, it runs this check
-after each pull and takes in only what the `take in:` lines name.
+taken in. `exchange-pull` (next section) runs this check after each pull, and delivers nothing
+unless it exits 0.
+
+## The timed pull: exchange-pull
+
+`bin/exchange-pull` is one pull from one peer, run by a user timer. It does four steps in this
+order, under an exclusive lock (`exchange-pull.lock` in the state folder). A run that finds the
+lock held exits 0 at once and writes one line to stderr, nothing else.
+
+1. **Pull.** It runs the pull command: one executable file, with no shell, no argument and a
+   timeout. The owner sets it up; it is the restricted rsync from the peer. It must not carry or
+   delete `.last-transfer` or `AGENTS.md`. A nonzero exit, a signal or the timeout fails the
+   run. At the timeout the command's process group gets SIGTERM, and SIGKILL 10 s later.
+2. **Stamp.** It writes `.last-transfer` atomically: the UTC time just after the pull exited 0,
+   to the microsecond. A failed pull writes no stamp.
+3. **Check.** It runs `exchange-pull-check <tree> --peer <peer> --terms-via-push-guard
+   <pre-push>`. Any exit but 0 fails the run. This is stricter than the table above: on exit 1
+   a defect stops all delivery for that run, also of the files a `take in:` line names.
+4. **Deliver.** For each `take in:` path, decoded, it writes one pointer file into the inbox,
+   unless this exact path with this exact sha256 already got one. Every file is hashed first;
+   a file that changed since the check (inode, size or times) fails the run before any pointer.
+
+The stamp comes before the check because of rule 2: the lint marks every inbound file newer
+than the stamp, and every one when there is no stamp. A stamp written after the check would
+mark every file the pull just brought as a defect.
+
+**Pointer.** `YYYY-MM-DD-HHMM-from-exchange-pull-<peer>-<sha12>.md` (local time, the run's
+start; `-2`, `-3` and so on when the name is taken). It holds the file's absolute hub path
+(with the escapes of § Check a tree), its sha256 and size, the run time (UTC), and the line
+"Read the file at that path; this pointer carries no content." It holds nothing from the file.
+It is written under a temporary dot name in the inbox and linked to its name, so it never
+replaces a file. The delivered record (`delivered.json`: path, sha256, pointer name) is
+updated after each pointer is in place. A write error partway through fails the run; the
+pointers already written stay recorded, so they are not sent again.
+
+**Alarm.** A failed run writes `YYYY-MM-DD-HHMM-from-exchange-pull-<peer>-alarm.md` into the
+same inbox. It names the step (`config`, `lock`, `log`, `pull`, `stamp`, `check` or
+`deliver`), the result (`exit N`, `signal SIGNAME`, or an error name), the run time, when the
+failure began, and the log path (`exchange-pull.log` in the state folder, rolled to `.1` past
+1 MiB). For the check it gives the defect-line count. It copies no tool output, since a defect
+line can name a held file. Budget, kept in `alarm-episode.json`:
+
+- the first failure of an episode alarms;
+- a changed step or result alarms again;
+- the same failure alarms again only every 6 h while it lasts;
+- the first clean run after an episode writes `...-alarm-cleared.md`.
+
+**Exit.** 0 clean or lock held; 1 a failed run, so systemd shows the unit failed; 2 refused to
+start; 3 an alarm or cleared notice could not be written (one line on stderr, and the notice
+stays owed to the next run).
+
+**Settings**, from the environment only (the unit's EnvironmentFile):
+
+| Name | What |
+|---|---|
+| `EXCHANGE_PULL_TREE` | the hub's tree for this peer (a folder) |
+| `EXCHANGE_PULL_CMD` | the pull command (a regular executable file) |
+| `EXCHANGE_PULL_PRE_PUSH` | the push guard, the check's term source (a regular executable file) |
+| `EXCHANGE_PULL_INBOX` | the folder that gets pointers and alarms |
+| `EXCHANGE_PULL_STATE` | lock, log, delivered record, alarm episode (a folder) |
+| `EXCHANGE_PULL_PEER` | the peer's slug |
+| `EXCHANGE_PULL_TIMEOUT` | optional, seconds for the pull, default 600 |
+
+It refuses to start, exit 2, when a required setting is unset or empty, is relative, starts
+with `~`, holds `..`, names nothing or the wrong kind of thing, or resolves through a symbolic
+link (`~/.claude/skills` is one: name the real checkout); also on a peer that is not a slug or
+a timeout that is not a positive number. When the inbox is usable it also alarms, step
+`config`, within the budget when the state folder is usable. Without a usable state folder it
+alarms unless an alarm for this peer from the last 6 h is still in the inbox.
+
+**Units.** `units/exchange-pull@.service` (oneshot; the settings file is
+`%h/.config/exchange/pull-%i.env`, the instance being the peer) and `units/exchange-pull@.timer`
+(5 min after boot, then 10 min after each run starts, not persistent);
+`units/pull-settings.example` lists the settings by role. Nothing installs them: the owner
+copies both units into `~/.config/systemd/user/` and enables `exchange-pull@<peer>.timer`.
 
 ## The transfer stamp
 
 Rule 2 needs the time of the last inbound transfer. The tree keeps it in `.last-transfer` at its
-top: one ISO 8601 time with a zone, for example `2026-11-25T14:00:00Z`. The transport, when it
-exists, writes it on the receiving side after each transfer and never carries it across. Until
-then no file has arrived, so every file in the inbound folder is a rule 2 defect. `AGENTS.md` is
+top: one ISO 8601 time with a zone, for example `2026-11-25T14:00:00Z`. The pull tool
+(`exchange-pull` on HL) writes it on the receiving side after each transfer, and the transfer
+never carries it across. Before the first transfer no file has arrived, so every file in the
+inbound folder is a rule 2 defect. `AGENTS.md` is
 local to each side too: it names the side, so the lint compares it with this side's text.
 
 ## What the lint does not check

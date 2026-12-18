@@ -1,0 +1,604 @@
+#!/usr/bin/env python3
+"""One timed pull from a peer: pull, stamp, hub check, and a pointer per file that passed.
+
+One run does four steps in order, under an exclusive lock in the state folder:
+
+1. pull: run the configured pull command (no shell, no argument, a timeout). A nonzero exit, a
+   signal or the timeout fails the run.
+2. stamp: write `<tree>/.last-transfer` (the time the pull exited, UTC) atomically. It comes
+   before the check: lint rule 2 marks every inbound file newer than the stamp, so a stamp
+   written after the check would mark every newly pulled file. A failed pull writes no stamp.
+3. check: `exchange-pull-check <tree> --peer <peer> --terms-via-push-guard <pre-push>`. Any exit
+   but 0 fails the run: a defect stops all delivery for that run.
+4. deliver: for each `take in:` path, unless this path with this sha256 already got a pointer,
+   write one pointer file into the inbox: the path, its sha256 and size, the run time, and no
+   content. The delivered record in the state folder is updated after each pointer is in place.
+
+A failed run writes an alarm into the inbox, within the alarm budget: the first failure of an
+episode, a changed step or result, and a reminder every 6 h. The first clean run after an
+episode writes a cleared notice. An alarm names the step, the result and the defect-line count,
+and copies no tool output: the log in the state folder holds that.
+
+Settings come from the environment only (the unit's EnvironmentFile): EXCHANGE_PULL_TREE, _CMD,
+_PRE_PUSH, _INBOX, _STATE, _PEER, and the optional _TIMEOUT (seconds, default 600).
+
+Exit 0 clean, or another run holds the lock; 1 a failed run; 2 refused to start (a bad setting);
+3 an alarm or cleared notice could not be written.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import errno
+import fcntl
+import hashlib
+import json
+import math
+import os
+import re
+import signal
+import stat
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import exchangelib as xl  # noqa: E402
+
+PROG = "exchange-pull"
+PULL_CHECK = Path(__file__).resolve().parent / "exchange-pull-check"
+TAKE_IN = "take in: "
+
+TREE, CMD, PRE_PUSH = "EXCHANGE_PULL_TREE", "EXCHANGE_PULL_CMD", "EXCHANGE_PULL_PRE_PUSH"
+INBOX, STATE, PEER = "EXCHANGE_PULL_INBOX", "EXCHANGE_PULL_STATE", "EXCHANGE_PULL_PEER"
+TIMEOUT = "EXCHANGE_PULL_TIMEOUT"
+FOLDERS = (TREE, INBOX, STATE)
+PROGRAMS = (CMD, PRE_PUSH)
+DEFAULT_TIMEOUT = 600.0
+KILL_GRACE = 10.0  # seconds between SIGTERM and SIGKILL to a pull past its timeout
+
+LOCK = "exchange-pull.lock"
+LOG = "exchange-pull.log"
+LOG_MAX = 1 << 20  # the log rolls over to LOG.1 past this many bytes
+DELIVERED = "delivered.json"
+EPISODE = "alarm-episode.json"
+REMIND = 6 * 3600
+
+POINTER_LINE = "Read the file at that path; this pointer carries no content."
+CHECK_ENV = {"PYTHONIOENCODING": "utf-8:strict"}
+
+
+class Refused(Exception):
+    """A setting is unusable: refuse to start, exit 2."""
+
+
+class Failed(Exception):
+    """A step failed: alarm (within the budget) and deliver nothing more."""
+
+    def __init__(self, step: str, result: str, defects: int | None = None,
+                 delivered: int | None = None):
+        super().__init__(f"{step}: {result}")
+        self.step, self.result, self.defects, self.delivered = step, result, defects, delivered
+
+
+@dataclass
+class Config:
+    tree: Path
+    cmd: Path
+    pre_push: Path
+    inbox: Path
+    state: Path
+    peer: str
+    timeout: float
+
+
+@dataclass
+class Run:
+    """One run's clock: epoch seconds, the UTC text in files, and the local name prefix."""
+    t: float
+
+    @property
+    def iso(self) -> str:
+        return datetime.fromtimestamp(self.t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    @property
+    def prefix(self) -> str:
+        return datetime.fromtimestamp(self.t).strftime("%Y-%m-%d-%H%M")
+
+
+# Settings.
+
+def real_path(name: str, env: dict[str, str], kind: str) -> Path:
+    """A setting that names a real folder (`kind` "folder") or a regular executable file:
+    absolute, no `~`, no `..`, and no symbolic link anywhere on the way."""
+    value = env.get(name, "")
+    if not value:
+        raise Refused(f"{name} is not set")
+    if value.startswith("~"):
+        raise Refused(f"{name} starts with ~; give an absolute path")
+    if not os.path.isabs(value):
+        raise Refused(f"{name} is not an absolute path")
+    path = Path(value)
+    if ".." in path.parts:
+        raise Refused(f"{name} holds ..")
+    try:
+        resolved = path.resolve(strict=True)
+        st = os.lstat(path)
+    except (OSError, RuntimeError):
+        raise Refused(f"{name} names nothing that exists") from None
+    if resolved != path:
+        raise Refused(f"{name} resolves through a symbolic link")
+    if kind == "folder":
+        if not stat.S_ISDIR(st.st_mode):
+            raise Refused(f"{name} is not a folder")
+    elif not (stat.S_ISREG(st.st_mode) and os.access(path, os.X_OK)):
+        raise Refused(f"{name} is not a regular executable file")
+    return path
+
+
+def peer_name(env: dict[str, str]) -> str:
+    value = env.get(PEER, "")
+    if not value:
+        raise Refused(f"{PEER} is not set")
+    try:
+        slug = xl.peer_slug(value)
+    except xl.CannotRun:
+        raise Refused(f"{PEER} is not a peer slug") from None
+    if slug != value:
+        raise Refused(f"{PEER} is not a peer slug")
+    return slug
+
+
+def timeout(env: dict[str, str]) -> float:
+    value = env.get(TIMEOUT)
+    if value is None:
+        return DEFAULT_TIMEOUT
+    try:
+        seconds = float(value)
+    except ValueError:
+        raise Refused(f"{TIMEOUT} is not a number of seconds") from None
+    if not (math.isfinite(seconds) and seconds > 0):
+        raise Refused(f"{TIMEOUT} is not a positive number of seconds")
+    return seconds
+
+
+def usable(name: str, env: dict[str, str]) -> Path | None:
+    try:
+        return real_path(name, env, "folder")
+    except Refused:
+        return None
+
+
+def read_config(env: dict[str, str]) -> Config:
+    folders = {name: real_path(name, env, "folder") for name in FOLDERS}
+    programs = {name: real_path(name, env, "program") for name in PROGRAMS}
+    return Config(tree=folders[TREE], cmd=programs[CMD], pre_push=programs[PRE_PUSH],
+                  inbox=folders[INBOX], state=folders[STATE], peer=peer_name(env),
+                  timeout=timeout(env))
+
+
+# Files.
+
+def write_new(folder: Path, stem: str, text: str) -> str:
+    """Write `<stem>.md` into `folder` atomically and never over a file already there: a
+    temporary name in the same folder, then a link to the final name (`-2`, `-3`, ... when the
+    name is taken). Returns the name written."""
+    tmp = folder / f".{stem}.md.tmp.{os.getpid()}"
+    try:
+        with open(tmp, "x", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        for n in range(1, 1000):
+            name = f"{stem}.md" if n == 1 else f"{stem}-{n}.md"
+            try:
+                os.link(tmp, folder / name)
+                return name
+            except FileExistsError:
+                continue
+        raise FileExistsError(f"no free name for {stem}")
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+
+
+def write_json(path: Path, data) -> None:
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=1)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+
+
+def errname(e: OSError) -> str:
+    return f"error {errno.errorcode.get(e.errno, e.errno)}" if e.errno else type(e).__name__
+
+
+def result_of(rc: int) -> str:
+    if rc < 0:
+        try:
+            return f"signal {signal.Signals(-rc).name}"
+        except ValueError:
+            return f"signal {-rc}"
+    return f"exit {rc}"
+
+
+# The steps.
+
+def pull(cfg: Config, log) -> None:
+    log.write(f"{PROG}: pull: start\n")
+    log.flush()
+    try:
+        proc = subprocess.Popen([str(cfg.cmd)], stdin=subprocess.DEVNULL, stdout=log,
+                                stderr=log, start_new_session=True, close_fds=True)
+    except OSError as e:
+        raise Failed("pull", f"could not start: {errname(e)}") from None
+    try:
+        rc = proc.wait(timeout=cfg.timeout)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGTERM)
+        try:
+            rc = proc.wait(timeout=KILL_GRACE)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            rc = proc.wait()
+        raise Failed("pull", f"{result_of(rc)} after the {cfg.timeout:g} s timeout") from None
+    log.write(f"{PROG}: pull: {result_of(rc)}\n")
+    if rc != 0:
+        raise Failed("pull", result_of(rc))
+
+
+def write_stamp(cfg: Config) -> str:
+    """`.last-transfer` with the time now, after the pull exited 0. Microseconds, so a file the
+    pull wrote within this second is never newer than the stamp."""
+    text = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+    path = cfg.tree / xl.STAMP
+    tmp = cfg.tree / f"{xl.STAMP}.tmp.{os.getpid()}"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(text + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except OSError as e:
+        raise Failed("stamp", errname(e)) from None
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+    return text
+
+
+def inbound_files(cfg: Config) -> dict[str, tuple]:
+    """Each regular file under the inbound folder, by its path in the tree, with what would show
+    a change: inode, size, modification and change times."""
+    out = {}
+    inbound = xl.inbound("hl", cfg.peer)
+    for dirpath, _, filenames in os.walk(cfg.tree / inbound):
+        for name in filenames:
+            path = Path(dirpath) / name
+            with contextlib.suppress(OSError):
+                st = os.lstat(path)
+                if stat.S_ISREG(st.st_mode):
+                    out[path.relative_to(cfg.tree).as_posix()] = (
+                        st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    return out
+
+
+def check(cfg: Config, log) -> list[str]:
+    """Run the hub check; the paths its `take in:` lines name, decoded. Any exit but 0 fails."""
+    cmd = [sys.executable, str(PULL_CHECK), str(cfg.tree), "--peer", cfg.peer,
+           "--terms-via-push-guard", str(cfg.pre_push)]
+    log.write(f"{PROG}: check: start\n")
+    log.flush()
+    try:
+        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True,
+                              env={**os.environ, **CHECK_ENV})
+    except OSError as e:
+        raise Failed("check", f"could not start: {errname(e)}") from None
+    log.write(proc.stdout.decode("utf-8", "replace"))
+    log.write(proc.stderr.decode("utf-8", "replace"))
+    log.write(f"{PROG}: check: {result_of(proc.returncode)}\n")
+    try:
+        lines = proc.stdout.decode("utf-8").split("\n")
+    except UnicodeDecodeError:
+        lines = None
+    if lines is not None and lines.pop():
+        lines = None  # output that does not end in a newline
+    defects = None if lines is None else sum(not ln.startswith(TAKE_IN) for ln in lines)
+    if proc.returncode != 0:
+        raise Failed("check", result_of(proc.returncode), defects=defects)
+    if lines is None or defects:
+        raise Failed("check", "exit 0 with output that is not `take in:` lines", defects=defects)
+    paths = []
+    for line in lines:
+        path = xl.unescape_path(line[len(TAKE_IN):])
+        if path is None:
+            raise Failed("check", "exit 0 with a `take in:` line that does not decode")
+        paths.append(path)
+    return paths
+
+
+def load_delivered(cfg: Config) -> list[dict]:
+    path = cfg.state / DELIVERED
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as e:
+        raise Failed("deliver", "the delivered record is unreadable"
+                     + (f" ({errname(e)})" if isinstance(e, OSError) else "")) from None
+    if not (isinstance(data, list) and all(
+            isinstance(d, dict) and isinstance(d.get("path"), str)
+            and isinstance(d.get("sha256"), str) for d in data)):
+        raise Failed("deliver", "the delivered record is unreadable")
+    return data
+
+
+def hash_file(path: Path, seen: tuple) -> tuple[str, int]:
+    """The file's sha256 and size, refused when it is not the file the check saw."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NOCTTY)
+    try:
+        before = os.fstat(fd)
+        digest = hashlib.sha256()
+        while chunk := os.read(fd, 1 << 20):
+            digest.update(chunk)
+        after = os.fstat(fd)
+    finally:
+        os.close(fd)
+    now = (after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+    if now != seen or (before.st_ino, before.st_size, before.st_mtime_ns) != seen[:3]:
+        raise Failed("deliver", "a file changed after the check")
+    return digest.hexdigest(), after.st_size
+
+
+def pointer_text(cfg: Config, path: Path, sha: str, size: int, run: Run) -> str:
+    return (f"# exchange-pull: a file from {cfg.peer}\n\n"
+            f"- path: {xl.escape_path(str(path))}\n"
+            f"- sha256: {sha}\n"
+            f"- size: {size} bytes\n"
+            f"- run: {run.iso}\n\n"
+            f"{POINTER_LINE}\n"
+            "The path prints with the escapes of the exchange skill (SKILL.md § Check a tree).\n")
+
+
+def deliver(cfg: Config, take: list[str], seen: dict[str, tuple], run: Run, log) -> int:
+    """A pointer per file not yet pointed at with this sha256; the count written."""
+    record = load_delivered(cfg)
+    done = {(d["path"], d["sha256"]) for d in record}
+    todo = []
+    for rel in take:  # hash every file before the first pointer, so a bad file stops them all
+        if rel not in seen:
+            raise Failed("deliver", "a file changed after the check")
+        path = cfg.tree / rel
+        try:
+            sha, size = hash_file(path, seen[rel])
+        except OSError as e:
+            raise Failed("deliver", f"cannot read a file ({errname(e)})") from None
+        if (str(path), sha) not in done:
+            todo.append((path, sha, size))
+    written = 0
+    for path, sha, size in todo:
+        stem = f"{run.prefix}-from-exchange-pull-{cfg.peer}-{sha[:12]}"
+        try:
+            name = write_new(cfg.inbox, stem, pointer_text(cfg, path, sha, size, run))
+        except OSError as e:
+            raise Failed("deliver", f"pointer write {errname(e)}", delivered=written) from None
+        written += 1
+        record.append({"path": str(path), "sha256": sha, "pointer": name})
+        try:
+            write_json(cfg.state / DELIVERED, record)
+        except OSError as e:
+            raise Failed("deliver", f"record write {errname(e)}", delivered=written) from None
+        log.write(f"{PROG}: deliver: {name}\n")
+    return written
+
+
+# Alarms.
+
+def alarm_text(peer: str, f: Failed, run: Run, since: str, kind: str, log: Path | None) -> str:
+    lines = [f"# exchange-pull: the run for {peer} failed", "",
+             f"- step: {f.step}", f"- result: {f.result}"]
+    if f.defects is not None:
+        lines.append(f"- defect lines: {f.defects}")
+    if f.delivered is not None:
+        lines.append(f"- pointers written before the failure: {f.delivered}")
+    lines += [f"- run: {run.iso}", f"- failing since: {since}", f"- alarm: {kind}"]
+    if log is not None:
+        lines.append(f"- log: {log}")
+    lines += ["", "This alarm copies no tool output; the log holds it. "
+              + ("Nothing more was delivered." if f.step == "deliver"
+                 else "Nothing from this run was delivered."), ""]
+    return "\n".join(lines)
+
+
+def load_episode(state: Path) -> dict | None:
+    try:
+        ep = json.loads((state / EPISODE).read_text(encoding="utf-8"))
+        if (isinstance(ep, dict) and isinstance(ep.get("key"), list)
+                and isinstance(ep.get("since"), str)
+                and isinstance(ep.get("last_alarm"), (int, float))):
+            return ep
+    except (OSError, ValueError):
+        pass
+    return None  # no episode, or an unreadable one: alarm rather than stay quiet
+
+
+def owe_alarm(state: Path, peer: str, f: Failed, run: Run, inbox: Path) -> int:
+    """Alarm within the budget; 1, or 3 when the alarm could not be written."""
+    ep = load_episode(state)
+    key = [f.step, f.result]
+    if ep is None:
+        kind, since = "the first of this failure", run.iso
+    else:
+        since = ep["since"]
+        if ep["key"] != key:
+            kind = "the failure changed"
+        elif run.t - ep["last_alarm"] >= REMIND:
+            kind = "a reminder; one every 6 h while the failure lasts"
+        else:
+            kind = None
+    if kind is not None:
+        try:
+            write_new(inbox, f"{run.prefix}-from-exchange-pull-{peer}-alarm",
+                      alarm_text(peer, f, run, since, kind, state / LOG))
+        except OSError as e:
+            print(f"{PROG}: {peer}: {f.step} failed ({f.result}) and the alarm could not be "
+                  f"written: {errname(e)}", file=sys.stderr)
+            return 3
+        ep = {"key": key, "since": since, "last_alarm": run.t}
+    try:
+        write_json(state / EPISODE, ep)
+    except OSError as e:
+        print(f"{PROG}: {peer}: the alarm state could not be written: {errname(e)}",
+              file=sys.stderr)
+    print(f"{PROG}: {peer}: {f.step} failed: {f.result}; "
+          + ("alarm written" if kind else "alarm already written for this failure"),
+          file=sys.stderr)
+    return 1
+
+
+def clear_episode(cfg: Config, run: Run) -> int:
+    """After a clean run: the cleared notice when an episode was open; 0, or 3 on a write
+    error, which keeps the episode so the notice is owed to the next run."""
+    if not (cfg.state / EPISODE).exists():
+        return 0
+    ep = load_episode(cfg.state)
+    since = ep["since"] if ep else "unknown"
+    text = (f"# exchange-pull: the run for {cfg.peer} is clean again\n\n"
+            f"- failing since: {since}\n- cleared by the run at: {run.iso}\n")
+    try:
+        write_new(cfg.inbox, f"{run.prefix}-from-exchange-pull-{cfg.peer}-alarm-cleared", text)
+        (cfg.state / EPISODE).unlink()
+    except OSError as e:
+        print(f"{PROG}: {cfg.peer}: the cleared notice could not be written: {errname(e)}",
+              file=sys.stderr)
+        return 3
+    return 0
+
+
+def refuse(env: dict[str, str], reason: str, run: Run, have_lock: bool = False) -> int:
+    """A bad setting: exit 2, with an alarm when the inbox is usable (3 when it cannot be
+    written). With a usable state folder the budget is the usual one, taken under the lock
+    (`have_lock` when the caller holds it); without one, no alarm is written while an earlier
+    one from the last 6 h is in the inbox."""
+    print(f"{PROG}: refused to start: {reason}", file=sys.stderr)
+    inbox = usable(INBOX, env)
+    if inbox is None:
+        return 2
+    try:
+        peer = peer_name(env)
+    except Refused:
+        peer = "unknown"
+    f = Failed("config", reason)
+    state = usable(STATE, env)
+    if state is not None:
+        if have_lock:
+            return 3 if owe_alarm(state, peer, f, run, inbox) == 3 else 2
+        try:
+            fd = take_lock(state)
+        except OSError:
+            fd = None  # the lock cannot open: fall back to the inbox, as with no state folder
+        else:
+            if fd is None:
+                return 2  # the run that holds the lock alarms on its own
+            try:
+                return 3 if owe_alarm(state, peer, f, run, inbox) == 3 else 2
+            finally:
+                os.close(fd)
+    prefix = f"-from-exchange-pull-{peer}-alarm"
+    earlier = re.compile(rf"^\d{{4}}-\d\d-\d\d-\d{{4}}{re.escape(prefix)}(-\d+)?\.md$")
+    with contextlib.suppress(OSError):
+        for entry in os.scandir(inbox):
+            if (earlier.match(entry.name)
+                    and run.t - entry.stat(follow_symlinks=False).st_mtime < REMIND):
+                return 2
+    try:
+        write_new(inbox, f"{run.prefix}{prefix}",
+                  alarm_text(peer, f, run, run.iso, "the first of this failure; no usable "
+                             "state folder, so one every 6 h while it lasts", None))
+    except OSError as e:
+        print(f"{PROG}: the alarm could not be written: {errname(e)}", file=sys.stderr)
+        return 3
+    return 2
+
+
+def take_lock(state: Path) -> int | None:
+    """The exclusive lock's file descriptor, held; None when another run holds it."""
+    fd = os.open(state / LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    except OSError:
+        os.close(fd)
+        raise
+    return fd
+
+
+def open_log(state: Path):
+    path = state / LOG
+    with contextlib.suppress(OSError):
+        if path.stat().st_size > LOG_MAX:
+            os.replace(path, state / f"{LOG}.1")
+    return open(path, "a", encoding="utf-8")
+
+
+def run_once(cfg: Config, run: Run) -> int:
+    try:
+        log = open_log(cfg.state)
+    except OSError as e:
+        return owe_alarm(cfg.state, cfg.peer, Failed("log", errname(e)), run, cfg.inbox)
+    with log:
+        log.write(f"{PROG}: run {run.iso}\n")
+        try:
+            pull(cfg, log)
+            log.write(f"{PROG}: stamp: {write_stamp(cfg)}\n")
+            seen = inbound_files(cfg)  # before the check: what it passes must still be this
+            take = check(cfg, log)
+            written = deliver(cfg, take, seen, run, log)
+        except Failed as f:
+            log.write(f"{PROG}: failed at {f.step}: {f.result}\n")
+            log.flush()
+            return owe_alarm(cfg.state, cfg.peer, f, run, cfg.inbox)
+        log.write(f"{PROG}: clean; {written} pointer(s)\n")
+    print(f"{PROG}: {cfg.peer}: clean; {written} pointer(s) written")
+    return clear_episode(cfg, run)
+
+
+def main() -> int:
+    env = dict(os.environ)
+    run = Run(time.time())
+    try:
+        cfg = read_config(env)
+    except Refused as e:
+        return refuse(env, str(e), run)
+    try:
+        fd = take_lock(cfg.state)
+    except OSError as e:
+        return owe_alarm(cfg.state, cfg.peer, Failed("lock", errname(e)), run, cfg.inbox)
+    if fd is None:
+        print(f"{PROG}: {cfg.peer}: another run holds the lock; nothing done", file=sys.stderr)
+        return 0
+    try:
+        try:  # again under the lock: a setting checked before it may have changed since
+            cfg = read_config(env)
+        except Refused as e:
+            return refuse(env, str(e), run, have_lock=True)
+        return run_once(cfg, run)
+    finally:
+        os.close(fd)
+
+if __name__ == "__main__":
+    sys.exit(main())

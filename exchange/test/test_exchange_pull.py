@@ -1,0 +1,429 @@
+"""Tests for exchange/bin/exchange-pull: one pull, the stamp, the hub check, and the pointers.
+
+Every case runs the real tool on a tree made by `exchange-init`, with a fake pull command
+(fixtures/fake-pull) and a fake push guard (fixtures/fake-pre-push), both copied into the scratch
+folder so no setting resolves through a link. Peer, plane and term names are synthetic. HOME is a
+scratch folder holding the planes file, so no case reads this machine's own.
+"""
+
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from datetime import datetime
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+BIN = HERE.parent / "bin"
+TOOL = BIN / "exchange-pull"
+INIT = BIN / "exchange-init"
+FAKE_PULL = HERE / "fixtures" / "fake-pull"
+FAKE_GUARD = HERE / "fixtures" / "fake-pre-push"
+
+PLANES = """\
+# slug repo owning_persona zone
+alpha example/alpha engineer any
+beta  example/beta  researcher any
+"""
+PEER = "lmf"
+OLD = time.mktime((2026, 1, 1, 0, 0, 0, 0, 0, -1))
+STAMP = "2026-06-01T00:00:00Z"
+TERM = "zorblax"  # one of fake-pre-push's synthetic terms
+
+REPORT = "to-hl/artifacts/alpha/2026.12.01 a Weekly Report.md"
+GATE = "to-hl/gates/beta/2026.12.01 a Merge Question.md"
+BAD_NAME = "to-hl/artifacts/alpha/no date here.md"  # rule 4: not a dated name
+TERM_FOLDER = f"to-hl/data/beta/2026.12.01 a {TERM.title()} Results"
+CONTENT_MARK = "unique-content-marker-4711"
+
+POINTER_RE = re.compile(rf"^\d{{4}}-\d{{2}}-\d{{2}}-\d{{4}}-from-exchange-pull-{PEER}"
+                        r"-[0-9a-f]{12}(-\d+)?\.md$")
+ALARM_RE = re.compile(rf"^\d{{4}}-\d{{2}}-\d{{2}}-\d{{4}}-from-exchange-pull-{PEER}"
+                      r"-alarm(-\d+)?\.md$")
+CLEARED_RE = re.compile(rf"^\d{{4}}-\d{{2}}-\d{{2}}-\d{{4}}-from-exchange-pull-{PEER}"
+                        r"-alarm-cleared(-\d+)?\.md$")
+SETTINGS = ("EXCHANGE_PULL_TREE", "EXCHANGE_PULL_CMD", "EXCHANGE_PULL_PRE_PUSH",
+            "EXCHANGE_PULL_INBOX", "EXCHANGE_PULL_STATE", "EXCHANGE_PULL_PEER")
+
+
+def sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+class PullBase(unittest.TestCase):
+    def setUp(self):
+        # Resolved, so a scratch folder reached through a link (macOS /var) is not refused.
+        self.tmp = Path(tempfile.mkdtemp(prefix="exchange-pull-test-")).resolve()
+        self.addCleanup(self._cleanup)
+        self.home = self.tmp / "home"
+        planes = self.home / ".config/factory/planes"
+        planes.parent.mkdir(parents=True)
+        planes.write_text(PLANES)
+        self.tree = self.tmp / PEER
+        r = subprocess.run([sys.executable, str(INIT), str(self.tree), "--side", "hl",
+                            "--peer", PEER, "--planes", str(planes)],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        (self.tree / ".last-transfer").write_text(STAMP + "\n")
+        for p in [self.tree, *self.tree.rglob("*")]:
+            os.utime(p, (OLD, OLD))
+        tools = self.tmp / "tools"
+        tools.mkdir()
+        self.pull_cmd = tools / "pull"
+        self.guard = tools / "pre-push"
+        for src, dst in ((FAKE_PULL, self.pull_cmd), (FAKE_GUARD, self.guard)):
+            shutil.copyfile(src, dst)
+            os.chmod(dst, 0o755)
+        self.src = self.tmp / "src"  # what the peer holds; the fake pull copies it all
+        self.src.mkdir()
+        self.inbox = self.tmp / "inbox"
+        self.inbox.mkdir()
+        self.state = self.tmp / "state"
+        self.state.mkdir()
+        self.pull_log = self.tmp / "pull.log"
+        self.guard_log = self.tmp / "guard.log"
+        # Later than the old stamp, earlier than any stamp a run writes now.
+        self.mtime = time.time() - 120
+        self.env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(self.home),
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "EXCHANGE_PULL_TREE": str(self.tree),
+            "EXCHANGE_PULL_CMD": str(self.pull_cmd),
+            "EXCHANGE_PULL_PRE_PUSH": str(self.guard),
+            "EXCHANGE_PULL_INBOX": str(self.inbox),
+            "EXCHANGE_PULL_STATE": str(self.state),
+            "EXCHANGE_PULL_PEER": PEER,
+            "FAKE_PULL_SRC": str(self.src),
+            "FAKE_PULL_DEST": str(self.tree),
+            "FAKE_PULL_LOG": str(self.pull_log),
+            "FAKE_PRE_PUSH_LOG": str(self.guard_log),
+        }
+
+    def _cleanup(self):
+        for dirpath, _, _ in os.walk(self.tmp):
+            os.chmod(dirpath, 0o755)
+        shutil.rmtree(self.tmp)
+
+    def peer_writes(self, rel: str, text: str = "content\n") -> Path:
+        p = self.src / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+        return p
+
+    def run_pull(self, **env):
+        full = {**self.env, "FAKE_PULL_MTIME": str(self.mtime)}
+        for key, value in env.items():
+            if value is None:
+                full.pop(key, None)
+            else:
+                full[key] = value
+        return subprocess.run([sys.executable, str(TOOL)], env=full, capture_output=True,
+                              text=True, timeout=120)
+
+    def inbox_names(self, pattern: re.Pattern) -> list[str]:
+        return sorted(n for n in os.listdir(self.inbox) if pattern.match(n))
+
+    def pointers(self) -> list[str]:
+        return self.inbox_names(POINTER_RE)
+
+    def alarms(self) -> list[str]:
+        return self.inbox_names(ALARM_RE)
+
+    def pointed_at(self) -> set[tuple[str, str]]:
+        """Each pointer's (path line, sha256 line)."""
+        out = set()
+        for name in self.pointers():
+            text = (self.inbox / name).read_text()
+            out.add((re.search(r"^- path: (.+)$", text, re.M)[1],
+                     re.search(r"^- sha256: ([0-9a-f]{64})$", text, re.M)[1]))
+        return out
+
+    def stamp(self) -> str:
+        return (self.tree / ".last-transfer").read_text()
+
+    def assertFailedRun(self, r, step: str) -> str:
+        """A failed run: exit 1, no pointer, exactly one alarm naming `step`; its text."""
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(self.pointers(), [])
+        alarms = self.alarms()
+        self.assertEqual(len(alarms), 1, os.listdir(self.inbox))
+        text = (self.inbox / alarms[0]).read_text()
+        self.assertRegex(text, rf"(?m)^- step: {step}$")
+        return text
+
+
+class TestHeldFile(PullBase):
+    def test_a_defect_on_one_file_delivers_no_file(self):
+        self.peer_writes(REPORT, "# Weekly\n")
+        self.peer_writes(BAD_NAME, "# Notes\n")
+        text = self.assertFailedRun(self.run_pull(), "check")
+        self.assertRegex(text, r"(?m)^- result: exit 1$")
+        self.assertRegex(text, r"(?m)^- defect lines: 1$")
+        self.assertNotIn("no date here", text)
+
+    def test_a_term_in_a_folder_name_delivers_no_file(self):
+        self.peer_writes(REPORT, "# Weekly\n")
+        self.peer_writes(f"{TERM_FOLDER}/out.json", "{}\n")
+        self.peer_writes(f"{TERM_FOLDER}/MANIFEST.sha256",
+                         hashlib.sha256(b"{}\n").hexdigest() + "  out.json\n")
+        text = self.assertFailedRun(self.run_pull(), "check")
+        self.assertNotIn(TERM, text.lower())
+
+
+class TestTermHit(PullBase):
+    def test_a_term_in_content_is_caught_and_never_named(self):
+        self.peer_writes(REPORT, "# Weekly\n")
+        self.peer_writes(GATE, f"Merge the {TERM} change?\n")
+        text = self.assertFailedRun(self.run_pull(), "check")
+        self.assertNotIn(TERM, text.lower())
+        self.assertNotIn("Merge Question", text)
+        self.assertNotIn("Weekly Report", text)
+        self.assertNotIn(str(self.tree), text)
+        self.assertTrue(self.guard_log.exists(), "the push guard was never asked")
+
+
+class TestFailedPull(PullBase):
+    def test_a_failed_pull_alarms_and_runs_no_check(self):
+        self.peer_writes(REPORT, "# Weekly\n")
+        text = self.assertFailedRun(self.run_pull(FAKE_PULL_EXIT="23"), "pull")
+        self.assertRegex(text, r"(?m)^- result: exit 23$")
+        self.assertEqual(self.stamp(), STAMP + "\n")
+        self.assertFalse(self.guard_log.exists(), "the check ran after a failed pull")
+        self.assertFalse((self.tree / REPORT).exists())
+
+    def test_a_pull_past_its_timeout_reports_a_signal(self):
+        start = time.monotonic()
+        r = self.run_pull(FAKE_PULL_SLEEP="60", EXCHANGE_PULL_TIMEOUT="1")
+        self.assertLess(time.monotonic() - start, 30)
+        text = self.assertFailedRun(r, "pull")
+        self.assertRegex(text, r"(?m)^- result: signal SIG[A-Z]+\b.*timeout")
+        self.assertEqual(self.stamp(), STAMP + "\n")
+        self.assertFalse(self.guard_log.exists())
+
+    def test_the_pull_command_gets_no_argument(self):
+        self.assertEqual(self.run_pull().returncode, 0)
+        self.assertEqual(self.pull_log.read_text(), "pull\t0\n")
+
+
+class TestCleanPull(PullBase):
+    def test_two_new_files_give_two_pointers_once(self):
+        a = self.peer_writes(REPORT, f"# Weekly\n{CONTENT_MARK}\n")
+        b = self.peer_writes(GATE, "Merge it?\n")
+        r = self.run_pull()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        want = {(str(self.tree / REPORT), sha256(a)), (str(self.tree / GATE), sha256(b))}
+        self.assertEqual(self.pointed_at(), want)
+        self.assertEqual(self.alarms(), [])
+        for name in self.pointers():
+            text = (self.inbox / name).read_text()
+            self.assertNotIn(CONTENT_MARK, text)
+            self.assertNotIn("# Weekly", text)
+            self.assertIn("Read the file at that path; this pointer carries no content.", text)
+            self.assertRegex(text, r"(?m)^- size: \d+ bytes$")
+            self.assertRegex(text, r"(?m)^- run: \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+            sha = re.search(r"^- sha256: (\w+)$", text, re.M)[1]
+            self.assertTrue(name.endswith(f"-{sha[:12]}.md"), name)
+
+        r = self.run_pull()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len(self.pointers()), 2, "a second run with nothing new pointed again")
+
+        b = self.peer_writes(GATE, "Merge it now?\n")
+        r = self.run_pull()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len(self.pointers()), 3)
+        self.assertIn((str(self.tree / GATE), sha256(b)), self.pointed_at())
+
+    def test_two_files_with_the_same_content_get_two_pointers(self):
+        self.peer_writes(REPORT, "same\n")
+        self.peer_writes(GATE, "same\n")
+        self.assertEqual(self.run_pull().returncode, 0)
+        self.assertEqual(len(self.pointers()), 2)
+        self.assertEqual({path for path, _ in self.pointed_at()},
+                         {str(self.tree / REPORT), str(self.tree / GATE)})
+
+    def test_the_delivered_record_is_kept_in_the_state_folder(self):
+        self.peer_writes(REPORT)
+        self.assertEqual(self.run_pull().returncode, 0)
+        record = json.loads((self.state / "delivered.json").read_text())
+        self.assertEqual([(e["path"], e["pointer"]) for e in record],
+                         [(str(self.tree / REPORT), self.pointers()[0])])
+
+    def test_a_pointer_is_never_left_as_a_temporary_file(self):
+        self.peer_writes(REPORT)
+        self.assertEqual(self.run_pull().returncode, 0)
+        self.assertEqual([n for n in os.listdir(self.inbox) if n.startswith(".")], [])
+        self.assertEqual([n for n in os.listdir(self.tree) if n.startswith(".last-transfer.")],
+                         [])
+
+
+class TestStampBeforeCheck(PullBase):
+    def test_a_file_newer_than_the_old_stamp_passes(self):
+        self.peer_writes(REPORT, "# Weekly\n")
+        old = datetime.fromisoformat(STAMP.replace("Z", "+00:00")).timestamp()
+        self.assertGreater(self.mtime, old)
+        r = self.run_pull()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len(self.pointers()), 1)
+        self.assertNotEqual(self.stamp(), STAMP + "\n")
+        self.assertRegex(self.stamp(), r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|\+00:00)\n$")
+
+
+class TestLock(PullBase):
+    def test_a_run_that_finds_the_lock_held_does_nothing(self):
+        self.peer_writes(REPORT)
+        with open(self.state / "exchange-pull.lock", "a") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            r = self.run_pull()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len(r.stderr.splitlines()), 1, r.stderr)
+        self.assertEqual(os.listdir(self.inbox), [])
+        self.assertEqual(self.stamp(), STAMP + "\n")
+        self.assertFalse(self.pull_log.exists())
+        self.assertFalse((self.state / "delivered.json").exists())
+
+    def test_a_record_written_while_the_lock_was_held_counts(self):
+        # The lock never waits, so this proves only that each run reads the record afresh.
+        p = self.peer_writes(REPORT)
+        with open(self.state / "exchange-pull.lock", "a") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            self.assertEqual(self.run_pull().returncode, 0)
+            (self.state / "delivered.json").write_text(json.dumps(
+                [{"path": str(self.tree / REPORT), "sha256": sha256(p), "pointer": "x.md"}]))
+        self.assertEqual(self.run_pull().returncode, 0)
+        self.assertEqual(self.pointers(), [])
+
+
+class TestAlarmBudget(PullBase):
+    def episode(self) -> dict:
+        return json.loads((self.state / "alarm-episode.json").read_text())
+
+    def test_one_alarm_per_episode_a_new_one_on_change_and_a_cleared_notice(self):
+        for _ in range(3):
+            self.assertEqual(self.run_pull(FAKE_PULL_EXIT="23").returncode, 1)
+        self.assertEqual(len(self.alarms()), 1)
+
+        self.peer_writes(BAD_NAME)
+        self.assertEqual(self.run_pull().returncode, 1)
+        self.assertEqual(len(self.alarms()), 2)
+        self.assertEqual(self.inbox_names(CLEARED_RE), [])
+
+        shutil.rmtree(self.src)
+        self.src.mkdir()
+        (self.tree / BAD_NAME).unlink()
+        self.peer_writes(REPORT)
+        r = self.run_pull()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len(self.inbox_names(CLEARED_RE)), 1)
+        self.assertEqual(len(self.pointers()), 1)
+        self.assertFalse((self.state / "alarm-episode.json").exists())
+
+        self.assertEqual(self.run_pull().returncode, 0)
+        self.assertEqual(len(self.inbox_names(CLEARED_RE)), 1, "cleared twice")
+
+    def test_a_reminder_after_six_hours(self):
+        self.assertEqual(self.run_pull(FAKE_PULL_EXIT="23").returncode, 1)
+        ep = self.episode()
+        ep["last_alarm"] -= 6 * 3600 + 1
+        (self.state / "alarm-episode.json").write_text(json.dumps(ep))
+        self.assertEqual(self.run_pull(FAKE_PULL_EXIT="23").returncode, 1)
+        self.assertEqual(len(self.alarms()), 2)
+        self.assertEqual(self.run_pull(FAKE_PULL_EXIT="23").returncode, 1)
+        self.assertEqual(len(self.alarms()), 2)
+
+    def test_a_changed_exit_alarms_again(self):
+        self.assertEqual(self.run_pull(FAKE_PULL_EXIT="23").returncode, 1)
+        self.assertEqual(self.run_pull(FAKE_PULL_EXIT="12").returncode, 1)
+        self.assertEqual(len(self.alarms()), 2)
+
+    @unittest.skipIf(os.geteuid() == 0, "root writes into a read-only folder")
+    def test_an_alarm_that_cannot_be_written_exits_3(self):
+        os.chmod(self.inbox, 0o555)
+        r = self.run_pull(FAKE_PULL_EXIT="23")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertEqual(len(r.stderr.strip().splitlines()), 1, r.stderr)
+        os.chmod(self.inbox, 0o755)
+        self.assertEqual(os.listdir(self.inbox), [])
+        r = self.run_pull(FAKE_PULL_EXIT="23")  # the alarm is still owed
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(len(self.alarms()), 1)
+
+
+class TestConfig(PullBase):
+    def assertRefused(self, r):
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("exchange-pull: ", r.stderr)  # Python also exits 2 for a missing script
+        self.assertEqual(self.pointers(), [])
+        self.assertFalse(self.pull_log.exists(), "the pull ran on a refused config")
+        self.assertEqual(self.stamp(), STAMP + "\n")
+
+    def test_each_unset_setting_is_refused(self):
+        for name in SETTINGS:
+            with self.subTest(name=name):
+                self.assertRefused(self.run_pull(**{name: None}))
+
+    def test_an_empty_setting_is_refused(self):
+        self.assertRefused(self.run_pull(EXCHANGE_PULL_TREE=""))
+
+    def test_a_relative_path_is_refused_and_alarms(self):
+        self.assertRefused(self.run_pull(EXCHANGE_PULL_TREE=PEER))
+        self.assertEqual(len(self.alarms()), 1)
+        text = (self.inbox / self.alarms()[0]).read_text()
+        self.assertRegex(text, r"(?m)^- step: config$")
+        self.assertIn("EXCHANGE_PULL_TREE", text)
+
+    def test_a_tilde_path_is_refused(self):
+        self.assertRefused(self.run_pull(EXCHANGE_PULL_STATE="~/state"))
+
+    def test_a_symlinked_inbox_is_refused_and_not_written(self):
+        link = self.tmp / "inbox-link"
+        link.symlink_to(self.inbox)
+        self.assertRefused(self.run_pull(EXCHANGE_PULL_INBOX=str(link)))
+        self.assertEqual(os.listdir(self.inbox), [])
+
+    def test_a_link_on_the_way_is_refused(self):
+        link = self.tmp / "via"
+        link.symlink_to(self.tmp)
+        self.assertRefused(self.run_pull(EXCHANGE_PULL_TREE=str(link / PEER)))
+
+    def test_a_dotdot_path_is_refused(self):
+        self.assertRefused(self.run_pull(EXCHANGE_PULL_TREE=str(self.tmp / "src" / ".." / PEER)))
+
+    def test_a_non_executable_cmd_is_refused(self):
+        os.chmod(self.pull_cmd, 0o644)
+        self.assertRefused(self.run_pull())
+
+    def test_a_folder_as_cmd_is_refused(self):
+        self.assertRefused(self.run_pull(EXCHANGE_PULL_CMD=str(self.tmp)))
+
+    def test_a_missing_tree_is_refused(self):
+        self.assertRefused(self.run_pull(EXCHANGE_PULL_TREE=str(self.tmp / "nowhere")))
+
+    def test_a_bad_peer_or_timeout_is_refused(self):
+        for env in ({"EXCHANGE_PULL_PEER": "../x"}, {"EXCHANGE_PULL_PEER": "hl"},
+                    {"EXCHANGE_PULL_TIMEOUT": "0"}, {"EXCHANGE_PULL_TIMEOUT": "ten"},
+                    {"EXCHANGE_PULL_TIMEOUT": "nan"}):
+            with self.subTest(env=env):
+                self.assertRefused(self.run_pull(**env))
+
+    def test_a_refusal_alarms_once_per_episode(self):
+        for _ in range(3):
+            self.assertRefused(self.run_pull(EXCHANGE_PULL_TREE=PEER))
+        self.assertEqual(len(self.alarms()), 1)
+
+    def test_a_refusal_without_a_usable_state_alarms_once_in_six_hours(self):
+        for _ in range(3):
+            self.assertRefused(self.run_pull(EXCHANGE_PULL_STATE="state"))
+        self.assertEqual(len(self.alarms()), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
