@@ -71,6 +71,9 @@ class WatchBase(unittest.TestCase):
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "HOME": str(self.tmp),
             "PYTHONDONTWRITEBYTECODE": "1",
+            # exchange-screen reads the fake's terms, never the real patterns file.
+            "PUSH_GUARD_PATTERNS": str(Path(__file__).resolve().parent / "fixtures"
+                                       / "fake-patterns.conf"),
             "EXCHANGE_PULL_TREE": str(self.tree),
             "EXCHANGE_PULL_CMD": str(tools / "pull"),
             "EXCHANGE_PULL_PRE_PUSH": str(tools / "pre-push"),

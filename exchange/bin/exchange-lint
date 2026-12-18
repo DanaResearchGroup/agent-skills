@@ -7,8 +7,9 @@ Every printed path and message has listed terms and secret values masked as `[wi
 message echoes a file name or a match. Exit 0 clean, 1 defects, 2 could not run.
 
 Rule 7 judges terms with one of two term sources: `--terms FILE`, a term list of its own, or
-`--terms-via-push-guard PRE_PUSH`, which asks the push guard's match mode
-(`pre-push --match-lines always -`) and holds no term at all.
+`--terms-via-push-guard PRE_PUSH`, which holds no term at all: names go to the push guard's match
+mode (`pre-push --match-lines always -`), and file content goes to `exchange-screen`, which reads
+the push guard's own patterns file and screens every byte, raw and decompressed, in one pass.
 
 A peer holds no term list, so on a peer `--terms-on-hub` runs rule 7's secret checks only and
 prints `rule 7: term check deferred to the hub (--terms-on-hub); secret checks ran`; the hub runs
@@ -21,7 +22,6 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import hashlib
-import itertools
 import os
 import posixpath
 import re
@@ -37,6 +37,10 @@ import exchangelib as xl  # noqa: E402
 
 PROG = "exchange-lint"
 DEFERRED = "rule 7: term check deferred to the hub (--terms-on-hub); secret checks ran"
+# Rule 7's content check in push guard mode, beside this tool.
+SCREEN = Path(__file__).resolve().parent / "exchange-screen"
+DEFAULT_SCREEN_TIMEOUT = 3600  # seconds for the one screen call over the whole tree
+SCREEN_ROW_RE = re.compile(r"hit\t([0-9]+)\t[0-9]+\t[0-9.]+\t[0-9]+|more\t([0-9]+)\t[0-9]+")
 # `--terms-on-hub` asks which machine this is of factory-machine, beside this skill in the skills
 # checkout (~/.claude/skills/factory-machine/bin/factory-machine), as the template is found.
 FACTORY_MACHINE = Path(__file__).resolve().parents[2] / "factory-machine/bin/factory-machine"
@@ -48,31 +52,6 @@ SNIFF_BYTES = 8192
 # spends about 1 ms per line per term, so a batch stays well inside the per-call time-out.
 GUARD_BATCH_LINES = 2000
 GUARD_BATCH_BYTES = 1 << 20  # UTF-8 bytes sent, newlines included
-# Rule 7 through the push guard reads every regular file, text or not. Content goes to the guard
-# as pieces: split at each newline and NUL byte, and a longer run cut into pieces of at most
-# GUARD_PIECE_BYTES. Each cut piece repeats at least the last GUARD_PIECE_OVERLAP bytes of the one
-# before, so a term of up to that many bytes that crosses a cut is still whole in one piece.
-# The guard reads a piece's ends as word boundaries, so a cut inside a word could make a term
-# inside a longer word hit. Each cut is made just after a separator (an ASCII byte that is not a
-# letter, a digit or `_`), searched for backward within GUARD_PIECE_OVERLAP bytes; only where
-# that window holds no separator does the cut fall inside a word, at the fixed place.
-GUARD_PIECE_BYTES = 4096
-GUARD_PIECE_OVERLAP = 256
-GUARD_WORD_BYTES = bytes(b for b in range(256)
-                         if b >= 0x80 or chr(b).isascii() and (chr(b).isalnum() or b == 0x5f))
-GUARD_READ_BYTES = 1 << 16
-GUARD_PIECE_SPLIT_RE = re.compile(rb"[\n\0]")
-# A binary file (a NUL in its first SNIFF_BYTES) holds noise: compressed or packed bytes hit a
-# short term by chance. Only its runs of GUARD_MIN_RUN or more printable characters go to the
-# guard, found in three encodings: UTF-8 (printable ASCII, tab, and any valid multi-byte
-# character but the C1 controls), UTF-16LE and UTF-16BE (each code unit a printable Latin-1
-# character or tab; any other code unit would make most byte pairs of noise a character).
-GUARD_MIN_RUN = 16
-_UTF8_CHAR = (rb"[\t\x20-\x7e]|\xc2[\xa0-\xbf]|[\xc3-\xdf][\x80-\xbf]"
-              rb"|\xe0[\xa0-\xbf][\x80-\xbf]|[\xe1-\xec\xee\xef][\x80-\xbf]{2}"
-              rb"|\xed[\x80-\x9f][\x80-\xbf]|\xf0[\x90-\xbf][\x80-\xbf]{2}"
-              rb"|[\xf1-\xf3][\x80-\xbf]{3}|\xf4[\x80-\x8f][\x80-\xbf]{2}")
-_LATIN1_CHAR = rb"[\t\x20-\x7e\xa0-\xff]"
 DEFAULT_GUARD_TIMEOUT = 300  # seconds per call
 GUARD_VERDICT_RE = re.compile(r"([01])\t([0-9]+)")
 # To mask a hit without knowing where the term sits, the guard judges ever smaller pieces: path
@@ -138,6 +117,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                          "over every file it pulls")
     ap.add_argument("--push-guard-timeout", type=float, default=DEFAULT_GUARD_TIMEOUT,
                     help=f"seconds per push guard call (default {DEFAULT_GUARD_TIMEOUT})")
+    ap.add_argument("--screen-timeout", type=float, default=DEFAULT_SCREEN_TIMEOUT,
+                    help=f"seconds for the content screen over the whole tree "
+                         f"(default {DEFAULT_SCREEN_TIMEOUT})")
     ap.add_argument("--max-item-bytes", type=int, default=DEFAULT_MAX_ITEM_BYTES,
                     help="rule 6 limit per item (default 1 GB)")
     return ap.parse_args(argv)
@@ -185,7 +167,7 @@ class RegexTerms:
     """Rule 7 from a term list of the lint's own (`--terms`)."""
 
     batch_lines = 1  # judged at once, so a file stops being read once it hits
-    reads_binary = False  # rule 7 reads text files only
+    screens = False  # rule 7 reads text files only, line by line
 
     @staticmethod
     def content_lines(fh: BinaryIO) -> Iterator[str]:
@@ -216,82 +198,30 @@ class HubTerms(RegexTerms):
 
 
 class PushGuardTerms:
-    """Rule 7 from the push guard's match mode (`--terms-via-push-guard`); holds no term.
+    """Rule 7 from the push guard (`--terms-via-push-guard`); holds no term.
 
-    Each text goes to `pre-push --match-lines always -` on stdin, one line per newline-separated
+    A name goes to `pre-push --match-lines always -` on stdin, one line per newline-separated
     part, and hits when any part hits. Anything but a clean verdict per line is CannotRun: a
     missing guard, an exit other than 0 or 1, a garbled or missing verdict, a count that differs
     from the lines sent, an exit that disagrees with the verdicts, or a time-out. The guard's
     stderr is discarded unread, so its sha line and any message about its term file never print.
+
+    File content goes to `exchange-screen` in one call over every file (see `screen`).
     """
 
     batch_lines = GUARD_BATCH_LINES
-    reads_binary = True  # rule 7 reads every regular file: a binary one by its printable runs
+    screens = True  # rule 7 screens every regular file's bytes through exchange-screen
 
-    @staticmethod
-    def content_lines(fh: BinaryIO) -> Iterator[str]:
-        """A text file whole, as pieces the guard judges as lines (see `pieces`)."""
-        yield from PushGuardTerms.pieces(iter(lambda: fh.read(GUARD_READ_BYTES), b""))
-
-    @staticmethod
-    def binary_lines(fh: BinaryIO) -> Iterator[str]:
-        """A binary file's printable runs (see GUARD_MIN_RUN), one encoding after the other."""
-        for scan in RUN_SCANS:
-            fh.seek(0)
-            yield from PushGuardTerms.pieces(scan.runs(iter(lambda: fh.read(GUARD_READ_BYTES),
-                                                            b"")))
-
-    @staticmethod
-    def pieces(blocks: Iterator[bytes]) -> Iterator[str]:
-        """Bytes as pieces the guard judges as lines (see GUARD_PIECE_BYTES); none is empty.
-
-        The guard deletes NUL and splits at newlines, so both split here and never join two
-        pieces. Bytes that are not UTF-8 become U+FFFD; the guard judges every other byte.
-        """
-        run = b""
-        for block in blocks:
-            parts = GUARD_PIECE_SPLIT_RE.split(run + block)
-            run = parts.pop()  # may go on in the next block
-            for part in parts:
-                yield from PushGuardTerms.cut(part, final=True)[0]
-            pieces, run = PushGuardTerms.cut(run, final=False)
-            yield from pieces
-        yield from PushGuardTerms.cut(run, final=True)[0]
-
-    @staticmethod
-    def cut(run: bytes, final: bool) -> tuple[list[str], bytes]:
-        """Pieces cut off the front of a run, and the rest; a run's last piece waits for its end.
-
-        A piece ends at the last separator boundary in its last GUARD_PIECE_OVERLAP bytes, and
-        the next starts at the last one at least GUARD_PIECE_OVERLAP bytes before that end and at
-        most twice that (see GUARD_WORD_BYTES). Where a window holds none, the cut falls at the
-        window's end. The pieces are the same wherever the run is cut between reads.
-        """
-        out = []
-        while len(run) > GUARD_PIECE_BYTES:
-            end = PushGuardTerms.after_separator(run, GUARD_PIECE_BYTES)
-            out.append(run[:end].decode("utf-8", errors="replace"))
-            run = run[PushGuardTerms.after_separator(run, end - GUARD_PIECE_OVERLAP):]
-        if final and run:
-            out.append(run.decode("utf-8", errors="replace"))
-            run = b""
-        return out, run
-
-    @staticmethod
-    def after_separator(run: bytes, at: int) -> int:
-        """The last place in (at - GUARD_PIECE_OVERLAP, at] just after a separator, else `at`."""
-        lo = at - GUARD_PIECE_OVERLAP
-        kept = len(run[lo:at].rstrip(GUARD_WORD_BYTES))  # up to and with the last separator
-        return lo + kept if kept else at
-
-    def __init__(self, path: str, timeout: float):
+    def __init__(self, path: str, timeout: float, screen_timeout: float):
         # Absolute, so a bare name is never looked up on PATH.
         self.exe = os.path.abspath(os.path.expanduser(path))
         if not os.path.isfile(self.exe) or not os.access(self.exe, os.X_OK):
             raise xl.CannotRun("--terms-via-push-guard does not name an executable file")
         if not timeout > 0:
             raise xl.CannotRun("--push-guard-timeout must be positive")
-        self.timeout = timeout
+        if not screen_timeout > 0:
+            raise xl.CannotRun("--screen-timeout must be positive")
+        self.timeout, self.screen_timeout = timeout, screen_timeout
 
     def check(self) -> None:
         """One call with no line: a guard that cannot read its own terms refuses here."""
@@ -358,6 +288,48 @@ class PushGuardTerms:
             raise xl.CannotRun("the push guard's exit code disagrees with its verdicts")
         return verdicts
 
+    def screen(self, paths: list[Path]) -> set[int]:
+        """Which files hold a listed term in their bytes, raw or decompressed, by index.
+
+        One `exchange-screen --machine --files0-from -` call over every file, which reads the
+        push guard's own patterns file. Anything but a clean answer is CannotRun: an exit other
+        than 0 or 1 (2 is a file it cannot screen whole), a row that is not `hit` or `more` for a
+        file it was given, an exit that disagrees with its rows, or a time-out. Its stderr (the
+        terms sha line, refusals that name a path) is discarded unread.
+        """
+        payload = b"".join(os.fsencode(p) + b"\0" for p in paths)
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, str(SCREEN), "--machine", "--files0-from", "-"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                start_new_session=True)
+        except OSError:
+            raise xl.CannotRun("cannot start the content screen") from None
+        try:
+            out, _ = proc.communicate(payload, timeout=self.screen_timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)  # its own session: its greps die too
+            except ProcessLookupError:
+                pass
+            proc.wait()
+            raise xl.CannotRun(f"the content screen ran over {self.screen_timeout:g} s") from None
+        if proc.returncode not in (0, 1):
+            raise xl.CannotRun(f"the content screen refused (exit {proc.returncode})")
+        rows = out.decode("ascii", errors="replace").split("\n")
+        if rows.pop() != "":
+            raise xl.CannotRun("the content screen's rows do not end in a newline")
+        hit = set()
+        for row in rows:
+            m = SCREEN_ROW_RE.fullmatch(row)
+            k = int(m[1] or m[2]) if m else 0
+            if not 1 <= k <= len(paths):
+                raise xl.CannotRun("the content screen gave a malformed row")
+            hit.add(k - 1)
+        if (proc.returncode == 1) != bool(hit):
+            raise xl.CannotRun("the content screen's exit code disagrees with its rows")
+        return hit
+
     def mask(self, texts: list[str]) -> list[str]:
         out = list(texts)
         hit = [i for i, h in enumerate(self.hits(texts)) if h]
@@ -380,56 +352,6 @@ class PushGuardTerms:
         joined = ["".join(ps) for ps in parts]
         # A term across parts, or in a separator, still hits: withhold the whole piece.
         return [WITHHELD if v else j for j, v in zip(joined, self.hits(joined))]
-
-
-class RunScan:
-    """Runs of GUARD_MIN_RUN or more printable characters in one encoding, read as a stream.
-
-    `runs` yields the runs as UTF-8 text, each closed by a newline, so `pieces` cuts each run on
-    its own. A run that reaches the end of a block stays open: its text so far is yielded at once
-    and the rest follows from the next block, so a run of any length takes bounded memory.
-    """
-
-    def __init__(self, char: bytes, unit: int, codec: str):
-        self.run_re = re.compile(b"(?:%s){%d,}" % (char, GUARD_MIN_RUN))
-        self.more_re = re.compile(b"(?:%s)*" % char)
-        self.unit = unit  # the most bytes one character takes
-        self.codec = codec
-        self.tail = GUARD_MIN_RUN * unit  # holds a run's start that a block cut short
-
-    def text(self, raw: bytes) -> bytes:
-        return raw if self.codec == "utf-8" else raw.decode(self.codec).encode("utf-8")
-
-    def runs(self, blocks: Iterator[bytes]) -> Iterator[bytes]:
-        buf, open_run = b"", False
-        for block in itertools.chain(blocks, [None]):
-            final = block is None
-            buf += block or b""
-            pos = 0
-            if open_run:
-                end = self.more_re.match(buf).end()
-                if not final and len(buf) - end < self.unit:  # the run may go on
-                    yield self.text(buf[:end])
-                    buf = buf[end:]
-                    continue
-                yield self.text(buf[:end]) + b"\n"
-                open_run, pos = False, end
-            for m in self.run_re.finditer(buf, pos):
-                if not final and len(buf) - m.end() < self.unit:  # the run may go on
-                    yield self.text(m[0])
-                    open_run, buf = True, buf[m.end():]
-                    break
-                yield self.text(m[0]) + b"\n"
-                pos = m.end()
-            else:
-                buf = buf[max(pos, len(buf) - self.tail):]
-
-
-RUN_SCANS = (
-    RunScan(_UTF8_CHAR, 4, "utf-8"),
-    RunScan(_LATIN1_CHAR + rb"\x00", 2, "utf-16-le"),
-    RunScan(rb"\x00" + _LATIN1_CHAR, 2, "utf-16-be"),
-)
 
 
 class TermQueue:
@@ -536,6 +458,7 @@ class Lint:
         self.writer = xl.HUB.upper() if self.inbound == f"to-{peer}" else peer.upper()
         self.defects: set[tuple[int, str, str]] = set()  # unmasked; lines() masks
         self.rule7 = TermQueue(terms)
+        self.screened: list[tuple[str, Path]] = []  # files for the content screen, in order
 
     def add(self, rule: int, rel: str, what: str) -> None:
         self.defects.add((rule, rel, what))
@@ -578,6 +501,9 @@ class Lint:
                     self.check_writer(rel, path)
                     self.check_content_rule7(rel, path)
         self.rule7.flush()
+        if self.terms.screens:
+            for i in self.terms.screen([path for _, path in self.screened]):
+                self.rule7.hit.add((self.screened[i][0], "content"))
         for rel, where in self.rule7.hit:
             self.add(7, rel, f"a listed term in the {where}")
 
@@ -588,16 +514,18 @@ class Lint:
 
     def check_content_rule7(self, rel: str, path: Path) -> None:
         text = is_text(path)
-        if not (text or self.terms.reads_binary):
+        if self.terms.screens:
+            self.screened.append((rel, path))  # every regular file, its bytes screened
+        if not text:
             return
         owner, secret = (rel, "content"), False
         with open(path, "rb") as fh:
-            lines = self.terms.content_lines(fh) if text else self.terms.binary_lines(fh)
-            for line in lines:
-                self.rule7.put(owner, line)  # the guard splits off a newline
+            for line in RegexTerms.content_lines(fh):
+                if not self.terms.screens:
+                    self.rule7.put(owner, line)
                 # Secret shapes are looked for in text files only, in either mode.
-                secret = secret or (text and any(p.search(line) for p in SECRET_VALUE_RES))
-                if owner in self.rule7.hit and (secret or not text):
+                secret = secret or any(p.search(line) for p in SECRET_VALUE_RES)
+                if secret and (self.terms.screens or owner in self.rule7.hit):
                     break
         if secret:
             self.add(7, rel, "a secret pattern in the content")
@@ -815,7 +743,8 @@ def term_source(args: argparse.Namespace) -> RegexTerms | PushGuardTerms:
                            "--terms-via-push-guard PRE_PUSH; the term check never passes silently")
     if args.terms is not None:
         return RegexTerms(read_terms(args.terms))
-    terms = PushGuardTerms(args.terms_via_push_guard, args.push_guard_timeout)
+    terms = PushGuardTerms(args.terms_via_push_guard, args.push_guard_timeout,
+                           args.screen_timeout)
     terms.check()
     return terms
 
