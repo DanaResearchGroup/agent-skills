@@ -306,7 +306,8 @@ class TestLayers(Base):
         path = self.put("dump.db", data)
         r = self.screen(path)
         self.assertEqual(r.returncode, 1, r.stderr)
-        self.assertEqual({layer for _, _, layer in self.hits(r)}, {"0.1"})  # the dump only
+        # The dump and the value view; not the raw pages.
+        self.assertEqual({layer for _, _, layer in self.hits(r)}, {"0.1", "0.2"})
 
     def test_sqlite_blob_value(self):
         # The dump writes a BLOB as X'hex', so a BLOB's own bytes are screened too (layer .2).
@@ -333,6 +334,44 @@ class TestLayers(Base):
                 with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
                     zf.writestr("x.db", data)
                 self.assertHit(f"nul-{case}.zip", buf.getvalue(), "0.1.2")
+
+    def test_sqlite_generated_column(self):
+        # A STORED generated column is in the file but not in the dump (`table_info` hides
+        # it); here the term forms only there, split across overflow pages. Red at 3f215c46.
+        for pad in range(800, 4000):
+            conn = sqlite3.connect(":memory:")
+            conn.execute("PRAGMA page_size=1024")
+            conn.execute("CREATE TABLE t(a, c, b GENERATED ALWAYS AS (a || 'blax' || c) STORED)")
+            conn.execute("INSERT INTO t(a, c) VALUES (?, ?)",
+                         ("." * pad + " zor", " " + "." * 3000))
+            conn.commit()
+            data = conn.serialize()
+            conn.close()
+            if CANARY.encode() not in stripped(data):
+                break
+        else:
+            raise AssertionError("no split found")
+        self.assertHit("generated.db", data, "0.2")
+
+    def test_sqlite_master_blob_sql(self):
+        # SQLite parses a BLOB SQL up to its first NUL and keeps the rest; the dump writes the
+        # BLOB as a Python repr (`zor\x00blax`). Here the rest holds the term, split by a NUL
+        # and across overflow pages. Red at 3f215c46: exit 0.
+        for pad in range(800, 4000):
+            conn = sqlite3.connect(":memory:")
+            conn.execute("PRAGMA page_size=1024")
+            conn.execute("CREATE VIEW v AS SELECT 1")
+            conn.execute("PRAGMA writable_schema=ON")
+            sql = b"CREATE VIEW v AS SELECT 1\0" + b"." * pad + b" zor\0blax " + b"." * 3000
+            conn.execute("UPDATE sqlite_master SET sql=? WHERE name='v'", (sql,))
+            conn.commit()
+            data = conn.serialize()
+            conn.close()
+            if CANARY.encode() not in stripped(data):
+                break
+        else:
+            raise AssertionError("no split found")
+        self.assertHit("blobsql.db", data, "0.3")
 
     def test_sqlite_blob_holding_a_gz(self):
         conn = sqlite3.connect(":memory:")
@@ -549,6 +588,56 @@ class TestSkippedBytes(Base):
                     "0.1", "a member of a type it does not know, that holds data", len(packed),
                     "m")])
         self.assertClean("odd-empty.tar", self.typed_tar(b"Z", b""))
+
+    def test_bytes_after_the_tar_end_refuse(self):
+        # tarfile stops at the first zero block; `tar -i` reads on. Red at 3f215c46: exit 0.
+        tar = tar_bytes({"a.txt": b"ok\n"})
+        hidden = tar_bytes({"hidden.gz": gz(self.DATA)})
+        for name, data in (("tail-gz.tar", tar + gz(self.DATA)),
+                           ("tail-member.tar", tar[:1024] + bytes(512) + hidden)):
+            with self.subTest(name):
+                self.assertRefused(name, data)
+        self.assertClean("padded.tar", tar + bytes(10240))
+
+    def test_zip_bytes_that_no_record_holds_refuse(self):
+        # A member the central directory does not list, before the first member or before the
+        # central directory: a streaming reader finds it. Red at 3f215c46: exit 0.
+        orphan = self.zip_of("hidden.txt", self.DATA)
+        orphan = orphan[:orphan.find(b"PK\x01\x02")]
+        clean = self.zip_of("ok.txt", b"clean\n")
+        cd, eocd = clean.find(b"PK\x01\x02"), clean.rfind(b"PK\x05\x06")
+        end = bytearray(clean[eocd:])
+        end[16:20] = (int.from_bytes(end[16:20], "little") + len(orphan)).to_bytes(4, "little")
+        for name, data in (("prefix.zip", orphan + clean),
+                           ("middle.zip", clean[:cd] + orphan + clean[cd:eocd] + bytes(end))):
+            with self.subTest(name):
+                self.assertEqual(zipfile.ZipFile(io.BytesIO(data)).namelist(), ["ok.txt"])
+                self.assertRefused(name, data)
+
+    def test_zips_with_data_descriptors_or_no_members_pass(self):
+        class Unseekable(io.RawIOBase):
+            def __init__(self):
+                self.data = bytearray()
+
+            def writable(self):
+                return True
+
+            def write(self, b):
+                self.data += b
+                return len(b)
+
+        out = Unseekable()
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("a.txt", b"clean\n" * 100)
+            zf.writestr("d/", b"")
+            zf.writestr("b.txt", b"x\n")
+        self.assertTrue(all(i.flag_bits & 0x08 for i in
+                            zipfile.ZipFile(io.BytesIO(bytes(out.data))).infolist()))
+        self.assertClean("descriptors.zip", bytes(out.data))
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.comment = b"a comment"
+        self.assertClean("empty.zip", buf.getvalue())
 
     def test_a_tar_link_folder_or_device_that_holds_data_refuses(self):
         # tarfile reads such a member's data blocks as the next header, which is bad.

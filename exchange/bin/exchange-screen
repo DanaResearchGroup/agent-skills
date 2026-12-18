@@ -7,12 +7,13 @@ A path is a file, or a folder whose regular files are screened, walked in sorted
 byte is screened: each file's raw bytes, and every layer found inside it by magic bytes, never
 by name. A gzip, bzip2, xz or zstd stream is screened decompressed; a tar's member headers and
 each member; a zip's names and each member; a SQLite file's dump text (`Connection.iterdump()`),
-its BLOB values, its TEXT values that hold a NUL byte (the dump ends one there) and its schema
-(`sqlite_master`), read through sqlite3 opened read-only, and any `-wal`, `-shm` or `-journal`
-file beside it, raw. A layer inside a layer is followed to `--max-depth`. An archive member must
-be text (valid UTF-8 with no NUL byte) or a SQLite file, judged by what it decompresses to; any
-other member refuses the file and is named. So does a zip folder entry, or a tar member of a type
-tarfile does not know, that holds data: its bytes are screened, then it refuses.
+every value in it and its schema (`sqlite_master`), read through sqlite3 opened read-only, and
+any `-wal`, `-shm` or `-journal` file beside it, raw. A layer inside a layer is followed to
+`--max-depth`. An archive member must be text (valid UTF-8 with no NUL byte) or a SQLite file,
+judged by what it decompresses to; any other member refuses the file and is named. So does a zip
+folder entry, or a tar member of a type tarfile does not know, that holds data: its bytes are
+screened, then it refuses. A zip byte that no member or directory record holds, or a tar byte
+after the end-of-archive block but zero, refuses the file.
 
 The terms are the `[always]` section of the push guard's patterns file (`PUSH_GUARD_PATTERNS`,
 else `~/.config/push-guard/patterns.conf`), parsed as `pre-push` parses it. A line hits as it
@@ -46,6 +47,7 @@ import select
 import shutil
 import sqlite3
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -513,6 +515,19 @@ class Tee:
             return False
         return not any(self.window[offset - start:offset - start + tarfile.BLOCKSIZE])
 
+    def zeros_from(self, offset: int) -> bool:
+        """Whether every byte from `offset` to the input's end is zero: those already given out
+        (still in the window) and the rest, read now, so they reach the sink too."""
+        start = self.given - len(self.window)
+        if offset < start or offset > self.given:
+            return False
+        if self.window[offset - start:].count(0) != self.given - offset:
+            return False
+        while data := self.read(CHUNK):
+            if data.count(0) != len(data):
+                return False
+        return True
+
 
 class Member:
     """An archive member, for a refusal that names it: its layer, its size in the archive,
@@ -865,6 +880,10 @@ class Screen:
                                       "a member of a type it does not know, that holds data"))
         if not tee.zero_block_at(tf.offset):
             raise Refused(f"layer {dotted(layer)}: the tar is truncated or has a bad header")
+        # tarfile stops at the first zero block; a reader that skips zero blocks (`tar -i`)
+        # would go on, so any byte after it but zero refuses.
+        if not tee.zeros_from(tf.offset):
+            raise Refused(f"layer {dotted(layer)}: bytes after the tar's end-of-archive block")
 
     def zip(self, handle, depth: int, layer: tuple[int, ...], ctx: Ctx) -> None:
         """Each member's names (layer `.0`) and contents (layer `.k`); encrypted refuses."""
@@ -873,6 +892,9 @@ class Screen:
         except (zipfile.BadZipFile, zipfile.LargeZipFile, ValueError):
             raise Refused(f"layer {dotted(layer)}: not a readable zip") from None
         with zf:
+            if not self.zip_covered(handle, zf):
+                raise Refused(f"layer {dotted(layer)}: bytes in the zip that no member, central "
+                              "directory or end record holds")
             listed = self.names(depth, layer, ctx, 1,
                                 [zf.comment.decode("utf-8", "surrogateescape")])
             for k, info in enumerate(zf.infolist(), 1):
@@ -901,13 +923,60 @@ class Screen:
                     ctx.odd.append(Member(layer + (k,), counted.n, info.filename, where,
                                           "a folder entry that holds data"))
 
+    @staticmethod
+    def zip_covered(handle, zf: zipfile.ZipFile) -> bool:
+        """Whether each byte of the zip lies in a member (local header, data, data descriptor),
+        the central directory or the end records, in that order with no gap. A reader that
+        walks local headers (`bsdtar`, a streaming unzip) would find a member the central
+        directory does not list; its bytes, if compressed, would not be screened."""
+        def at(offset: int, n: int) -> bytes:
+            handle.seek(offset)
+            return handle.read(n)
+
+        size = handle.seek(0, os.SEEK_END)
+        infos = sorted(zf.infolist(), key=lambda i: i.header_offset)
+        starts = [i.header_offset for i in infos[1:]] + [zf.start_dir]
+        pos = 0
+        for info, nxt in zip(infos, starts):
+            head = at(pos, 30)
+            if info.header_offset != pos or len(head) < 30 or head[:4] != b"PK\x03\x04":
+                return False
+            n, m = struct.unpack("<HH", head[26:30])
+            pos += 30 + n + m + info.compress_size
+            if info.flag_bits & 0x08 and pos != nxt:  # a data descriptor: [sig] CRC, sizes
+                gap = nxt - pos
+                sig = at(pos, 4) == b"PK\x07\x08"
+                crc = at(pos + 4 * sig, 4)
+                if gap not in ((16, 24) if sig else (12, 20)) or \
+                        crc != struct.pack("<I", info.CRC):
+                    return False
+                pos = nxt
+        if pos != zf.start_dir:
+            return False
+        for _ in zf.infolist():
+            head = at(pos, 46)
+            if len(head) < 46 or head[:4] != b"PK\x01\x02":
+                return False
+            n, m, k = struct.unpack("<HHH", head[28:34])
+            pos += 46 + n + m + k
+        if at(pos, 4) == b"PK\x06\x06":  # zip64 end record, then its locator
+            rest = at(pos + 4, 8)
+            if len(rest) < 8:
+                return False
+            pos += 12 + struct.unpack("<Q", rest)[0]
+        if at(pos, 4) == b"PK\x06\x07":
+            pos += 20
+        end = at(pos, 22)
+        if len(end) < 22 or end[:4] != b"PK\x05\x06":
+            return False
+        return pos + 22 + struct.unpack("<H", end[20:22])[0] == size
+
     def sqlite(self, handle, on_disk: bool, depth: int, layer: tuple[int, ...],
                ctx: Ctx) -> None:
-        """Two views besides the raw pages (screened as this layer already): the dump text
-        (layer `.1`), and every BLOB value, one per line (layer `.2`), since the dump writes a
-        BLOB as hex, with every TEXT value that holds a NUL byte, which the dump ends at the
-        NUL. A BLOB that is an archive or a compressed stream is screened inside too (layer
-        `.2.v`, v its ordinal among the BLOBs)."""
+        """Three views besides the raw pages (screened as this layer already): the dump text
+        (layer `.1`); every value, one per line (layer `.2`); and the schema (layer `.3`). A
+        value that is an archive or a compressed stream is screened inside too
+        (layer `.2.v`, v its ordinal among the values)."""
         try:
             if on_disk:  # the open file itself, never the name again
                 conn = sqlite3.connect(f"file:/proc/self/fd/{handle.fileno()}?mode=ro&immutable=1",
@@ -930,15 +999,18 @@ class Screen:
             for statement in conn.iterdump():
                 sink.write(statement.encode("utf-8", "surrogateescape") + b"\n")
             sink.terminate()
-            self.sqlite_blobs(conn, depth, layer, ctx)
+            self.sqlite_values(conn, depth, layer, ctx)
             self.sqlite_schema(conn, depth, layer, ctx)
         except sqlite3.Error:
             raise Refused(f"layer {dotted(layer)}: the SQLite file cannot be read whole") from None
         finally:
             conn.close()
 
-    def sqlite_blobs(self, conn: sqlite3.Connection, depth: int, layer: tuple[int, ...],
-                     ctx: Ctx) -> None:
+    def sqlite_values(self, conn: sqlite3.Connection, depth: int, layer: tuple[int, ...],
+                      ctx: Ctx) -> None:
+        """Every value of every table, as sqlite3 reads it (a number in decimal). The dump misses
+        some: it writes a BLOB as hex, ends a TEXT value at its first NUL byte (`quote()`),
+        and skips internal tables (`sqlite_stat4`) and generated columns."""
         tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")]
         blobs = layer + (2,)
         sink = self.sink(depth + 1)
@@ -948,11 +1020,9 @@ class Screen:
             quoted = '"' + name.replace('"', '""') + '"'
             for row in conn.execute(f"SELECT * FROM {quoted}"):
                 for value in row:
-                    if isinstance(value, str) and "\0" in value:
-                        # The dump's quote() ends a TEXT value at its first NUL byte.
-                        sink.write(value.encode("utf-8", "surrogateescape") + b"\n")
-                    if not isinstance(value, bytes):
-                        continue
+                    value = cell(value)
+                    if value is None:
+                        continue  # NULL: no bytes
                     v += 1
                     sink.write(value)
                     sink.write(b"\n")
@@ -963,21 +1033,42 @@ class Screen:
 
     def sqlite_schema(self, conn: sqlite3.Connection, depth: int, layer: tuple[int, ...],
                       ctx: Ctx) -> None:
-        """`sqlite_master` (layer `.3`): each entry's type, name, table and SQL text, then each
-        table's column names, one per line."""
+        """`sqlite_master` (layer `.3`): each entry's type, name, table and SQL, TEXT or BLOB
+        (a BLOB SQL parses up to its first NUL; the rest is still in the file), then each
+        table's column names, one per line. A field that is an archive or a compressed stream
+        is screened inside too (layer `.3.v`, v its ordinal among the fields)."""
+        schema = layer + (3,)
         sink = self.sink(depth + 1)
-        sink.begin((ctx.k, layer + (3,), 1))
+        sink.begin((ctx.k, schema, 1))
         tables = []
+        fields = []
         for row in conn.execute("SELECT type, name, tbl_name, sql FROM sqlite_master"):
             if row[0] == "table":
                 tables.append(row[1])
-            for field in row:
-                if isinstance(field, str):
-                    sink.write(field.encode("utf-8", "surrogateescape") + b"\n")
+            fields.extend(row)
         for name in tables:
-            for column in conn.execute("SELECT name FROM pragma_table_xinfo(?)", (name,)):
-                sink.write(column[0].encode("utf-8", "surrogateescape") + b"\n")
+            fields.extend(c[0] for c in conn.execute("SELECT name FROM pragma_table_xinfo(?)",
+                                                     (name,)))
+        v = 0
+        for field in fields:
+            field = cell(field)
+            if field is None:
+                continue  # NULL: no bytes
+            v += 1
+            sink.write(field + b"\n")
+            if kind_of(field[:HEAD]) is not None:
+                self.node(io.BytesIO(field), depth + 2, schema + (v,), ctx)
+                self.layer = layer
         sink.terminate()
+
+
+def cell(value) -> bytes | None:
+    """A SQLite value's bytes: TEXT as stored, a BLOB as is, a number in decimal; NULL None."""
+    if isinstance(value, str):
+        return value.encode("utf-8", "surrogateescape")
+    if isinstance(value, (int, float)):
+        return repr(value).encode()
+    return value
 
 
 def stamp(st: os.stat_result) -> tuple:
