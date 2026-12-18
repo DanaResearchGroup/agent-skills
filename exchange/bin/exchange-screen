@@ -6,8 +6,9 @@
 A path is a file, or a folder whose regular files are screened, walked in sorted order. Every
 byte is screened: each file's raw bytes, and every layer found inside it by magic bytes, never
 by name. A gzip, bzip2, xz or zstd stream is screened decompressed; a tar's member headers and
-each member; a zip's names and each member; a SQLite file's dump text (`Connection.iterdump()`)
-and its BLOB values, read through sqlite3 opened read-only. A layer inside a layer is followed to
+each member; a zip's names and each member; a SQLite file's dump text (`Connection.iterdump()`),
+its BLOB values and its schema (`sqlite_master`), read through sqlite3 opened read-only, and any
+`-wal`, `-shm` or `-journal` file beside it, raw. A layer inside a layer is followed to
 `--max-depth`. An archive member must be text (valid UTF-8 with no NUL byte) or a SQLite file,
 judged by what it decompresses to; any other member refuses the file and is named.
 
@@ -80,6 +81,7 @@ DEFAULT_MAX_SPOOL = 512 << 20  # a nested zip or SQLite file is read into memory
 STRIP_NUL = True  # pre-push removes NUL bytes before it matches
 LAYERS = True  # look inside archives, compressed streams and SQLite files
 
+SIDECARS = ("-wal", "-shm", "-journal")  # files beside a SQLite file, screened raw with it
 SECTION_RE = re.compile(rb"^\[([a-z-]+)\]$")
 OWNER_RE = re.compile(rb"^[A-Za-z0-9_.-]+$")
 GREP_ROW_RE = re.compile(rb"([0-9]+):")
@@ -524,6 +526,7 @@ class Ctx:
         self.k, self.max_ratio, self.max_expand = k, max_ratio, max_expand
         self.expanded = 0
         self.odd: list[Member] = []
+        self.db = False  # the file itself is a SQLite file, so its sidecars are screened too
 
     def expand(self, more: int, out: int, packed: int, layer: tuple[int, ...]) -> None:
         self.expanded += more
@@ -699,18 +702,20 @@ class Screen:
         self.max_ratio, self.max_expand = args.max_ratio, args.max_expand
         self.sinks: list[Sink] = []
         self.layer: tuple[int, ...] = (0,)  # the layer being read, for a refusal's message
+        self.ctx: Ctx | None = None  # the file being read
 
     def sink(self, depth: int) -> Sink:
         while len(self.sinks) <= depth:
             self.sinks.append(Sink(self.patterns, self.locs))
         return self.sinks[depth]
 
-    def file(self, k: int, path: str) -> None:
+    def file(self, k: int, path: str) -> Ctx:
         """Screen one regular file: its raw bytes and every layer in it. The file must be the
         same (device, inode, size, change and modify times) after the last read as before the
         first, or it refuses."""
         ctx = Ctx(k, self.max_ratio, self.max_expand)
         self.odd[k] = ctx.odd
+        self.ctx = ctx
         self.layer = (0,)
         try:
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
@@ -729,6 +734,7 @@ class Screen:
             after = os.fstat(fd)
         if stamp(before) != stamp(after):
             raise Refused("the file changed while it was read")
+        return ctx
 
     def node(self, src, depth: int, layer: tuple[int, ...], ctx: Ctx, top=None,
              member: Member | None = None) -> None:
@@ -761,6 +767,7 @@ class Screen:
                 handle = top
             else:
                 handle = io.BytesIO(self.spool(tee, layer))
+            ctx.db = ctx.db or (kind == "sqlite" and top is not None)
             if kind == "zip":
                 if member:
                     ctx.odd.append(member)
@@ -900,6 +907,7 @@ class Screen:
                 sink.write(statement.encode("utf-8", "surrogateescape") + b"\n")
             sink.terminate()
             self.sqlite_blobs(conn, depth, layer, ctx)
+            self.sqlite_schema(conn, depth, layer, ctx)
         except sqlite3.Error:
             raise Refused(f"layer {dotted(layer)}: the SQLite file cannot be read whole") from None
         finally:
@@ -924,6 +932,24 @@ class Screen:
                     if kind_of(value[:HEAD]) is not None:
                         self.node(io.BytesIO(value), depth + 2, blobs + (v,), ctx)
                         self.layer = layer
+        sink.terminate()
+
+    def sqlite_schema(self, conn: sqlite3.Connection, depth: int, layer: tuple[int, ...],
+                      ctx: Ctx) -> None:
+        """`sqlite_master` (layer `.3`): each entry's type, name, table and SQL text, then each
+        table's column names, one per line."""
+        sink = self.sink(depth + 1)
+        sink.begin((ctx.k, layer + (3,), 1))
+        tables = []
+        for row in conn.execute("SELECT type, name, tbl_name, sql FROM sqlite_master"):
+            if row[0] == "table":
+                tables.append(row[1])
+            for field in row:
+                if isinstance(field, str):
+                    sink.write(field.encode("utf-8", "surrogateescape") + b"\n")
+        for name in tables:
+            for column in conn.execute("SELECT name FROM pragma_table_xinfo(?)", (name,)):
+                sink.write(column[0].encode("utf-8", "surrogateescape") + b"\n")
         sink.terminate()
 
 
@@ -1009,10 +1035,19 @@ def read_list(name: str) -> list[str]:
 
 def screen_all(screen: Screen, files: list[tuple[str, str | None]],
                refused: dict[int, list]) -> list[tuple[int, tuple[int, ...], int, bytes | None]]:
-    """Screen every file; (file ordinal, layer, line, text or None) per hit line grep found."""
-    for k, (path, why) in enumerate(files, 1):
+    """Screen every file; (file ordinal, layer, line, text or None) per hit line grep found.
+
+    A SQLite file's `-wal`, `-shm` and `-journal` files are screened too, as files of their own
+    added to `files` unless already there; one that cannot be screened refuses the DB."""
+    given = {os.path.abspath(path): k for k, (path, _) in enumerate(files, 1)}
+    sidecar_of: dict[int, list[int]] = {}  # DB ordinal: its sidecars' ordinals
+    k = 0
+    while k < len(files):
+        k += 1
+        path, why = files[k - 1]
         if why:
             continue
+        screen.ctx = None
         try:
             screen.file(k, path)
         except Refused as e:
@@ -1024,6 +1059,22 @@ def screen_all(screen: Screen, files: list[tuple[str, str | None]],
         except Exception as e:  # a parser's error: the layer cannot be read whole
             refused[k] = [f"layer {dotted(screen.layer)}: cannot be read whole "
                           f"({type(e).__name__})"]
+        if screen.ctx is not None and screen.ctx.db:
+            for suffix in SIDECARS:
+                side = path + suffix
+                if not os.path.lexists(side):
+                    continue
+                if os.path.abspath(side) not in given:
+                    files.append((side, None if stat.S_ISREG(os.lstat(side).st_mode)
+                                  else "not a regular file or folder"))
+                    given[os.path.abspath(side)] = len(files)
+                    if files[-1][1]:
+                        refused[len(files)] = [files[-1][1]]
+                sidecar_of.setdefault(k, []).append(given[os.path.abspath(side)])
+    for db, sides in sidecar_of.items():
+        if any(side in refused for side in sides):
+            refused.setdefault(db, []).append(
+                "a sidecar file (-wal, -shm, -journal) cannot be screened")
     found = []
     for sink in screen.sinks:
         for line, text in sorted(sink.close().items()):

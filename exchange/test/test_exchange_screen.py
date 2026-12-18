@@ -45,7 +45,7 @@ example-owner
 """
 # The parity file adds a term that grep matches as empty text on any line with a word; pre-push
 # flags only a non-empty match (an `x` that ends a word).
-PARITY_PATTERNS = PATTERNS.replace("zz.zz\n", "zz.zz\nx*\\>\n")
+PARITY_PATTERNS = PATTERNS.replace("zz.zz\n", "zz.zz\nx*\\>\n^qqstart\nqqend$\n")
 MEMBER = "membername"  # in every archive member's name; never printed
 HIT_RE = re.compile(r"(?P<path>.+): term (?P<term>[0-9]+): layer (?P<layer>[0-9.]+): "
                     r"line (?P<line>[0-9]+)")
@@ -179,6 +179,13 @@ class TestParity(Base):
         "café K clean".encode(),
         b"",
         b"a carriage return ends this plugh\r",
+        b"zorblax",
+        b"zorblax opens this line",
+        b"this line closes with zorblax",
+        b"qqstart anchors at the line start",
+        b"not at qqstart",
+        b"anchors at the line end qqend",
+        b"qqend is not at the end",
         b"zorblax\r\r",
         b"tail plugh",  # the last line, no newline after it
     ]
@@ -197,8 +204,24 @@ class TestParity(Base):
             out[int(cols[-1])] = int(cols[0])
         return out
 
+    def test_crlf_line_ends_match_pre_push(self):
+        # Every line ends in CR LF: `qqend$` misses before the CR in both, as grep sees it.
+        self.assertParity(self.put("crlf.bin", b"\r\n".join(self.CORPUS) + b"\r\n"))
+
+    def test_bad_regexes_refuse_in_both(self):
+        path = self.put("a.txt", b"clean\n")
+        for text in ("[always]\n(unclosed\n", "[always]\na*\n", "[always]\nok\n[\n"):
+            with self.subTest(text):
+                self.patterns.write_text(text)
+                guard = subprocess.run([str(PRE_PUSH), "--match-lines", "always", str(path)],
+                                       capture_output=True, env=self.env)
+                r = self.screen(path)
+                self.assertEqual((guard.returncode, r.returncode), (2, 2))
+
     def test_hit_lines_and_term_indexes_match_pre_push(self):
-        path = self.put("corpus.bin", b"\n".join(self.CORPUS))
+        self.assertParity(self.put("corpus.bin", b"\n".join(self.CORPUS)))
+
+    def assertParity(self, path: Path) -> None:
         r = self.screen("--machine", path)
         self.assertEqual(r.returncode, 1, r.stderr)
         got = {}
@@ -222,6 +245,9 @@ class TestParity(Base):
         self.assertTrue(c - utf8 and utf8 - c, (c, utf8))
         self.assertNotIn(self.CORPUS.index(b"word only, an empty match") + 1, got)
         self.assertIn(self.CORPUS.index(b"zor\0blax split by a NUL") + 1, got)
+        self.assertIn(self.CORPUS.index(b"qqstart anchors at the line start") + 1, got)
+        self.assertNotIn(self.CORPUS.index(b"not at qqstart") + 1, got)
+        self.assertIn(self.CORPUS.index(b"this line closes with zorblax") + 1, got)
 
     def test_folder_input_screens_each_file(self):
         self.put("dir/a.txt", b"clean\n")
@@ -300,6 +326,39 @@ class TestLayers(Base):
         # The BLOB's own layer (0.2.<value>), decompressed (.1).
         self.assertTrue(any(re.fullmatch(r"0\.2\.[0-9]+\.1", layer)
                             for _, _, layer in self.hits(r)), r.stdout)
+
+    def test_sqlite_master_names_and_sql(self):
+        """Table, index and column names and the schema's SQL text (layer .3)."""
+        for what, sql in (("table", f"CREATE TABLE {CANARY}_t(a)"),
+                          ("column", f"CREATE TABLE t({CANARY}_col)"),
+                          ("index", f"CREATE TABLE t(a); CREATE INDEX {CANARY}_i ON t(a)")):
+            with self.subTest(what):
+                conn = sqlite3.connect(":memory:")
+                conn.executescript(sql)
+                path = self.put(f"{what}.db", conn.serialize())
+                r = self.screen(path)
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertIn((f"{what}.db", 1, "0.3"), self.hits(r))
+
+    def test_sidecar_files_are_screened_raw(self):
+        db = self.put("side/s.db", split_db(str, blob=False).replace(b" zor", b" xyz"))
+        for suffix in ("-wal", "-shm", "-journal"):
+            with self.subTest(suffix):
+                side = self.put(f"side/s.db{suffix}", b"\0\1 zorblax \2")
+                r = self.screen(db)  # the DB alone: its sidecar is screened beside it
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertEqual(self.hits(r), {(f"s.db{suffix}", 1, "0")})
+                r = self.screen(self.tmp / "side")  # both given: screened once
+                self.assertEqual(r.stdout.count("\n"), 1, r.stdout)
+                side.unlink()
+        self.assertClean("side/s.db", db.read_bytes())
+
+    def test_a_sidecar_that_cannot_be_screened_refuses_the_db(self):
+        db = self.put("side/s.db", split_db(str, blob=False).replace(b" zor", b" xyz"))
+        (self.tmp / "side/s.db-wal").symlink_to(self.tmp / "elsewhere")
+        r = self.screen(db)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("s.db: a sidecar file (-wal, -shm, -journal) cannot be screened", r.stderr)
 
     def test_sqlite_inside_a_tar(self):
         data = split_db(str, blob=False)
@@ -405,11 +464,26 @@ class TestFailClosed(Base):
         for name, comp in (("cut.bz2", bz2.compress), ("cut.xz", lzma.compress)):
             self.assertRefused(name, comp(os.urandom(5000))[:-10])
 
-    def test_bomb_past_the_ratio_or_size_cap(self):
+    def test_bomb_past_the_ratio_cap(self):
         data = gz(b"\0" * (20 << 20))
         self.assertRefused("ratio.gz", data, "--max-ratio", "100")
-        self.assertRefused("size.gz", data, "--max-expand", str(2 << 20))
         self.assertClean("fine.gz", data, "--max-ratio", "5000")
+
+    def test_bomb_past_the_size_cap(self):
+        # The ratio cap set out of the way, so only the size cap can refuse.
+        data = gz(b"\0" * (20 << 20))
+        self.assertRefused("size.gz", data, "--max-ratio", "1e9", "--max-expand", str(2 << 20))
+        self.assertClean("size-ok.gz", data, "--max-ratio", "1e9", "--max-expand", str(21 << 20))
+        # A tar's members add up: each layer alone is under the cap, together they pass it.
+        members = {f"{MEMBER}-{i}.gz": gz(b"a" * (1 << 20)) for i in range(3)}
+        self.assertRefused("sum.tar", tar_bytes(members), "--max-ratio", "1e9",
+                           "--max-expand", str(2 << 20))
+
+    def test_nested_db_past_the_spool_cap(self):
+        db = split_db(str, blob=False).replace(b" zor", b" xyz")
+        data = tar_bytes({f"{MEMBER}.db": db})
+        self.assertRefused("spool.tar", data, "--max-spool", str(len(db) - 1))
+        self.assertClean("spool-ok.tar", data, "--max-spool", str(len(db)))
 
     def test_depth_past_the_limit(self):
         data = b"clean\n"

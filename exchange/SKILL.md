@@ -137,7 +137,7 @@ stands for its regular files, walked in sorted order.
   | gzip, bzip2, xz, zstd stream | the stream decompressed (each concatenated stream) | `<layer>.1` |
   | tar (`ustar` magic) | each member's name, link name, owner, group and pax headers, one per line; each member's contents | `<layer>.0`, `<layer>.<member>` |
   | zip | the archive comment, each member's name, comment and extra field; each member's contents | `<layer>.0`, `<layer>.<member>` |
-  | SQLite file | its dump text, from Python's `Connection.iterdump()` on a read-only, immutable open (`mode=ro&immutable=1`); every BLOB value, one per line, since the dump writes a BLOB as hex; a BLOB that is itself a layer is opened too | `<layer>.1`, `<layer>.2`, `<layer>.2.<blob>` |
+  | SQLite file | its dump text, from Python's `Connection.iterdump()` on a read-only, immutable open (`mode=ro&immutable=1`); every BLOB value, one per line, since the dump writes a BLOB as hex; a BLOB that is itself a layer is opened too; `sqlite_master` (each entry's type, name, table name and SQL text) and every table's column names, one per line | `<layer>.1`, `<layer>.2`, `<layer>.2.<blob>`, `<layer>.3` |
 
   A file `x.tar.gz` thus has `0` (its raw bytes), `0.1` (the tar), `0.1.0` (the member names)
   and `0.1.<k>` (member k). Members count from 1 in archive order. A SQLite file's dump catches
@@ -145,6 +145,10 @@ stands for its regular files, walked in sorted order.
   `iterdump()`, not the `sqlite3` shell: it needs no binary that HL has only in a conda
   environment, it reads the same open file, and it keeps a TEXT value's newlines as they are
   (`quote()`), so its lines are the value's lines, as pre-push would see them.
+- **Sidecars.** A file that is itself a SQLite file has its `-wal`, `-shm` and `-journal`
+  files, where they exist beside it, screened raw as files of their own, even when only the DB
+  was given. One that cannot be screened (a link, unreadable, refused) refuses the DB too:
+  `<db path>: a sidecar file (-wal, -shm, -journal) cannot be screened`.
 - **Members.** Each tar or zip member must be text (valid UTF-8 with no NUL byte; empty counts)
   or a SQLite file (by magic), judged by what it decompresses to through gzip, bzip2, xz and
   zstd. Any other member (an image, a binary, an archive) still gets screened, but the file
@@ -159,7 +163,8 @@ stands for its regular files, walked in sorted order.
   lzop, cabinet, gzip with a method other than deflate), a layer that expands past
   `--max-ratio` (default 1000, once past 1 MiB) or a file whose layers expand past
   `--max-expand` bytes (default 32 GiB), a nested zip or SQLite file over `--max-spool` bytes
-  (default 512 MiB; it is read into memory), nesting past `--max-depth`, a link or other
+  (default 512 MiB; it is read into memory), nesting past `--max-depth` (every limit refuses;
+  none skips), a link or other
   non-regular file, a read error, and a file that changed while it was read (same device, inode,
   size and times before the first read and after the last).
 - **Output.** A hit names the caller's own path, the term's index and numbers only. It never
