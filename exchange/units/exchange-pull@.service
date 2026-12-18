@@ -1,0 +1,13 @@
+# One exchange-pull run for the peer named by the instance: pull, stamp, hub check, pointers.
+# Settings: the EnvironmentFile below, one per peer (see pull-settings.example). The timer
+# starts this unit.
+[Unit]
+Description=exchange-pull for peer %i: pull, check, point the inbox at what passed
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.config/exchange/pull-%i.env
+ExecStart=/usr/bin/python3 -I %h/.claude/skills/exchange/bin/exchange-pull
+Nice=10
+# The hub check asks the push guard about every line in to-hl/; a large pull takes minutes.
+TimeoutStartSec=2h

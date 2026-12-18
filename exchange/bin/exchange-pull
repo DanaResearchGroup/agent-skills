@@ -1,0 +1,742 @@
+#!/usr/bin/env python3
+"""One timed pull from a peer: pull, stamp, hub check, and a pointer per file that passed.
+
+One run does four steps in order, under an exclusive lock in the state folder:
+
+1. pull: run the configured pull command (no shell, no argument, a timeout). A nonzero exit, a
+   signal or the timeout fails the run. Whatever its result, what it left running is then
+   killed, and a process left behind fails the run too.
+2. stamp: write `<tree>/.last-transfer` (the time the pull exited, UTC) atomically. It comes
+   before the check: lint rule 2 marks every inbound file newer than the stamp, so a stamp
+   written after the check would mark every newly pulled file. A failed pull writes no stamp.
+3. check: `exchange-pull-check <tree> --peer <peer> --terms-via-push-guard <pre-push>`. Any exit
+   but 0 fails the run: a defect stops all delivery for that run.
+4. deliver: for each `take in:` path, unless this path with this sha256 already got a pointer,
+   copy the bytes the check passed into `taken/` in the state folder, then write one pointer
+   file into the inbox: the copy's path, its sha256 and size, the tree path for provenance, the
+   run time, and no content. The tree path may change at the next pull; the copy does not. The
+   delivered record in the state folder is updated after each pointer is in place.
+
+With EXCHANGE_PULL_ALERT_GLOB set, a delivered file whose name matches one of its patterns is
+an alert file: besides its pointer it pages once per (path, sha256) through the page command,
+with its name and its copy's path and nothing from its content.
+
+Every run that took the lock ends by writing `last-run.json` in the state folder (end time, ok,
+failing step, exit code), which exchange-relay-watch reads from its own timer.
+
+A failed run writes an alarm into the inbox, within the alarm budget: the first failure of an
+episode, a changed step or result, and a reminder every 6 h. The first clean run after an
+episode writes a cleared notice. An alarm names the step, the result and the defect-line count,
+and copies no tool output: the log in the state folder holds that.
+
+With EXCHANGE_PULL_HEARTBEAT set, each run that reached the pull also judges the peer's
+heartbeat file. It is read only when the check exited 0 and named it. It is stale when the last
+good one is over 30 min old, or the last read found it missing or malformed. While it is stale,
+the run writes a heartbeat file into the inbox and runs EXCHANGE_PULL_PAGE_CMD with a one-line
+message: once per episode, on a changed cause, and every 6 h, with a cleared line after.
+
+Settings come from the environment only (the unit's EnvironmentFile): EXCHANGE_PULL_TREE, _CMD,
+_PRE_PUSH, _INBOX, _STATE, _PEER, and the optional _TIMEOUT (seconds, default 600), _HEARTBEAT
+(a path in the tree), _ALERT_GLOB (name patterns) and _PAGE_CMD (needed with either).
+
+Exit 0 clean, or another run holds the lock; 1 a failed run; 2 refused to start (a bad setting);
+3 an alarm or cleared notice could not be written.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import fnmatch
+import hashlib
+import json
+import os
+import stat
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import exchangelib as xl  # noqa: E402
+from pulllib import (  # noqa: E402
+    INBOX, REMIND, STATE, STATUS, Config, Refused, Run, age_text, errname,
+    become_subreaper, notice_due, notice_within, page, parse_iso, peer_name, read_config,
+    read_small, result_of, run_timed, send_notice, snap, steady, take_lock, timed_result, usable,
+    write_json, write_new)
+
+PROG = "exchange-pull"
+PULL_CHECK = Path(__file__).resolve().parent / "exchange-pull-check"
+TAKE_IN = "take in: "
+
+LOCK = "exchange-pull.lock"
+LOG = "exchange-pull.log"
+LOG_MAX = 1 << 20  # the log rolls over to LOG.1 past this many bytes
+DELIVERED = "delivered.json"
+EPISODE = "alarm-episode.json"
+TAKEN = "taken"  # the checked copies a pointer names, in the state folder
+CHUNK = 1 << 20
+NAME_MAX = 255
+
+HB_STATE = "heartbeat.json"
+STALE_AFTER = 30 * 60  # a heartbeat older than this is stale
+HB_MAX_BYTES = 4096
+HB_FUTURE = 5 * 60  # an `at` further ahead than this is malformed
+HB_KEYS = {"source", "at", "host"}
+
+POINTER_LINE = ("Read the copy at that path; it is the checked content. "
+                "The tree path may since have changed.")
+CHECK_ENV = {"PYTHONIOENCODING": "utf-8:strict"}
+
+
+class Failed(Exception):
+    """A step failed: alarm (within the budget) and deliver nothing more."""
+
+    def __init__(self, step: str, result: str, defects: int | None = None,
+                 delivered: int | None = None):
+        super().__init__(f"{step}: {result}")
+        self.step, self.result, self.defects, self.delivered = step, result, defects, delivered
+
+
+# The steps.
+
+def pull(cfg: Config, log) -> None:
+    """Run the pull command, then kill what it left running: a process left behind could write
+    into the tree after the stamp and the check, so it fails the step whatever the exit."""
+    log.write(f"{PROG}: pull: start\n")
+    if not become_subreaper():
+        log.write(f"{PROG}: pull: no subreaper here; a process that leaves its session "
+                  "is not seen\n")
+    try:
+        rc, timed_out, left = run_timed([str(cfg.cmd)], cfg.timeout, log, sweep=True)
+    except OSError as e:
+        raise Failed("pull", f"could not start: {errname(e)}") from None
+    log.write(f"{PROG}: pull: {result_of(rc)}" + (f"; {left}" if left else "") + "\n")
+    bad = timed_result(rc, timed_out, cfg.timeout)
+    if bad or left:
+        raise Failed("pull", "; ".join(filter(None, (bad or result_of(rc), left))))
+
+
+def write_stamp(cfg: Config) -> str:
+    """`.last-transfer` with the time now, after the pull exited 0. Microseconds, so a file the
+    pull wrote within this second is never newer than the stamp."""
+    text = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+    path = cfg.tree / xl.STAMP
+    tmp = cfg.tree / f"{xl.STAMP}.tmp.{os.getpid()}"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(text + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except OSError as e:
+        raise Failed("stamp", errname(e)) from None
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+    return text
+
+
+def inbound_files(cfg: Config) -> dict[str, tuple]:
+    """Each regular file under the inbound folder, by its path in the tree, with what would show
+    a change: inode, size, modification and change times."""
+    out = {}
+    inbound = xl.inbound("hl", cfg.peer)
+    for dirpath, _, filenames in os.walk(cfg.tree / inbound):
+        for name in filenames:
+            path = Path(dirpath) / name
+            with contextlib.suppress(OSError):
+                st = os.lstat(path)
+                if stat.S_ISREG(st.st_mode):
+                    out[path.relative_to(cfg.tree).as_posix()] = snap(st)
+    return out
+
+
+def check(cfg: Config, log) -> list[str]:
+    """Run the hub check; the paths its `take in:` lines name, decoded. Any exit but 0 fails."""
+    cmd = [sys.executable, str(PULL_CHECK), str(cfg.tree), "--peer", cfg.peer,
+           "--terms-via-push-guard", str(cfg.pre_push)]
+    log.write(f"{PROG}: check: start\n")
+    log.flush()
+    try:
+        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True,
+                              env={**os.environ, **CHECK_ENV})
+    except OSError as e:
+        raise Failed("check", f"could not start: {errname(e)}") from None
+    log.write(proc.stdout.decode("utf-8", "replace"))
+    log.write(proc.stderr.decode("utf-8", "replace"))
+    log.write(f"{PROG}: check: {result_of(proc.returncode)}\n")
+    try:
+        lines = proc.stdout.decode("utf-8").split("\n")
+    except UnicodeDecodeError:
+        lines = None
+    if lines is not None and lines.pop():
+        lines = None  # output that does not end in a newline
+    defects = None if lines is None else sum(not ln.startswith(TAKE_IN) for ln in lines)
+    if proc.returncode != 0:
+        raise Failed("check", result_of(proc.returncode), defects=defects)
+    if lines is None or defects:
+        raise Failed("check", "exit 0 with output that is not `take in:` lines", defects=defects)
+    paths = []
+    for line in lines:
+        path = xl.unescape_path(line[len(TAKE_IN):])
+        if path is None:
+            raise Failed("check", "exit 0 with a `take in:` line that does not decode")
+        paths.append(path)
+    return paths
+
+
+def load_delivered(cfg: Config) -> list[dict]:
+    path = cfg.state / DELIVERED
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as e:
+        raise Failed("deliver", "the delivered record is unreadable"
+                     + (f" ({errname(e)})" if isinstance(e, OSError) else "")) from None
+    if not (isinstance(data, list) and all(
+            isinstance(d, dict) and isinstance(d.get("path"), str)
+            and isinstance(d.get("sha256"), str) and isinstance(d.get("copy"), str)
+            for d in data)):
+        raise Failed("deliver", "the delivered record is unreadable")
+    return data
+
+
+def hash_file(path: Path, seen: tuple) -> tuple[str, int]:
+    """The file's sha256 and size, refused when it is not the file the check saw."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NOCTTY)
+    try:
+        before = os.fstat(fd)
+        digest = hashlib.sha256()
+        while chunk := os.read(fd, 1 << 20):
+            digest.update(chunk)
+        after = os.fstat(fd)
+    finally:
+        os.close(fd)
+    if not steady(before, after, seen):
+        raise Failed("deliver", "a file changed after the check")
+    return digest.hexdigest(), after.st_size
+
+
+class Changed(Exception):
+    """The source is not the file the check passed, or its copy is not those bytes."""
+
+
+def read_chunk(fd: int) -> bytes:
+    """One chunk of a file being copied: the seam the copy-integrity tests replace."""
+    return os.read(fd, CHUNK)
+
+
+def taken_folder(cfg: Config) -> Path:
+    """`taken/` in the state folder, 0700 and this user's, with no temporary file left in it
+    by a run that died mid-copy (the lock is held, so none is in use)."""
+    folder = cfg.state / TAKEN
+    with contextlib.suppress(FileExistsError):
+        os.mkdir(folder, 0o700)
+    st = os.lstat(folder)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
+        raise Failed("deliver", f"{TAKEN}/ is not a folder of this user")
+    if stat.S_IMODE(st.st_mode) != 0o700:
+        os.chmod(folder, 0o700)
+    for entry in os.scandir(folder):
+        if entry.name.startswith(".tmp."):
+            os.unlink(entry.path)
+    return folder
+
+
+def copy_name(sha: str, name: str) -> str:
+    """`<sha12>-<name>`, cut from the front of the name to fit one file name."""
+    head = f"{sha[:12]}-"
+    raw = os.fsencode(name)
+    return head + os.fsdecode(raw[-(NAME_MAX - len(head)):])
+
+
+def same_copy(path: Path, sha: str) -> bool:
+    """Whether the copy already at `path` is a regular file holding bytes with this sha256."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NOCTTY | os.O_NONBLOCK)
+    except OSError:
+        return False
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return False
+        digest = hashlib.sha256()
+        while chunk := os.read(fd, CHUNK):
+            digest.update(chunk)
+        return digest.hexdigest() == sha
+    finally:
+        os.close(fd)
+
+
+def take_copy(folder: Path, path: Path, seen: tuple, sha: str) -> Path:
+    """Copy the file the check passed into `folder` as `<sha12>-<name>`, mode 0444, hashing
+    while copying. Kept only when the source matches the check's snapshot `seen` before and
+    after, and the bytes copied hash to `sha`; else Changed. A copy already at that name is
+    never overwritten: it is used when it holds the same bytes, and fails the step if not."""
+    final = folder / copy_name(sha, path.name)
+    if os.path.lexists(final):
+        if not same_copy(final, sha):
+            raise Failed("deliver", f"a copy in {TAKEN}/ holds other bytes")
+        return final
+    src = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NOCTTY | os.O_NONBLOCK)
+    tmp = folder / f".tmp.{os.getpid()}.{sha[:12]}"
+    try:
+        before = os.fstat(src)
+        if snap(before) != seen:
+            raise Changed
+        dst = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            digest = hashlib.sha256()
+            while chunk := read_chunk(src):
+                digest.update(chunk)
+                view = memoryview(chunk)
+                while view:
+                    view = view[os.write(dst, view):]
+            if not steady(before, os.fstat(src), seen) or digest.hexdigest() != sha:
+                raise Changed
+            os.fchmod(dst, 0o444)
+            os.fsync(dst)
+        finally:
+            os.close(dst)
+        try:
+            os.link(tmp, final)
+        except FileExistsError:
+            if not same_copy(final, sha):
+                raise Failed("deliver", f"a copy in {TAKEN}/ holds other bytes") from None
+    finally:
+        os.close(src)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+    return final
+
+
+def pointer_text(cfg: Config, copy: Path, source: Path, sha: str, size: int, run: Run) -> str:
+    return (f"# exchange-pull: a file from {cfg.peer}\n\n"
+            f"- copy: {xl.escape_path(str(copy))}\n"
+            f"- sha256: {sha}\n"
+            f"- size: {size} bytes\n"
+            f"- source (provenance only): {xl.escape_path(str(source))}\n"
+            f"- run: {run.iso}\n\n"
+            f"{POINTER_LINE}\n"
+            "The paths print with the escapes of the exchange skill (SKILL.md § Check a tree).\n")
+
+
+def is_alert(cfg: Config, rel: str) -> bool:
+    name = rel.rsplit("/", 1)[-1]
+    return any(fnmatch.fnmatchcase(name, pattern) for pattern in cfg.alerts)
+
+
+def deliver(cfg: Config, take: list[str], seen: dict[str, tuple], run: Run,
+            log) -> tuple[int, Failed | None]:
+    """A checked copy and a pointer to it per file not yet pointed at with this sha256, then a
+    page per alert file not yet paged with it. Every file is hashed, and every copy made, before
+    the first pointer, so a file that changed stops them all. The count of pointers written,
+    and the first alert page that failed: its pointer stays, and the page is retried on the
+    next clean run while the file is the same."""
+    record = load_delivered(cfg)
+    done = {(d["path"], d["sha256"]) for d in record}
+    todo = []
+    current = []
+    for rel in take:  # hash every file before the first pointer, so a bad file stops them all
+        if rel not in seen:
+            raise Failed("deliver", "a file changed after the check")
+        path = cfg.tree / rel
+        try:
+            sha, size = hash_file(path, seen[rel])
+        except OSError as e:
+            raise Failed("deliver", f"cannot read a file ({errname(e)})") from None
+        current.append((rel, path, sha))
+        if (str(path), sha) not in done:
+            todo.append((rel, path, sha, size, is_alert(cfg, rel)))
+    copies = []
+    if todo:
+        try:
+            folder = taken_folder(cfg)
+            for rel, path, sha, size, alert in todo:
+                copies.append((path, take_copy(folder, path, seen[rel], sha), sha, size, alert))
+        except Changed:
+            raise Failed("deliver", "a file changed while it was copied") from None
+        except OSError as e:
+            raise Failed("deliver", f"copy {errname(e)}") from None
+    written = 0
+    for path, copy, sha, size, alert in copies:
+        stem = f"{run.prefix}-from-exchange-pull-{cfg.peer}-{sha[:12]}"
+        try:
+            name = write_new(cfg.inbox, stem, pointer_text(cfg, copy, path, sha, size, run))
+        except OSError as e:
+            raise Failed("deliver", f"pointer write {errname(e)}", delivered=written) from None
+        written += 1
+        record.append({"path": str(path), "sha256": sha, "copy": str(copy), "pointer": name,
+                       **({"alert_paged": False} if alert else {})})
+        save_delivered(cfg, record, written)
+        log.write(f"{PROG}: deliver: {name}\n")
+    entries = {(d["path"], d["sha256"]): d for d in record}
+    failed = None
+    for rel, path, sha in current:
+        entry = entries.get((str(path), sha))
+        if entry is None or entry.get("alert_paged", True) or not is_alert(cfg, rel):
+            continue
+        # The name and the copy's path only: the check passed the name, and nothing here
+        # reads the content.
+        line = (f"exchange alert from {cfg.peer}: {xl.escape_path(path.name)} "
+                f"({xl.escape_path(entry['copy'])})")
+        log.write(f"{PROG}: alert page: start\n")
+        bad = page(cfg.page_cmd, line, log)
+        if bad:
+            failed = failed or Failed("alert-page", bad)
+            continue
+        entry["alert_paged"] = True
+        save_delivered(cfg, record, written)
+    return written, failed
+
+
+def save_delivered(cfg: Config, record: list[dict], written: int) -> None:
+    try:
+        write_json(cfg.state / DELIVERED, record)
+    except OSError as e:
+        raise Failed("deliver", f"record write {errname(e)}", delivered=written) from None
+
+
+# The heartbeat.
+
+def parse_heartbeat(data: bytes, now: float) -> tuple[str, float | None]:
+    """("good", its `at` in epoch seconds), or ("malformed", None)."""
+    def unique(pairs):
+        keys = [k for k, _ in pairs]
+        if len(set(keys)) != len(keys):
+            raise ValueError("a key twice")
+        return dict(pairs)
+
+    try:
+        obj = json.loads(data.decode("utf-8"), object_pairs_hook=unique)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return "malformed", None
+    if not (isinstance(obj, dict) and set(obj) == HB_KEYS
+            and all(isinstance(v, str) for v in obj.values())):
+        return "malformed", None
+    when = parse_iso(obj["at"])
+    if when is None or when > now + HB_FUTURE:
+        return "malformed", None
+    return "good", when
+
+
+def read_heartbeat(cfg: Config, take: list[str], seen: dict[str, tuple],
+                   run: Run) -> tuple[str, float | None, str | None]:
+    """Only on a run whose check exited 0, and only the file a `take in:` line names: a held
+    file is never read. Read once; the bytes judged are the bytes hashed. ("good", at, sha256),
+    ("missing", None, None) or ("malformed", None, sha256 or None). The bytes count only when
+    the file is the one the check passed both before and after the read (`steady`): a file
+    rewritten in place during the read is malformed, and its bytes are not judged."""
+    rel = cfg.heartbeat
+    path = cfg.tree / rel
+    if rel not in take:
+        # On exit 0 every file under to-hl/ is named, so what is there unnamed is no file.
+        return ("malformed" if os.path.lexists(path) else "missing"), None, None
+    if rel not in seen:
+        return "malformed", None, None  # not a file the check saw
+    kind, data, _ = read_small(path, HB_MAX_BYTES, seen[rel])
+    if kind != "read":
+        return kind, None, None
+    return (*parse_heartbeat(data, run.t), hashlib.sha256(data).hexdigest())
+
+
+def load_hb_state(state: Path) -> dict:
+    """The heartbeat state; empty when absent or unreadable, which reads as no heartbeat yet
+    and so pages rather than stays quiet."""
+    try:
+        st = json.loads((state / HB_STATE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return st if isinstance(st, dict) else {}
+
+
+def staleness(st: dict, now: float) -> tuple[str | None, float | None]:
+    """(cause, age of the last good heartbeat): cause None when fresh, else stale, missing or
+    malformed. No good heartbeat on record yet counts as missing."""
+    last_at = st.get("last_at")
+    age = now - last_at if isinstance(last_at, (int, float)) else None
+    if st.get("last_read") in ("missing", "malformed"):
+        return st["last_read"], age
+    if age is None:
+        return "missing", None
+    if age > STALE_AFTER:
+        return "stale", age
+    return None, age
+
+
+def heartbeat_notice(cfg: Config, run: Run, log, suffix: str, line: str,
+                     text: str) -> Failed | None:
+    """The inbox file, then the page; a Failed for the first that goes wrong, else None."""
+    log.write(f"{PROG}: page: {suffix}\n")
+    bad = send_notice(cfg.inbox, f"{run.prefix}-from-exchange-pull-{cfg.peer}-{suffix}", text,
+                      cfg.page_cmd, line, log)
+    return Failed("page", bad) if bad else None
+
+
+def heartbeat_step(cfg: Config, read: tuple[str, float | None, str | None] | None, run: Run,
+                   log) -> Failed | None:
+    """Record what this run read (None: nothing was read), judge the heartbeat, and page within
+    the budget: once per stale episode, again when the cause changes, a reminder every 6 h,
+    and a cleared line after. A notice that fails stays owed to the next run."""
+    st = load_hb_state(cfg.state)
+    if read is not None:
+        st["last_read"], st["last_read_at"], st["last_sha256"] = read[0], run.t, read[2]
+        if read[0] == "good":
+            st["last_at"] = read[1]
+    cause, age = staleness(st, run.t)
+    ep = st.get("episode") if isinstance(st.get("episode"), dict) else None
+    last = (datetime.fromtimestamp(st["last_at"], timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            if isinstance(st.get("last_at"), (int, float)) else None)
+    failure = None
+    if cause is not None:
+        kind = notice_due(ep, cause, run.t)
+        if kind is not None:
+            line = (f"exchange-pull: the heartbeat from {cfg.peer} is {cause}; "
+                    f"last good one: {age_text(age)}")
+            text = (f"# exchange-pull: the heartbeat from {cfg.peer} is {cause}\n\n"
+                    f"- cause: {cause}\n"
+                    f"- last good heartbeat: {last or 'none on record'}"
+                    + (f" ({age_text(age)})" if last else "") + "\n"
+                    f"- heartbeat file: {xl.escape_path(cfg.heartbeat)}\n"
+                    f"- run: {run.iso}\n- page: {kind}\n\n"
+                    f"Stale: older than {STALE_AFTER // 60} min. Missing: not in a clean pull. "
+                    "Malformed: not a JSON object of exactly the string keys source, at "
+                    "(ISO 8601 with a zone) and host, at most "
+                    f"{HB_MAX_BYTES} bytes.\n")
+            failure = heartbeat_notice(cfg, run, log, "heartbeat", line, text)
+            if failure is None:
+                st["episode"] = {"cause": cause, "since": ep["since"] if ep else run.t,
+                                 "last_page": run.t}
+    elif ep is not None:
+        line = (f"exchange-pull: the heartbeat from {cfg.peer} is fresh again (cleared); "
+                f"last good one: {age_text(age)}")
+        text = (f"# exchange-pull: the heartbeat from {cfg.peer} is fresh again\n\n"
+                f"- last good heartbeat: {last} ({age_text(age)})\n"
+                f"- cleared by the run at: {run.iso}\n")
+        failure = heartbeat_notice(cfg, run, log, "heartbeat-cleared", line, text)
+        if failure is None:
+            st["episode"] = None
+    st.setdefault("episode", None)
+    try:
+        write_json(cfg.state / HB_STATE, st)
+    except OSError as e:
+        failure = failure or Failed("page", f"heartbeat state write {errname(e)}")
+    return failure
+
+
+# Alarms.
+
+def alarm_text(peer: str, f: Failed, run: Run, since: str, kind: str, log: Path | None,
+               notes: tuple[Failed, ...] = ()) -> str:
+    lines = [f"# exchange-pull: the run for {peer} failed", "",
+             f"- step: {f.step}", f"- result: {f.result}"]
+    lines += [f"- also failed: {note.step}: {note.result}" for note in notes]
+    if f.defects is not None:
+        lines.append(f"- defect lines: {f.defects}")
+    if f.delivered is not None:
+        lines.append(f"- pointers written before the failure: {f.delivered}")
+    lines += [f"- run: {run.iso}", f"- failing since: {since}", f"- alarm: {kind}"]
+    if log is not None:
+        lines.append(f"- log: {log}")
+    lines += ["", "This alarm copies no tool output; the log holds it. "
+              + ("Nothing more was delivered." if f.step == "deliver"
+                 else "Nothing from this run was delivered."), ""]
+    return "\n".join(lines)
+
+
+def load_episode(state: Path) -> dict | None:
+    try:
+        ep = json.loads((state / EPISODE).read_text(encoding="utf-8"))
+        if (isinstance(ep, dict) and isinstance(ep.get("key"), list)
+                and isinstance(ep.get("since"), str)
+                and isinstance(ep.get("last_alarm"), (int, float))):
+            return ep
+    except (OSError, ValueError):
+        pass
+    return None  # no episode, or an unreadable one: alarm rather than stay quiet
+
+
+def owe_alarm(state: Path, peer: str, f: Failed, run: Run, inbox: Path,
+              notes: tuple[Failed, ...] = ()) -> int:
+    """Alarm within the budget; 1, or 3 when the alarm could not be written."""
+    ep = load_episode(state)
+    key = [f.step, f.result]
+    if ep is None:
+        kind, since = "the first of this failure", run.iso
+    else:
+        since = ep["since"]
+        if ep["key"] != key:
+            kind = "the failure changed"
+        elif run.t - ep["last_alarm"] >= REMIND:
+            kind = "a reminder; one every 6 h while the failure lasts"
+        else:
+            kind = None
+    if kind is not None:
+        try:
+            write_new(inbox, f"{run.prefix}-from-exchange-pull-{peer}-alarm",
+                      alarm_text(peer, f, run, since, kind, state / LOG, notes))
+        except OSError as e:
+            print(f"{PROG}: {peer}: {f.step} failed ({f.result}) and the alarm could not be "
+                  f"written: {errname(e)}", file=sys.stderr)
+            return 3
+        ep = {"key": key, "since": since, "last_alarm": run.t}
+    try:
+        write_json(state / EPISODE, ep)
+    except OSError as e:
+        print(f"{PROG}: {peer}: the alarm state could not be written: {errname(e)}",
+              file=sys.stderr)
+    print(f"{PROG}: {peer}: {f.step} failed: {f.result}; "
+          + ("alarm written" if kind else "alarm already written for this failure"),
+          file=sys.stderr)
+    return 1
+
+
+def clear_episode(cfg: Config, run: Run) -> int:
+    """After a clean run: the cleared notice when an episode was open; 0, or 3 on a write
+    error, which keeps the episode so the notice is owed to the next run."""
+    if not (cfg.state / EPISODE).exists():
+        return 0
+    ep = load_episode(cfg.state)
+    since = ep["since"] if ep else "unknown"
+    text = (f"# exchange-pull: the run for {cfg.peer} is clean again\n\n"
+            f"- failing since: {since}\n- cleared by the run at: {run.iso}\n")
+    try:
+        write_new(cfg.inbox, f"{run.prefix}-from-exchange-pull-{cfg.peer}-alarm-cleared", text)
+        (cfg.state / EPISODE).unlink()
+    except OSError as e:
+        print(f"{PROG}: {cfg.peer}: the cleared notice could not be written: {errname(e)}",
+              file=sys.stderr)
+        return 3
+    return 0
+
+
+def refuse(env: dict[str, str], reason: str, run: Run, have_lock: bool = False) -> int:
+    """A bad setting: exit 2, with an alarm when the inbox is usable (3 when it cannot be
+    written). With a usable state folder the budget is the usual one, taken under the lock
+    (`have_lock` when the caller holds it); without one, no alarm is written while an earlier
+    one from the last 6 h is in the inbox."""
+    print(f"{PROG}: refused to start: {reason}", file=sys.stderr)
+    inbox = usable(INBOX, env)
+    if inbox is None:
+        return 2
+    try:
+        peer = peer_name(env)
+    except Refused:
+        peer = "unknown"
+    f = Failed("config", reason)
+    state = usable(STATE, env)
+    if state is not None:
+        if have_lock:
+            return 3 if owe_alarm(state, peer, f, run, inbox) == 3 else 2
+        try:
+            fd = take_lock(state / LOCK)
+        except OSError:
+            fd = None  # the lock cannot open: fall back to the inbox, as with no state folder
+        else:
+            if fd is None:
+                return 2  # the run that holds the lock alarms on its own
+            try:
+                return 3 if owe_alarm(state, peer, f, run, inbox) == 3 else 2
+            finally:
+                os.close(fd)
+    prefix = f"-from-exchange-pull-{peer}-alarm"
+    if notice_within(inbox, prefix, run.t):
+        return 2
+    try:
+        write_new(inbox, f"{run.prefix}{prefix}",
+                  alarm_text(peer, f, run, run.iso, "the first of this failure; no usable "
+                             "state folder, so one every 6 h while it lasts", None))
+    except OSError as e:
+        print(f"{PROG}: the alarm could not be written: {errname(e)}", file=sys.stderr)
+        return 3
+    return 2
+
+
+def open_log(state: Path):
+    path = state / LOG
+    with contextlib.suppress(OSError):
+        if path.stat().st_size > LOG_MAX:
+            os.replace(path, state / f"{LOG}.1")
+    return open(path, "a", encoding="utf-8")
+
+
+def run_once(cfg: Config, run: Run) -> tuple[int, str | None]:
+    """One run under the lock: its exit code, and the step that failed (None when none did)."""
+    try:
+        log = open_log(cfg.state)
+    except OSError as e:
+        return owe_alarm(cfg.state, cfg.peer, Failed("log", errname(e)), run, cfg.inbox), "log"
+    failure = page_failure = alert_failure = None
+    read = None
+    with log:
+        log.write(f"{PROG}: run {run.iso}\n")
+        try:
+            pull(cfg, log)
+            log.write(f"{PROG}: stamp: {write_stamp(cfg)}\n")
+            seen = inbound_files(cfg)  # before the check: what it passes must still be this
+            take = check(cfg, log)
+            if cfg.heartbeat is not None:
+                read = read_heartbeat(cfg, take, seen, run)
+                take = [rel for rel in take if rel != cfg.heartbeat]  # read here, not pointed at
+            written, alert_failure = deliver(cfg, take, seen, run, log)
+            if alert_failure is not None:
+                log.write(f"{PROG}: failed at {alert_failure.step}: {alert_failure.result}\n")
+        except Failed as f:
+            failure = f
+            log.write(f"{PROG}: failed at {f.step}: {f.result}\n")
+        if cfg.heartbeat is not None:  # after the pull step, whatever its result
+            page_failure = heartbeat_step(cfg, read, run, log)
+            if page_failure is not None:
+                log.write(f"{PROG}: failed at {page_failure.step}: {page_failure.result}\n")
+        if failure is None and page_failure is None and alert_failure is None:
+            log.write(f"{PROG}: clean; {written} pointer(s)\n")
+    failures = [f for f in (failure, alert_failure, page_failure) if f is not None]
+    if failures:
+        first, *rest = failures
+        return owe_alarm(cfg.state, cfg.peer, first, run, cfg.inbox, tuple(rest)), first.step
+    print(f"{PROG}: {cfg.peer}: clean; {written} pointer(s) written")
+    rc = clear_episode(cfg, run)
+    return rc, (None if rc == 0 else "alarm-cleared")
+
+
+def write_status(state: Path, rc: int, step: str | None) -> int:
+    """`last-run.json`, for the relay watch: the run's end time, whether every step passed, the
+    step that failed, and the exit code. A status that cannot be written fails the run, so the
+    unit shows it; the watch then sees the status age."""
+    status = {"at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "ok": rc == 0 and step is None, "step": step, "exit": rc}
+    try:
+        write_json(state / STATUS, status)
+    except OSError as e:
+        print(f"{PROG}: the run status could not be written: {errname(e)}", file=sys.stderr)
+        return rc or 1
+    return rc
+
+
+def main() -> int:
+    env = dict(os.environ)
+    run = Run(time.time())
+    try:
+        cfg = read_config(env)
+    except Refused as e:
+        return refuse(env, str(e), run)
+    try:
+        fd = take_lock(cfg.state / LOCK)
+    except OSError as e:
+        return owe_alarm(cfg.state, cfg.peer, Failed("lock", errname(e)), run, cfg.inbox)
+    if fd is None:
+        print(f"{PROG}: {cfg.peer}: another run holds the lock; nothing done", file=sys.stderr)
+        return 0
+    try:
+        try:  # again under the lock: a setting checked before it may have changed since
+            cfg = read_config(env)
+        except Refused as e:
+            return write_status(cfg.state, refuse(env, str(e), run, have_lock=True), "config")
+        return write_status(cfg.state, *run_once(cfg, run))
+    finally:
+        os.close(fd)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
