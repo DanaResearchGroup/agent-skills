@@ -156,11 +156,14 @@ def load_key_file(path: str) -> "str | None":
         refuse(f"key file {path} is not a regular file; refusing it")
     if st.st_uid != os.getuid():
         refuse(f"key file {path} is not owned by uid {os.getuid()}; refusing it")
+    # Any group or other bit refuses the file: the three checks cover mode & 0o077.
     mode = stat.S_IMODE(st.st_mode)
     if mode & 0o044:
         refuse(f"key file {path} has mode {mode:03o}, readable by group or others; chmod 600 it")
     if mode & 0o022:
         refuse(f"key file {path} has mode {mode:03o}, writable by group or others; chmod 600 it")
+    if mode & 0o011:
+        refuse(f"key file {path} has mode {mode:03o}, executable by group or others; chmod 600 it")
     try:
         fh = os.fdopen(fd, "rb")
     except OSError as exc:

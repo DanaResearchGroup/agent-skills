@@ -126,6 +126,24 @@ assert_eq "mode 640 is refused too" "$RC" 1
 assert_not_contains "no key value on stdout or stderr" "$ALL_OUT" "$FAKE"
 sandbox_rm
 
+echo "== a key file with a group or other execute bit is refused =="
+# Any group or other permission bit refuses the file (mode & 0o077), so the
+# execute bits alone must refuse it too: 0601 and 0610 carry no read or write bit.
+setup_key
+for m in 601 610; do
+  : > "$SB/sdk.log"
+  keyfile "$SB/home/.config/anthropic/env" "$m" "export ANTHROPIC_API_KEY=$FAKE"
+  compose
+  assert_eq "mode $m: exit 1" "$RC" 1
+  assert_contains "mode $m: the refusal names the file, the mode and the fix" "$ERR" \
+    "key file $SB/home/.config/anthropic/env has mode $m, executable by group or others; chmod 600 it"
+  assert_not_contains "mode $m: without a traceback" "$ERR" "Traceback"
+  assert_eq "mode $m: one line on stderr" "$(printf '%s\n' "$ERR" | wc -l)" 1
+  assert_eq "mode $m: no client was built" "$(sdk_log)" ""
+done
+assert_not_contains "no key value on stdout or stderr" "$ALL_OUT" "$FAKE"
+sandbox_rm
+
 echo "== a key file the user does not own is refused =="
 # The owner check runs on the open descriptor before any byte is read. The
 # fixture is a file another uid owns: as root, a sandbox file chowned away;
