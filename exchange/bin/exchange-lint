@@ -92,8 +92,8 @@ ARCHIVE_MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 # sha256sum escapes a name that holds a backslash, a newline or a carriage return: the line
 # starts with '\' and the name carries '\\', '\n' or '\r'.
 MANIFEST_LINE_RE = re.compile(r"^(\\?)([0-9a-fA-F]{64}) [ *](.+)$")
-# Rule 9: a printed path uses the same escapes (xl.escape_path), so a name with a newline stays on
-# one line.
+# Rule 9: a printed path uses the same escapes (xl.escape_path), plus `\uXXXX` for every other line
+# end `str.splitlines` knows, so a name with any line break stays on one line.
 
 # Rule 7: common secret shapes. Values are masked wherever they appear in a printed path.
 SECRET_VALUE_RES = [re.compile(p) for p in (
@@ -143,14 +143,24 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     return ap.parse_args(argv)
 
 
+def lines_of(text: str) -> list[str]:
+    """`text` split on `\n` only, one trailing `\r` dropped per line (CRLF files stay readable).
+
+    Not `str.splitlines`, which also splits on U+2028, NEL and other Unicode line ends: a name or
+    a term that holds one stays one line.
+    """
+    return [line[:-1] if line.endswith("\r") else line for line in text.split("\n")]
+
+
 def read_terms(path: Path) -> list[re.Pattern]:
     """Each line a term: literal (whole word, any case) or `re:<regex>` (any case)."""
     try:
-        text = path.expanduser().read_text()
+        with open(path.expanduser(), newline="") as fh:  # no newline translation
+            text = fh.read()
     except OSError as e:
         raise xl.CannotRun(f"cannot read the terms file {path}: {e.strerror}") from None
     out = []
-    for n, raw in enumerate(text.splitlines(), 1):
+    for n, raw in enumerate(lines_of(text), 1):
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
@@ -722,15 +732,16 @@ class Lint:
         item = self.root / rel
         where = f"{rel}/{xl.MANIFEST}"
         listed: dict[str, str] = {}
-        text = (item / xl.MANIFEST).read_text(errors="replace")
-        for n, line in enumerate(text.splitlines(), 1):
+        with open(item / xl.MANIFEST, errors="replace", newline="") as fh:
+            text = fh.read()
+        for n, line in enumerate(lines_of(text), 1):
             if not line.strip():
                 continue
             m = MANIFEST_LINE_RE.match(line)
             if not m:
                 self.add(5, where, f"line {n} is not '<sha256>  <path>'")
                 continue
-            name = xl.unescape_path(m[3]) if m[1] else m[3]
+            name = xl.unescape_path(m[3], xl.SHA256SUM_ESCAPES) if m[1] else m[3]
             if name is None:
                 self.add(5, where, f"line {n} has an escape other than \\\\, \\n or \\r")
                 continue

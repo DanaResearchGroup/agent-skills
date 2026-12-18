@@ -43,7 +43,8 @@ PUSH_GUARD = Path(__file__).resolve().parents[2] / "push-guard/bin/pre-push"
 TAKE_IN = "take in: "
 # `rule N: <path>: <what>`, one per `\n`. No message holds `: `, so the path runs to the last one;
 # were a message to hold one, the path would name nothing and reject a folder above (more, not
-# less). The lint escapes only `\\`, `\n` and `\r`, so a path may hold any other line break.
+# less). The lint escapes every line end `str.splitlines` knows (xl.escape_path); the split is
+# still on `\n` only, so a raw one in a path never ends a line.
 RULE_RE = re.compile(r"rule ([1-9]): ")
 # The lint writes UTF-8 whatever the locale. A name that is not UTF-8 makes it fail, so the pull
 # is refused, as before.

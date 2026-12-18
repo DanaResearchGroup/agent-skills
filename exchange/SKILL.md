@@ -47,6 +47,20 @@ Exit 0 written, 2 could not run.
   secret value prints with that part as `[withheld]`.
 - `--terms FILE`: one term per line, matched as a whole word in any case; a line `re:<regex>` is
   a regex. `#` starts a comment.
+- The terms file and each `MANIFEST.sha256` split into lines on `\n` only, and a `\r` before it
+  is dropped, so a CRLF file reads the same. Any other line break (U+2028, for example) stays
+  part of its line: of the term, or of the name a manifest line lists.
+- A manifest line takes the escapes `sha256sum` writes and no other: `\\`, `\n` and `\r`, after
+  a leading `\` on the line.
+- A printed path escapes each character Python's `str.splitlines` ends a line at, so it stays on
+  one line for any reader. Every escape not in this table is refused when read back.
+
+  | Character | Prints as |
+  |---|---|
+  | `\` | `\\` |
+  | newline (U+000A) | `\n` |
+  | carriage return (U+000D) | `\r` |
+  | U+000B, U+000C, U+001C, U+001D, U+001E, U+0085, U+2028, U+2029 | `\u000b`, `\u000c`, `\u001c`, `\u001d`, `\u001e`, `\u0085`, `\u2028`, `\u2029` (always four lowercase hex digits) |
 - `--max-item-bytes N` sets the rule 6 limit (default 1 GB, 10^9 bytes). A data item counts as
   the sum of its files.
 - `--side` picks which direction is inbound: `to-hl/` on HL, `to-<peer>/` on the peer.
@@ -135,8 +149,9 @@ The peer is the folder name unless `--peer` names it. The term source is
 (`~/.claude/skills/push-guard/bin/pre-push`), unless `--terms FILE` or
 `--terms-via-push-guard PRE_PUSH` names another. `--planes` and `--push-guard-timeout` pass to
 the lint. It prints the lint's lines unchanged, then one `take in: <path>` line for each file
-under `to-hl/` that may be taken in, with the lint's escapes. Take in only the files those lines
-name, whatever the exit:
+under `to-hl/` that may be taken in, with the lint's escapes (§ Check a tree). Decode each path
+before using it; a path whose escape does not decode names nothing. Take in only the files those
+lines name, whatever the exit:
 
 | Exit | What the hub does |
 |---|---|
@@ -149,7 +164,8 @@ or more defect lines, each line parsed, and nothing on stderr. Any other exit, a
 that is not a defect line, output that does not end in a newline, text on stderr, or a tree
 that changed while the lint ran refuses the whole pull with exit 2. So a lint that crashes after
 printing some lines lets nothing in. The lint's output is read as UTF-8 and split into lines on
-`\n` only, so a name that holds another line break (U+2028, for example) stays in one line.
+`\n` only, so a raw line break of another kind (U+2028, for example) in a path stays in its
+line, though the lint escapes them.
 
 A defect line rejects the path it names and everything below it, at any depth, compared without
 case or trailing slashes. So a term in a data item's folder name holds back every file in the

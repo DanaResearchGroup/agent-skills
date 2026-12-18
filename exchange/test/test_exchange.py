@@ -76,10 +76,24 @@ def lint_module():
 
 
 XL = lint_module()
+XLIB = XL.xl  # exchangelib, as the lint imported it
 
 DEFECT_LINE = re.compile(r"^rule [1-8]: \S.*: \S.*$")
 DEFERRED = "rule 7: term check deferred to the hub (--terms-on-hub); secret checks ran"
 TAKE_IN = "take in: "  # exchange-pull-check: one line per file the hub may take in
+# Every character `str.splitlines` ends a line at, besides `\n` and `\r`.
+LINE_ENDS_BEYOND_CR_LF = ("\u2028", "\u2029", "\x85", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e")
+
+
+def taken_paths(stdout: str, split=str.splitlines) -> list[str]:
+    """The paths the `take in:` lines name, each decoded as the hub decodes it."""
+    out = []
+    for line in split(stdout):
+        if line.startswith(TAKE_IN):
+            path = XLIB.unescape_path(line[len(TAKE_IN):])
+            assert path is not None, f"a take in: line does not decode: {line!r}"
+            out.append(path)
+    return out
 
 
 def listing(root: Path) -> list[str]:
@@ -464,6 +478,38 @@ class TestRule5Manifest(Base):
                 self.assertTrue(any("escape" in line for line in r.stdout.splitlines()),
                                 r.stdout)
 
+    # I-1120: a manifest splits into lines on `\n` only, so a name with another line end stays
+    # whole. The real sha256sum escapes only `\\`, `\n` and `\r`; it writes these raw.
+
+    def test_manifest_name_holding_a_unicode_line_end_matches_its_file(self):
+        item = self.tree / "to-hl/data/beta/2026.11.25 b Results"
+        for brk in LINE_ENDS_BEYOND_CR_LF:
+            with self.subTest(brk=repr(brk)):
+                f = self.write(f"to-hl/data/beta/2026.11.25 b Results/par{brk}sep.csv", "a,b\n")
+                manifest(item)
+                os.utime(item / "MANIFEST.sha256", (OLD, OLD))
+                try:
+                    r = self.lint()
+                    self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
+                finally:
+                    f.unlink()
+
+    def test_crlf_manifest_stays_accepted(self):
+        m = self.tree / "to-hl/data/beta/2026.11.25 b Results/MANIFEST.sha256"
+        m.write_bytes(m.read_bytes().replace(b"\n", b"\r\n"))
+        os.utime(m, (OLD, OLD))
+        r = self.lint()
+        self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
+
+    def test_manifest_keeps_to_the_escapes_sha256sum_writes(self):
+        # `\u2028` is a printed path's escape, not sha256sum's: in a manifest it is refused.
+        m = self.tree / "to-hl/data/beta/2026.11.25 b Results/MANIFEST.sha256"
+        m.write_text(m.read_text() + "\\" + "0" * 64 + "  par\\u2028sep.csv\n")
+        os.utime(m, (OLD, OLD))
+        r = self.lint()
+        self.assertRule(r, 5, "to-hl/data/beta/2026.11.25 b Results/MANIFEST.sha256")
+        self.assertTrue(any("escape" in line for line in r.stdout.splitlines()), r.stdout)
+
     def test_name_starting_with_two_dots_stays_inside(self):
         item = self.tree / "to-hl/data/beta/2026.11.25 b Results"
         self.write("to-hl/data/beta/2026.11.25 b Results/..backup.csv", "a,b\n")
@@ -559,6 +605,24 @@ class TestRule7Terms(Base):
             os.utime(p, (OLD, OLD))
         self.assertRule(self.lint(), 7, "to-lmf/data/alpha/2026.11.25 a Input Set/inputs.csv")
 
+    # I-1120: the terms file splits into lines on `\n` only. Made-up terms.
+
+    def test_term_holding_a_unicode_line_end_is_one_term(self):
+        self.terms.write_text("zap\u2028zing\n")
+        terms = XL.read_terms(self.terms)
+        self.assertEqual(len(terms), 1)
+        self.assertTrue(terms[0].search("a zap\u2028zing b"))
+        self.assertFalse(terms[0].search("a zap b"))
+        self.write("to-hl/gates/alpha/2026.11.25 b Other Question.md", "only zap here\n")
+        r = self.lint()
+        self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
+
+    def test_crlf_terms_file_stays_accepted(self):
+        self.terms.write_bytes(TERMS.replace("\n", "\r\n").encode())
+        self.assertEqual(len(XL.read_terms(self.terms)), 3)
+        self.write("to-hl/gates/alpha/2026.11.25 b Other Question.md", "see zorblax\n")
+        self.assertRule(self.lint(), 7, "to-hl/gates/alpha/2026.11.25 b Other Question.md")
+
     def test_archive_is_scanned(self):
         self.write("archive/2026-10/old.txt", "zorblax\n")
         self.assertRule(self.lint(), 7, "archive/2026-10/old.txt")
@@ -647,6 +711,15 @@ class TestRule9Output(Base):
         self.assertOddNameLines("back\\slash\\n.csv",
                                 [f"rule 5: {self.ITEM}/back\\\\slash\\\\n.csv: "
                                  "not in the manifest"])
+
+    def test_unicode_line_end_in_a_name_prints_one_line(self):
+        # I-1120: each line end `str.splitlines` knows prints as its `\\uXXXX` escape.
+        for brk in LINE_ENDS_BEYOND_CR_LF:
+            with self.subTest(brk=repr(brk)):
+                self.assertOddNameLines(f"par{brk}sep.csv",
+                                        [f"rule 5: {self.ITEM}/par\\u{ord(brk):04x}sep.csv: "
+                                         "not in the manifest"])
+                shutil.rmtree(self.tree)
 
     def test_listed_term_after_a_newline_is_masked_before_the_escape(self):
         # Escaped first, `\nzorblax` puts a letter before the term and the whole-word match
@@ -1374,12 +1447,24 @@ class TestPullCheck(Base):
 
     @staticmethod
     def taken(r) -> list[str]:
-        return [line[len(TAKE_IN):] for line in r.stdout.splitlines() if line.startswith(TAKE_IN)]
+        return taken_paths(r.stdout)
 
     def test_clean_pull_passes_and_takes_in_every_file(self):
         r = self.pull_check("--terms", str(self.terms))
         self.assertEqual((r.returncode, r.stderr), (0, ""))
         self.assertEqual(r.stdout, "".join(f"{TAKE_IN}{p}\n" for p in self.CLEAN_TO_HL))
+
+    def test_unicode_line_end_in_a_listed_name_is_taken_in_whole(self):
+        # I-1120, end to end: the manifest lists it on one line; its `take in:` line decodes to it.
+        item = "to-hl/data/beta/2026.11.25 b Results"
+        name = f"{item}/par\u2028sep.csv"
+        self.write(name, "a,b\n")
+        manifest(self.tree / item)
+        os.utime(self.tree / item / "MANIFEST.sha256", (OLD, OLD))
+        r = self.pull_check("--terms", str(self.terms))
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertEqual(self.taken(r), sorted([*self.CLEAN_TO_HL, name]))
+        self.assertIn(f"{TAKE_IN}{item}/par\\u2028sep.csv\n", r.stdout)
 
     def test_term_in_an_item_folder_name_holds_back_every_file_in_it(self):
         # The lint names the folder only; its files have clean names of their own.
@@ -1511,7 +1596,7 @@ class TestPullCheckIntake(Base):
 
     @staticmethod
     def taken(r) -> list[str]:
-        return [line[len(TAKE_IN):] for line in r.stdout.splitlines() if line.startswith(TAKE_IN)]
+        return taken_paths(r.stdout)
 
     def assertRefused(self, r):
         self.assertEqual(self.taken(r), [], r.stdout)
@@ -1603,7 +1688,26 @@ class TestPullCheckIntake(Base):
         self.write("to-hl/back\\slash.txt")
         r = self.check("rule 4: to-hl/new\\nline.txt: bad name\n", code=1)
         self.assertEqual(self.taken(r), ["to-hl/a/b/c.txt", "to-hl/a/d.txt",
-                                         "to-hl/back\\\\slash.txt", "to-hl/e.txt"])
+                                         "to-hl/back\\slash.txt", "to-hl/e.txt"])
+        self.assertIn(f"{TAKE_IN}to-hl/back\\\\slash.txt\n", r.stdout)
+
+    def test_unicode_line_end_in_a_name_gives_one_whole_take_in_line(self):
+        # I-1120: the line is escaped, so a reader that splits on every line end sees it whole.
+        for brk in LINE_ENDS_BEYOND_CR_LF:
+            with self.subTest(brk=repr(brk)):
+                name = f"to-hl/par{brk}sep.txt"
+                f = self.write(name)
+                try:
+                    r = self.check()
+                    self.assertEqual((r.returncode, r.stderr), (0, ""))
+                    lines = r.stdout.splitlines()
+                    self.assertEqual(lines, r.stdout.split("\n")[:-1])
+                    self.assertTrue(all(line.startswith(TAKE_IN) for line in lines), lines)
+                    decoded = [XLIB.unescape_path(line[len(TAKE_IN):]) for line in lines]
+                    self.assertEqual(decoded.count(name), 1, lines)
+                    self.assertEqual(sorted(decoded), sorted([*self.FILES, name]))
+                finally:
+                    f.unlink()
 
     def test_link_is_never_taken_in(self):
         (self.tree / "to-hl/link.txt").symlink_to(self.tree / "to-hl/e.txt")
@@ -1689,7 +1793,7 @@ class TestPullCheckIntake(Base):
     @staticmethod
     def taken_exact(r) -> list[str]:
         """`take in:` lines split on `\\n` only, so a name with U+2028 stays whole."""
-        return [line[len(TAKE_IN):] for line in r.stdout.split("\n") if line.startswith(TAKE_IN)]
+        return taken_paths(r.stdout, split=lambda text: text.split("\n"))
 
     def test_hebrew_folder_name_is_rejected_exactly(self):
         self.write("to-hl/תיקייה/f.txt")
@@ -1712,9 +1816,9 @@ class TestPullCheckIntake(Base):
         self.assertEqual(self.taken(r), sorted([*self.FILES, "to-hl/a: b/g.txt"]))
 
     def test_unicode_line_break_in_a_name_does_not_split_its_defect_line(self):
-        # The lint escapes only `\\`, `\n` and `\r`. Split on any Unicode line break, the line
-        # below reads as two defects, on `to-hl/k` and on `AGENTS.md`, and the file it names
-        # gets in.
+        # A lint line that holds a raw Unicode line break (the lint escapes them; this fake does
+        # not). Split on any line break, the line below reads as two defects, on `to-hl/k` and
+        # on `AGENTS.md`, and the file it names gets in.
         for brk in ("\u2028", "\x85", "\x1c"):
             with self.subTest(brk=repr(brk)):
                 bad = f"to-hl/k: v{brk}rule 4: AGENTS.md"
@@ -1775,6 +1879,40 @@ class TestPullCheckIntake(Base):
                                      r.stderr)
                 finally:
                     (self.tree / decoy).unlink()
+
+
+class TestEscapes(unittest.TestCase):
+    """I-1120: a printed path escapes every line end `str.splitlines` knows, and decodes back."""
+
+    def test_the_line_ends_are_every_one_splitlines_knows(self):
+        found = {c for c in map(chr, range(0x110000)) if len(f"a{c}b".splitlines()) == 2}
+        self.assertEqual(found, {"\n", "\r", *LINE_ENDS_BEYOND_CR_LF})
+
+    def test_each_line_end_escapes_to_one_line_and_decodes_back(self):
+        for c in ("\n", "\r", *LINE_ENDS_BEYOND_CR_LF):
+            with self.subTest(c=repr(c)):
+                name = f"to-hl/par{c}sep.txt"
+                printed = XLIB.escape_path(name)
+                self.assertEqual(printed.splitlines(), [printed])
+                self.assertEqual(XLIB.unescape_path(printed), name)
+
+    def test_escapes_are_distinct_and_fixed_form(self):
+        forms = [XLIB.escape_path(c) for c in ("\\", "\n", "\r", *LINE_ENDS_BEYOND_CR_LF)]
+        self.assertEqual(len(set(forms)), len(forms))
+        for form in forms:
+            self.assertRegex(form, r"^\\(?:\\|n|r|u[0-9a-f]{4})$")
+
+    def test_escape_text_in_a_name_round_trips(self):
+        # A name that spells an escape: its backslash doubles, so it cannot read as the escape.
+        for name in ("a\\u2028b", "a\\nb", "a\\\u2028b", "end\\", "\\u000b\x0b"):
+            with self.subTest(name=name):
+                self.assertEqual(XLIB.unescape_path(XLIB.escape_path(name)), name)
+
+    def test_unknown_escape_and_lone_backslash_are_refused(self):
+        for bad in ("a\\tb", "trailing\\", "\\u2027", "\\u000B", "\\u202", "\\u20x8",
+                    "\\U00002028", "\\x85", "\\u"):
+            with self.subTest(bad=bad):
+                self.assertIsNone(XLIB.unescape_path(bad))
 
 
 if __name__ == "__main__":
