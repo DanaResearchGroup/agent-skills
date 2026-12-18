@@ -137,11 +137,21 @@ stands for its regular files, walked in sorted order.
   | gzip, bzip2, xz, zstd stream | the stream decompressed (each concatenated stream) | `<layer>.1` |
   | tar (`ustar` magic) | each member's name, link name, owner, group and pax headers, one per line; each member's contents | `<layer>.0`, `<layer>.<member>` |
   | zip | the archive comment, each member's name, comment and extra field; each member's contents | `<layer>.0`, `<layer>.<member>` |
-  | SQLite file | every TEXT and BLOB value of every table (and `sqlite_master`), one per line, read through sqlite3 opened read-only (`mode=ro&immutable=1`); a value that is itself a layer is opened too | `<layer>.1`, `<layer>.1.<value>` |
+  | SQLite file | its dump text, from Python's `Connection.iterdump()` on a read-only, immutable open (`mode=ro&immutable=1`); every BLOB value, one per line, since the dump writes a BLOB as hex; a BLOB that is itself a layer is opened too | `<layer>.1`, `<layer>.2`, `<layer>.2.<blob>` |
 
   A file `x.tar.gz` thus has `0` (its raw bytes), `0.1` (the tar), `0.1.0` (the member names)
-  and `0.1.<k>` (member k). Members count from 1 in archive order. A SQLite file's values catch
-  a term that overflow pages split across pages the raw bytes keep apart.
+  and `0.1.<k>` (member k). Members count from 1 in archive order. A SQLite file's dump catches
+  a term that overflow pages split across pages the raw bytes keep apart. The dump comes from
+  `iterdump()`, not the `sqlite3` shell: it needs no binary that HL has only in a conda
+  environment, it reads the same open file, and it keeps a TEXT value's newlines as they are
+  (`quote()`), so its lines are the value's lines, as pre-push would see them.
+- **Members.** Each tar or zip member must be text (valid UTF-8 with no NUL byte; empty counts)
+  or a SQLite file (by magic), judged by what it decompresses to through gzip, bzip2, xz and
+  zstd. Any other member (an image, a binary, an archive) still gets screened, but the file
+  refuses (exit 2), with one stderr line per such member: `exchange-screen: refused: <path>:
+  layer <layer>: a member that is neither text nor SQLite (member <k>, <size> bytes, name
+  <name>)`. The size is the member's size in the archive. The name prints only when its own
+  lines in the listing (`<layer>.0`) hit no term; otherwise it prints as `[withheld]`.
 - **Fail closed.** It refuses (exit 2) a truncated or corrupt layer (a tar cut inside a member,
   at a member boundary with no end-of-archive block, or inside a header; a stream that ends
   early or has bytes after it other than NUL padding; a SQLite file that fails `PRAGMA
@@ -153,7 +163,8 @@ stands for its regular files, walked in sorted order.
   non-regular file, a read error, and a file that changed while it was read (same device, inode,
   size and times before the first read and after the last).
 - **Output.** A hit names the caller's own path, the term's index and numbers only. It never
-  prints a term, matched text, or a name from inside an archive; a refusal names the path and
+  prints a term or matched text. The one name from inside an archive it prints is a refused
+  member's, and only one that hits no term (§ Members); any other refusal names the path and
   the layer by number. A file prints its first 100 hit lines, then `<path>: <n> more hits`.
   `--machine` prints `hit<TAB><file ordinal><TAB><index><TAB><layer><TAB><line>` (and
   `more<TAB><ordinal><TAB><n>`) instead; `--files0-from FILE` (`-` for stdin) reads a

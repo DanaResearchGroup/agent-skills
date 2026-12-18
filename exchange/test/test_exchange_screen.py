@@ -275,9 +275,17 @@ class TestLayers(Base):
         self.assertHit("text.sqlite", data, "0.1")
         self.assertClean("text-clean.sqlite", data.replace(b" zor", b" xyz"))
 
+    def test_sqlite_text_is_caught_in_the_dump_text(self):
+        data = split_db(str, blob=False)
+        path = self.put("dump.db", data)
+        r = self.screen(path)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertEqual({layer for _, _, layer in self.hits(r)}, {"0.1"})  # the dump only
+
     def test_sqlite_blob_value(self):
+        # The dump writes a BLOB as X'hex', so a BLOB's own bytes are screened too (layer .2).
         data = split_db(lambda t: t.encode(), blob=True)
-        self.assertHit("blob.db", data, "0.1")
+        self.assertHit("blob.db", data, "0.2")
 
     def test_sqlite_blob_holding_a_gz(self):
         conn = sqlite3.connect(":memory:")
@@ -289,8 +297,8 @@ class TestLayers(Base):
         path = self.put("gzblob.db", data)
         r = self.screen(path)
         self.assertEqual(r.returncode, 1, r.stderr)
-        # The value's own layer under the dump (0.1.<value>), decompressed (.1).
-        self.assertTrue(any(re.fullmatch(r"0\.1\.[0-9]+\.1", layer)
+        # The BLOB's own layer (0.2.<value>), decompressed (.1).
+        self.assertTrue(any(re.fullmatch(r"0\.2\.[0-9]+\.1", layer)
                             for _, _, layer in self.hits(r)), r.stdout)
 
     def test_sqlite_inside_a_tar(self):
@@ -303,6 +311,78 @@ class TestLayers(Base):
         r = subprocess.run([sys.executable, str(SCREEN), "--machine", "--files0-from", "-"],
                            input=f"{b}\0{a}\0".encode(), capture_output=True, env=self.env)
         self.assertEqual((r.returncode, r.stdout), (1, b"hit\t2\t1\t0\t1\n"))
+
+
+PNG = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x02\0\0\0\x90wS\xde"
+ELF = b"\x7fELF\x02\x01\x01\0" + b"\0" * 56
+
+
+class TestMemberKinds(Base):
+    """A tar or zip member must be text (valid UTF-8, no NUL byte) or a SQLite file, judged by
+    what it decompresses to; any other member refuses the file and is named (addendum 1)."""
+
+    REFUSAL = re.compile(r"exchange-screen: refused: .*: layer (?P<layer>[0-9.]+): a member that "
+                         r"is neither text nor SQLite \(member (?P<k>[0-9]+), (?P<size>[0-9]+) "
+                         r"bytes, name (?P<name>.*)\)")
+
+    def refusals(self, r) -> list[tuple[str, int, int, str]]:
+        return [(m["layer"], int(m["k"]), int(m["size"]), m["name"])
+                for m in map(self.REFUSAL.fullmatch, r.stderr.splitlines()) if m]
+
+    def test_png_and_elf_members_refuse_and_are_named(self):
+        members = {"notes.txt": b"clean\n", "plot.png": PNG, "tool.bin": ELF}
+        path = self.put("kinds.tar", tar_bytes(members))
+        r = self.screen(path)
+        self.assertEqual((r.returncode, r.stdout), (2, ""), r.stderr)
+        self.assertEqual(self.refusals(r), [("0.2", 2, len(PNG), "plot.png"),
+                                            ("0.3", 3, len(ELF), "tool.bin")])
+
+    def test_a_name_that_hits_is_withheld(self):
+        path = self.put("named.tar", tar_bytes({f"{CANARY}-{MEMBER}.png": PNG}))
+        r = self.screen(path)
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(self.refusals(r), [("0.1", 1, len(PNG), "[withheld]")])
+
+    def test_a_compressed_member_counts_by_what_it_holds(self):
+        text_gz, png_gz = gz(b"clean text\n"), gz(PNG)
+        self.assertClean("text-gz.tar", tar_bytes({"a.txt.gz": text_gz}))
+        r = self.screen(self.put("png-gz.tar", tar_bytes({"a.gz": png_gz})))
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(self.refusals(r), [("0.1", 1, len(png_gz), "a.gz")])
+
+    def test_text_and_sqlite_members_pass(self):
+        db = split_db(str, blob=False).replace(b" zor", b" xyz")
+        members = {"a.txt": "UTF-8 text: café\n".encode(), "b.db": db, "empty": b""}
+        self.assertClean("ok.tar", tar_bytes(members))
+
+    def test_invalid_utf8_or_a_nul_refuses(self):
+        for name, data in (("latin1.txt", "café".encode("latin-1")), ("nul.txt", b"a\0b\n"),
+                           ("cut.txt", "é".encode()[:1])):
+            with self.subTest(name):
+                r = self.screen(self.put(f"{name}.tar", tar_bytes({name: data})))
+                self.assertEqual(r.returncode, 2)
+                self.assertEqual(self.refusals(r), [("0.1", 1, len(data), name)])
+
+    def test_an_archive_member_refuses(self):
+        inner = tar_bytes({"x.txt": b"clean\n"})
+        r = self.screen(self.put("outer.tar", tar_bytes({"inner.tar": inner})))
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(self.refusals(r), [("0.1", 1, len(inner), "inner.tar")])
+
+    def test_zip_member_kinds(self):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("a.txt", b"clean\n")
+            zf.writestr("b.png", PNG)
+        r = self.screen(self.put("k.zip", buf.getvalue()))
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(self.refusals(r), [("0.2", 2, len(PNG), "b.png")])
+
+    def test_a_hit_and_a_refused_member_both_print(self):
+        r = self.screen(self.put("both.tar", tar_bytes({"a.txt": b"zorblax\n", "b.png": PNG})))
+        self.assertEqual(r.returncode, 2)
+        self.assertIn(("both.tar", 1, "0.1"), self.hits(r))
+        self.assertEqual(self.refusals(r), [("0.2", 2, len(PNG), "b.png")])
 
 
 class TestFailClosed(Base):

@@ -6,8 +6,10 @@
 A path is a file, or a folder whose regular files are screened, walked in sorted order. Every
 byte is screened: each file's raw bytes, and every layer found inside it by magic bytes, never
 by name. A gzip, bzip2, xz or zstd stream is screened decompressed; a tar's member headers and
-each member; a zip's names and each member; a SQLite file's TEXT and BLOB values, read through
-sqlite3 opened read-only. A layer inside a layer is followed to `--max-depth`.
+each member; a zip's names and each member; a SQLite file's dump text (`Connection.iterdump()`)
+and its BLOB values, read through sqlite3 opened read-only. A layer inside a layer is followed to
+`--max-depth`. An archive member must be text (valid UTF-8 with no NUL byte) or a SQLite file,
+judged by what it decompresses to; any other member refuses the file and is named.
 
 The terms are the `[always]` section of the push guard's patterns file (`PUSH_GUARD_PATTERNS`,
 else `~/.config/push-guard/patterns.conf`), parsed as `pre-push` parses it. A line hits as it
@@ -28,6 +30,7 @@ from __future__ import annotations
 import argparse
 import bisect
 import bz2
+import codecs
 import hashlib
 import io
 import lzma
@@ -504,12 +507,23 @@ class Tee:
         return not any(self.window[offset - start:offset - start + tarfile.BLOCKSIZE])
 
 
+class Member:
+    """An archive member, for a refusal that names it: its layer, its size in the archive, and
+    where its name sits in the archive's listing (layer, first line, line count)."""
+
+    def __init__(self, layer: tuple[int, ...], size: int, name: str,
+                 listing: tuple[tuple[int, ...], int, int]):
+        self.layer, self.size, self.name, self.listing = layer, size, name, listing
+
+
 class Ctx:
-    """One file's screen: its ordinal and the caps that bound what its layers expand to."""
+    """One file's screen: its ordinal, the caps that bound what its layers expand to, and the
+    members it found that are neither text nor SQLite."""
 
     def __init__(self, k: int, max_ratio: float, max_expand: int):
         self.k, self.max_ratio, self.max_expand = k, max_ratio, max_expand
         self.expanded = 0
+        self.odd: list[Member] = []
 
     def expand(self, more: int, out: int, packed: int, layer: tuple[int, ...]) -> None:
         self.expanded += more
@@ -678,6 +692,7 @@ class ProcDecoder:
 
 class Screen:
     def __init__(self, terms: list[bytes], locs: list[str | None], args: argparse.Namespace):
+        self.odd: dict[int, list[Member]] = {}  # per file, members neither text nor SQLite
         self.patterns = b"".join(t + b"\n" for t in terms)
         self.locs = locs
         self.max_depth, self.max_spool = args.max_depth, args.max_spool
@@ -695,6 +710,7 @@ class Screen:
         same (device, inode, size, change and modify times) after the last read as before the
         first, or it refuses."""
         ctx = Ctx(k, self.max_ratio, self.max_expand)
+        self.odd[k] = ctx.odd
         self.layer = (0,)
         try:
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
@@ -714,8 +730,10 @@ class Screen:
         if stamp(before) != stamp(after):
             raise Refused("the file changed while it was read")
 
-    def node(self, src, depth: int, layer: tuple[int, ...], ctx: Ctx, top=None) -> None:
-        """Screen one layer's bytes as read from `src`, and every layer inside it."""
+    def node(self, src, depth: int, layer: tuple[int, ...], ctx: Ctx, top=None,
+             member: Member | None = None) -> None:
+        """Screen one layer's bytes as read from `src`, and every layer inside it. For an
+        archive `member`, the layer it decompresses to must be text or a SQLite file."""
         self.layer = layer
         sink = self.sink(depth)
         sink.begin((ctx.k, layer, 1))
@@ -729,10 +747,12 @@ class Screen:
             dec = ProcDecoder(tee, ctx, layer) if kind == "zst" else \
                 StreamDecoder(tee, kind, ctx, layer)
             try:
-                self.node(dec, depth + 1, layer + (1,), ctx)
+                self.node(dec, depth + 1, layer + (1,), ctx, member=member)
             finally:
                 dec.close()
         elif kind == "tar":
+            if member:
+                ctx.odd.append(member)
             self.tar(tee, depth, layer, ctx)
         elif kind in ("zip", "sqlite"):
             if top is not None:
@@ -742,12 +762,31 @@ class Screen:
             else:
                 handle = io.BytesIO(self.spool(tee, layer))
             if kind == "zip":
+                if member:
+                    ctx.odd.append(member)
                 self.zip(handle, depth, layer, ctx)
             else:
                 self.sqlite(handle, top is not None, depth, layer, ctx)
         self.layer = layer
+        if member and kind is None and not self.text(tee):
+            ctx.odd.append(member)
         tee.drain()
         sink.terminate()
+
+    @staticmethod
+    def text(tee: Tee) -> bool:
+        """Read the rest of a layer: whether all of it is valid UTF-8 with no NUL byte."""
+        decoder = codecs.getincrementaldecoder("utf-8")("strict")
+        while True:
+            data = tee.read(CHUNK)
+            try:
+                decoder.decode(data, final=not data)
+            except UnicodeDecodeError:
+                return False
+            if b"\0" in data:
+                return False
+            if not data:
+                return True
 
     def spool(self, tee: Tee, layer: tuple[int, ...]) -> bytes:
         buf = bytearray()
@@ -772,6 +811,12 @@ class Screen:
         sink.write(data)
         return at + data.replace(b"\0", b"").count(b"\n")
 
+    @staticmethod
+    def listing(layer: tuple[int, ...], at: int, name: str) -> tuple[tuple[int, ...], int, int]:
+        """Where a member's name sits in its archive's listing: layer `.0`, first line, lines."""
+        lines = name.encode("utf-8", "surrogateescape").replace(b"\0", b"").count(b"\n") + 1
+        return layer + (0,), at, lines
+
     def tar(self, tee: Tee, depth: int, layer: tuple[int, ...], ctx: Ctx) -> None:
         """Each member's header strings (layer `.0`) and contents (layer `.k`). The archive must
         end in an end-of-archive block, so a cut at a member boundary refuses."""
@@ -784,13 +829,15 @@ class Screen:
         for member in tf:
             k += 1
             tf.members.clear()  # a stream of many members keeps none of them
+            where = self.listing(layer, listed, member.name)
             listed = self.names(depth, layer, ctx, listed, [
                 member.name, member.linkname, member.uname, member.gname,
                 *(f"{key}={value}" for key, value in sorted(member.pax_headers.items()))])
             if not member.isreg():
                 continue
             counted = Counted(tf.extractfile(member), ctx, layer + (k,), None)
-            self.node(counted, depth + 1, layer + (k,), ctx)
+            self.node(counted, depth + 1, layer + (k,), ctx,
+                      member=Member(layer + (k,), member.size, member.name, where))
             self.layer = layer
             if counted.n != member.size:
                 raise Refused(f"layer {dotted(layer + (k,))}: the tar member is truncated")
@@ -807,6 +854,7 @@ class Screen:
             listed = self.names(depth, layer, ctx, 1,
                                 [zf.comment.decode("utf-8", "surrogateescape")])
             for k, info in enumerate(zf.infolist(), 1):
+                where = self.listing(layer, listed, info.filename)
                 listed = self.names(depth, layer, ctx, listed, [
                     info.filename, info.comment.decode("utf-8", "surrogateescape"),
                     info.extra.decode("latin-1")])
@@ -817,16 +865,18 @@ class Screen:
                 packed = None if info.compress_type == zipfile.ZIP_STORED else info.compress_size
                 with zf.open(info) as fh:
                     counted = Counted(fh, ctx, layer + (k,), packed)
-                    self.node(counted, depth + 1, layer + (k,), ctx)
+                    self.node(counted, depth + 1, layer + (k,), ctx,
+                              member=Member(layer + (k,), info.file_size, info.filename, where))
                 self.layer = layer
                 if counted.n != info.file_size:
                     raise Refused(f"layer {dotted(layer + (k,))}: the zip member is truncated")
 
     def sqlite(self, handle, on_disk: bool, depth: int, layer: tuple[int, ...],
                ctx: Ctx) -> None:
-        """Every TEXT and BLOB value of every table, one per line (layer `.1`). A value that is
-        an archive or a compressed stream is screened inside too (layer `.1.v`, v its ordinal
-        among the values). The raw pages went through this layer already."""
+        """Two views besides the raw pages (screened as this layer already): the dump text
+        (layer `.1`), and every BLOB value, one per line (layer `.2`), since the dump writes a
+        BLOB as hex. A BLOB that is an archive or a compressed stream is screened inside too
+        (layer `.2.v`, v its ordinal among the BLOBs)."""
         try:
             if on_disk:  # the open file itself, never the name again
                 conn = sqlite3.connect(f"file:/proc/self/fd/{handle.fileno()}?mode=ro&immutable=1",
@@ -839,24 +889,30 @@ class Screen:
                 conn.deserialize(bytes(data))
         except (sqlite3.Error, OverflowError):
             raise Refused(f"layer {dotted(layer)}: not a readable SQLite file") from None
+        # TEXT as the bytes stored, whatever they are; they go back to bytes unchanged.
+        conn.text_factory = lambda b: b.decode("utf-8", "surrogateescape")
         try:
-            self.sqlite_values(conn, depth, layer, ctx)
+            if conn.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                raise Refused(f"layer {dotted(layer)}: the SQLite file fails its quick check")
+            sink = self.sink(depth + 1)
+            sink.begin((ctx.k, layer + (1,), 1))
+            for statement in conn.iterdump():
+                sink.write(statement.encode("utf-8", "surrogateescape") + b"\n")
+            sink.terminate()
+            self.sqlite_blobs(conn, depth, layer, ctx)
         except sqlite3.Error:
             raise Refused(f"layer {dotted(layer)}: the SQLite file cannot be read whole") from None
         finally:
             conn.close()
 
-    def sqlite_values(self, conn: sqlite3.Connection, depth: int, layer: tuple[int, ...],
-                      ctx: Ctx) -> None:
-        if conn.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
-            raise Refused(f"layer {dotted(layer)}: the SQLite file fails its quick check")
+    def sqlite_blobs(self, conn: sqlite3.Connection, depth: int, layer: tuple[int, ...],
+                     ctx: Ctx) -> None:
         tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")]
-        conn.text_factory = bytes
-        dump = layer + (1,)
+        blobs = layer + (2,)
         sink = self.sink(depth + 1)
-        sink.begin((ctx.k, dump, 1))
+        sink.begin((ctx.k, blobs, 1))
         v = 0
-        for name in ["sqlite_master", *tables]:
+        for name in tables:
             quoted = '"' + name.replace('"', '""') + '"'
             for row in conn.execute(f"SELECT * FROM {quoted}"):
                 for value in row:
@@ -866,7 +922,7 @@ class Screen:
                     sink.write(value)
                     sink.write(b"\n")
                     if kind_of(value[:HEAD]) is not None:
-                        self.node(io.BytesIO(value), depth + 2, dump + (v,), ctx)
+                        self.node(io.BytesIO(value), depth + 2, blobs + (v,), ctx)
                         self.layer = layer
         sink.terminate()
 
@@ -952,7 +1008,7 @@ def read_list(name: str) -> list[str]:
 
 
 def screen_all(screen: Screen, files: list[tuple[str, str | None]],
-               refused: dict[int, str]) -> list[tuple[int, tuple[int, ...], int, bytes | None]]:
+               refused: dict[int, list]) -> list[tuple[int, tuple[int, ...], int, bytes | None]]:
     """Screen every file; (file ordinal, layer, line, text or None) per hit line grep found."""
     for k, (path, why) in enumerate(files, 1):
         if why:
@@ -960,14 +1016,14 @@ def screen_all(screen: Screen, files: list[tuple[str, str | None]],
         try:
             screen.file(k, path)
         except Refused as e:
-            refused[k] = str(e)
+            refused[k] = [str(e)]
         except OSError:
-            refused[k] = f"layer {dotted(screen.layer)}: a read error"
+            refused[k] = [f"layer {dotted(screen.layer)}: a read error"]
         except Fatal:
             raise
         except Exception as e:  # a parser's error: the layer cannot be read whole
-            refused[k] = f"layer {dotted(screen.layer)}: cannot be read whole " \
-                         f"({type(e).__name__})"
+            refused[k] = [f"layer {dotted(screen.layer)}: cannot be read whole "
+                          f"({type(e).__name__})"]
     found = []
     for sink in screen.sinks:
         for line, text in sorted(sink.close().items()):
@@ -981,21 +1037,26 @@ def run(args: argparse.Namespace) -> int:
     print(f"{PROG}: terms sha256 {sha}", file=sys.stderr)
     paths = list(args.paths) + (read_list(args.files0_from) if args.files0_from else [])
     files = expand_paths(paths)
-    refused = {k: why for k, (_, why) in enumerate(files, 1) if why}
+    refused: dict[int, list] = {k: [why] for k, (_, why) in enumerate(files, 1) if why}
     screen = Screen(terms, locs, args)
     try:
         found = screen_all(screen, files, refused)
     finally:
         for sink in screen.sinks:
             sink.kill()
+    for k, odd in screen.odd.items():
+        for m in odd:
+            refused.setdefault(k, []).append(m)
     known = [i for i, f in enumerate(found) if f[3] is not None]
     index = dict(zip(known, resolve([found[i][3] for i in known], terms, locs)))
     hits: dict[int, list[tuple[tuple[int, ...], int, int]]] = {}
+    hit_lines: set[tuple[int, tuple[int, ...], int]] = set()
     for i, (k, layer, line, text) in enumerate(found):
         term = index.get(i, 0)
         if text is not None and term == 0:
             continue  # grep matched empty text only; pre-push does not flag that
         hits.setdefault(k, []).append((layer, line, term))
+        hit_lines.add((k, layer, line))
     for k, (path, _) in enumerate(files, 1):
         shown = xl.escape_path(path)
         rows = sorted(hits.get(k, []))
@@ -1007,8 +1068,14 @@ def run(args: argparse.Namespace) -> int:
         if len(rows) > HITS_SHOWN:
             more = len(rows) - HITS_SHOWN
             print(f"more\t{k}\t{more}" if args.machine else f"{shown}: {more} more hits")
-        if k in refused:
-            print(f"{PROG}: refused: {shown}: {refused[k]}", file=sys.stderr)
+        for why in refused.get(k, []):
+            if isinstance(why, Member):
+                listing, first, count = why.listing
+                clean = not any((k, listing, n) in hit_lines for n in range(first, first + count))
+                name = xl.escape_path(why.name) if clean else xl.WITHHELD
+                why = (f"layer {dotted(why.layer)}: a member that is neither text nor SQLite "
+                       f"(member {why.layer[-1]}, {why.size} bytes, name {name})")
+            print(f"{PROG}: refused: {shown}: {why}", file=sys.stderr)
     if refused:
         return 2
     return 1 if hits else 0
