@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""The hub's check after each pull from a peer: the hl-side lint, rule 7 with a term source.
+
+A peer lints with `--terms-on-hub`, so no term check has run on what it wrote. On HL, after each
+pull into `~/exchange/<peer>/`, this runs `exchange-lint --side hl` over the whole tree, so rule 7
+reads every file in the pulled `to-hl/`. It prints the lint's lines, then one `take in: <path>`
+line per file under `to-hl/` that may be taken in, and exits 0 clean, 1 defects, 2 refused.
+
+Only a scan that finished cleanly lets anything in: exit 0 with no output, or exit 1 with one or
+more defect lines, every line parsed, and nothing on stderr. Anything else (another exit, a
+signal, an unparsed line, stderr text, a tree that changed during the scan) refuses the pull:
+exit 2 and no `take in:` line. The lint's lines are read as UTF-8 text and split on `\n` only.
+
+A defect line rejects the path it names and everything below it, compared without case or
+trailing slashes; `[withheld]` in it stands for any text, none included, matched by a linear scan.
+A path that names no entry by its exact name rejects the deepest folder that surely holds it: the
+nearest one that exists, by exact name, among the folders before the first `[withheld]`. So does
+any path with `[withheld]` outside rule 7, since only rule 7's lines are sure to name what exists,
+and a rule 7 path where a later term may have hidden part of an earlier `[withheld]`. With no such
+folder, the pull is refused. A link is never taken in.
+
+The peer is the tree's folder name unless `--peer` names it. The term source is `--terms FILE`
+or `--terms-via-push-guard PRE_PUSH`; with neither, it is the push guard beside this skill in the
+skills checkout (`push-guard/bin/pre-push`), the hub's one term list.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import exchangelib as xl  # noqa: E402
+
+PROG = "exchange-pull-check"
+LINT = Path(__file__).resolve().parent / "exchange-lint"
+PUSH_GUARD = Path(__file__).resolve().parents[2] / "push-guard/bin/pre-push"
+TAKE_IN = "take in: "
+# `rule N: <path>: <what>`, one per `\n`. No message holds `: `, so the path runs to the last one;
+# were a message to hold one, the path would name nothing and reject a folder above (more, not
+# less). The lint escapes only `\\`, `\n` and `\r`, so a path may hold any other line break.
+RULE_RE = re.compile(r"rule ([1-9]): ")
+# The lint writes UTF-8 whatever the locale. A name that is not UTF-8 makes it fail, so the pull
+# is refused, as before.
+LINT_ENV = {"PYTHONIOENCODING": "utf-8:strict"}
+
+
+class Refused(Exception):
+    """The scan did not finish cleanly: take in nothing from this pull."""
+
+
+def snapshot(root: Path) -> dict[str, tuple]:
+    """Every entry in the tree, by its path in the tree: its kind, size, inode and change time."""
+    out = {}
+
+    def fail(err: OSError) -> None:
+        raise Refused(f"cannot read the tree: {err.strerror}")
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=fail):
+        for name in dirnames + filenames:
+            path = Path(dirpath) / name
+            try:
+                st = os.lstat(path)
+            except OSError as e:
+                raise Refused(f"cannot read the tree: {e.strerror}") from None
+            out[path.relative_to(root).as_posix()] = (
+                stat.S_IFMT(st.st_mode), st.st_size, st.st_ino, st.st_mtime_ns, st.st_ctime_ns)
+    return out
+
+
+def pieces(path: str) -> list[str]:
+    """A printed path as the text between its `[withheld]` markers, without case."""
+    return [part.casefold() for part in path.split(xl.WITHHELD)]
+
+
+def fits(pcs: list[str], text: str) -> bool:
+    """Whether `text` is the pieces in order, each marker between them standing for any text,
+    none included: a term that can match nothing prints a marker for no text. A linear scan: the
+    leftmost fit of each middle piece leaves the most room."""
+    if len(pcs) == 1:
+        return text == pcs[0]
+    first, last = pcs[0], pcs[-1]
+    if not (text.startswith(first) and text.endswith(last)):
+        return False
+    pos = len(first)
+    for piece in pcs[1:-1]:
+        at = text.find(piece, pos)
+        if at < 0:
+            return False
+        pos = at + len(piece)
+    return len(text) - len(last) >= pos
+
+
+def broken_marker(pcs: list[str]) -> bool:
+    """Whether the text beside a marker may be pieces of an earlier marker.
+
+    The lint masks with each term in turn, so a later term may match inside an earlier marker
+    and leave pieces of it: `foo` then `withheld` print `foo` as `[[withheld]]`. Each term puts a
+    whole marker where it matched, so such pieces always touch a whole marker, and a run of them
+    with the markers it holds starts with `[` and ends with `]`. So the text is unsure when, made
+    only of the marker's characters, it holds `]` just after a marker, `[` just before one, or
+    fills the whole gap between two.
+    """
+    last = len(pcs) - 1
+    for i, p in enumerate(pcs):
+        head = p[:len(p) - len(p.lstrip(xl.WITHHELD))]
+        tail = p[len(p.rstrip(xl.WITHHELD)):]
+        if i > 0 and "]" in head:
+            return True
+        if i < last and "[" in tail:
+            return True
+        if 0 < i < last and p and p == head:
+            return True
+    return False
+
+
+def at_or_below(pcs: list[str], entry: str) -> bool:
+    """Whether a folded entry is what the pieces name, or lies below it at any depth."""
+    if len(pcs) == 1:
+        return entry == pcs[0] or entry.startswith(pcs[0] + "/")
+    return fits(pcs, entry) or any(fits(pcs, entry[:i]) for i, c in enumerate(entry) if c == "/")
+
+
+def holder(parts: list[str], folders: set[str]) -> str:
+    """The deepest folder that surely holds a path: one that exists as a folder, by exact name,
+    among the folders before its first `[withheld]` part. Refused when there is none."""
+    sure = []
+    for part in parts[:-1]:
+        if xl.WITHHELD in part:
+            break
+        sure.append(part)
+    while sure:
+        folder = "/".join(sure)
+        if folder in folders:
+            return folder
+        sure.pop()
+    raise Refused("a defect names nothing in the tree, and no folder surely holds it")
+
+
+def path_parts(found: str) -> list[str]:
+    """A defect path's parts, with `.` dropped and `..` applied. Refused when a `..` would climb
+    out of the tree or above a `[withheld]` part, which may stand for more than one folder."""
+    parts: list[str] = []
+    for part in found.split("/"):
+        if part in ("", "."):
+            continue
+        if part != "..":
+            parts.append(part)
+        elif not parts or xl.WITHHELD in parts[-1]:
+            raise Refused("a defect names a path that no folder in the tree surely holds")
+        else:
+            parts.pop()
+    if not parts:
+        raise Refused("a defect names the top of the tree")
+    return parts
+
+
+def rejected(rule: str, found: str, entries: dict[str, str], folders: set[str]) -> set[str]:
+    """The entries one defect path rejects: what it names and all below, at any depth.
+
+    A path that names no entry by its exact name (a file missing from its manifest) rejects its
+    holder as well: the lint prints each name as it is on disk and compares a manifest's names
+    with them exactly, so a name that only folds to an entry's names another file. A path with
+    `[withheld]` might name another entry than the one the lint meant, and might name nothing, so
+    outside rule 7 it rejects its holder as well. Rule 7's lines come from the lint's walk of the
+    tree, so they always name an entry that exists; one that fits none, or may hold a broken
+    marker, rejects its holder too.
+    """
+    parts = path_parts(found)
+    path = "/".join(parts)
+    named = pieces(path)
+    out = {e for e, folded in entries.items() if at_or_below(named, folded)}
+    exact = path.split(xl.WITHHELD)
+    if len(exact) == 1:
+        sure = path in entries
+    else:
+        sure = (rule == "7" and not broken_marker(exact)
+                and any(fits(exact, e) for e in entries))
+    if sure:
+        return out
+    folder = pieces(holder(parts, folders))
+    return out | {e for e, folded in entries.items() if at_or_below(folder, folded)}
+
+
+def defect(line: str) -> tuple[str, str] | None:
+    """A defect line's rule and decoded path; None if the line is not one."""
+    m = RULE_RE.match(line)
+    if not m:
+        return None
+    path, sep, what = line[m.end():].rpartition(": ")
+    if not (sep and what) or what[0].isspace():
+        return None
+    found = xl.unescape_path(path)
+    if found is None or not found.strip("/"):
+        return None
+    return m[1], found
+
+
+def eligible(stdout: str, before: dict[str, tuple], inbound: str) -> list[str]:
+    """The files under `inbound` that no defect line rejects."""
+    entries = {rel: rel.casefold() for rel in before}
+    folders = {rel for rel, st in before.items() if st[0] == stat.S_IFDIR}
+    lines = stdout.split("\n")
+    if lines.pop():
+        raise Refused("the lint's output does not end in a newline")
+    out: set[str] = set()
+    for line in lines:
+        parsed = defect(line)
+        if parsed is None:
+            raise Refused("the lint printed a line that is not a defect line")
+        out |= rejected(*parsed, entries, folders)
+    return [rel for rel in sorted(before)
+            if rel.startswith(f"{inbound}/") and before[rel][0] == stat.S_IFREG
+            and rel not in out]
+
+
+def lint_command(args: argparse.Namespace, tree: Path, peer: str) -> list[str]:
+    cmd = [sys.executable, str(LINT), str(tree), "--side", "hl", "--peer", peer]
+    if args.planes:
+        cmd += ["--planes", args.planes]
+    if args.terms:
+        cmd += ["--terms", args.terms]
+    else:
+        cmd += ["--terms-via-push-guard", args.terms_via_push_guard or str(PUSH_GUARD)]
+    if args.push_guard_timeout:
+        cmd += ["--push-guard-timeout", args.push_guard_timeout]
+    return cmd
+
+
+def check(cmd: list[str], tree: Path, inbound: str) -> tuple[int, str, list[str]]:
+    """Run the lint; its exit (0 or 1), its lines, and the files that may be taken in."""
+    before = snapshot(tree)
+    # Bytes, decoded here by character: no locale codec and no newline translation.
+    proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True,
+                          env={**os.environ, **LINT_ENV})
+    stdout = proc.stdout.decode("utf-8", "surrogateescape")
+    sys.stderr.write(proc.stderr.decode("utf-8", "replace"))
+    if proc.returncode not in (0, 1):
+        raise Refused("the check could not run")
+    if proc.stderr:
+        raise Refused("the lint wrote to stderr, so its scan did not finish cleanly")
+    if (proc.returncode == 1) != bool(stdout):
+        raise Refused(f"the lint exited {proc.returncode} with "
+                      f"{'no defect line' if proc.returncode else 'output'}")
+    take = eligible(stdout, before, inbound)
+    if snapshot(tree) != before:
+        raise Refused("the tree changed while it was checked")
+    return proc.returncode, stdout, take
+
+
+def main(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog=PROG, description=__doc__.splitlines()[0])
+    ap.add_argument("tree", type=Path, help="the pulled tree on HL, ~/exchange/<peer>/")
+    ap.add_argument("--peer", help="the peer's name (default: the tree's folder name)")
+    ap.add_argument("--planes", help="planes file (default: the lint's)")
+    source = ap.add_mutually_exclusive_group()
+    source.add_argument("--terms", help="term list for rule 7")
+    source.add_argument("--terms-via-push-guard", metavar="PRE_PUSH",
+                        help=f"push guard for rule 7 (default: {PUSH_GUARD})")
+    ap.add_argument("--push-guard-timeout", help="seconds per push guard call")
+    try:
+        args = ap.parse_args(argv)
+    except SystemExit as e:  # argparse already printed usage or help
+        if e.code:
+            print(f"{PROG}: bad arguments", file=sys.stderr)
+            return 2
+        return 0
+    tree = args.tree.expanduser()
+    peer = args.peer or tree.resolve().name
+    try:
+        code, lines, take = check(lint_command(args, tree, peer), tree, xl.inbound("hl", peer))
+    except Refused as e:
+        print(f"{PROG}: {e}; take in nothing from this pull", file=sys.stderr)
+        return 2  # a crash or a signal must not read as clean or as "defects"
+    sys.stdout.write(lines)
+    for rel in take:
+        print(TAKE_IN + xl.escape_path(rel))
+    sys.stdout.flush()  # the summary on stderr comes after the lines it speaks of
+    if code == 1:
+        print(f"{PROG}: defects in the pulled tree; take in only the files a `{TAKE_IN.strip()}` "
+              "line names", file=sys.stderr)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
