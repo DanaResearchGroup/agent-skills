@@ -636,6 +636,97 @@ class TestHeartbeat(HeartbeatBase):
         self.assertFalse((self.state / "heartbeat.json").exists())
 
 
+ALERT = "to-hl/artifacts/alpha/2026.12.01 a Alert Disk Full.md"
+ALERT_TWO = "to-hl/artifacts/beta/2026.12.01 b Queue Page Notice.txt"
+ALERT_GLOB = "* Alert *.md:* Page Notice.txt"  # two made-up name forms
+
+
+class TestAlertPage(HeartbeatBase):
+    """EXCHANGE_PULL_ALERT_GLOB: a file taken in whose name matches pages once."""
+
+    def setUp(self):
+        super().setUp()
+        del self.env["EXCHANGE_PULL_HEARTBEAT"]
+        self.env["EXCHANGE_PULL_ALERT_GLOB"] = ALERT_GLOB
+
+    def record(self) -> list[dict]:
+        return json.loads((self.state / "delivered.json").read_text())
+
+    def test_an_alert_file_pages_once_per_sha(self):
+        self.peer_writes(ALERT, "disk is full\n")
+        self.peer_writes(REPORT)
+        r = self.run_pull()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.pages(), [f"exchange alert from {PEER}: "
+                                        f"{Path(ALERT).name} ({self.tree / ALERT})"])
+        self.assertEqual(len(self.pointers()), 2)
+        self.assertEqual(self.run_pull().returncode, 0)
+        self.assertEqual(len(self.pages()), 1)
+        self.peer_writes(ALERT, "disk is full again\n")
+        self.assertEqual(self.run_pull().returncode, 0)
+        self.assertEqual(len(self.pages()), 2)
+        self.assertEqual(len(self.pointers()), 3)
+
+    def test_the_page_holds_nothing_from_the_content(self):
+        self.peer_writes(ALERT, f"{CONTENT_MARK}\n")
+        self.assertEqual(self.run_pull().returncode, 0)
+        self.assertNotIn(CONTENT_MARK, self.pages()[0])
+
+    def test_a_held_alert_file_is_never_paged_and_the_run_alarms(self):
+        self.peer_writes(ALERT, f"the {TERM} disk is full\n")
+        r = self.run_pull()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(self.pages(), [])
+        self.assertEqual(self.pointers(), [])
+        self.assertEqual(len(self.alarms()), 1)
+        text = (self.inbox / self.alarms()[0]).read_text()
+        self.assertRegex(text, r"(?m)^- step: check$")
+
+    def test_either_of_two_name_forms_pages(self):
+        self.peer_writes(ALERT)
+        self.peer_writes(ALERT_TWO)
+        self.peer_writes(REPORT)
+        self.assertEqual(self.run_pull().returncode, 0)
+        self.assertEqual(sorted(self.pages()), sorted(
+            f"exchange alert from {PEER}: {Path(rel).name} ({self.tree / rel})"
+            for rel in (ALERT, ALERT_TWO)))
+
+    def test_no_pattern_means_a_pointer_only(self):
+        self.peer_writes(ALERT)
+        r = self.run_pull(EXCHANGE_PULL_ALERT_GLOB=None)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.pages(), [])
+        self.assertEqual(len(self.pointers()), 1)
+
+    def test_a_failed_page_alarms_keeps_the_pointer_and_retries(self):
+        self.peer_writes(ALERT)
+        r = self.run_pull(FAKE_PAGE_EXIT="1")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(len(self.pages()), 1)
+        self.assertEqual(len(self.pointers()), 1)
+        self.assertEqual(len(self.alarms()), 1)
+        status = json.loads((self.state / "last-run.json").read_text())
+        self.assertFalse(status["ok"])
+        r = self.run_pull()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len(self.pages()), 2)
+        self.assertEqual(len(self.pointers()), 1, "the retry wrote a second pointer")
+        self.assertEqual(self.run_pull().returncode, 0)
+        self.assertEqual(len(self.pages()), 2)
+
+    def test_a_bad_glob_is_refused(self):
+        for env in ({"EXCHANGE_PULL_PAGE_CMD": None}, {"EXCHANGE_PULL_ALERT_GLOB": ""},
+                    {"EXCHANGE_PULL_ALERT_GLOB": "*.md::*.txt"},
+                    {"EXCHANGE_PULL_ALERT_GLOB": "to-hl/*.md"}):
+            with self.subTest(env=env):
+                self.peer_writes(ALERT)
+                r = self.run_pull(**env)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn("exchange-pull: ", r.stderr)
+                self.assertFalse(self.pull_log.exists())
+                self.assertEqual(self.pages(), [])
+
+
 class TestHeartbeatConfig(HeartbeatBase):
     def assertRefused(self, r):
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)

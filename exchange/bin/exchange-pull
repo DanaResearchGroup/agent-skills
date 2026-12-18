@@ -14,6 +14,10 @@ One run does four steps in order, under an exclusive lock in the state folder:
    write one pointer file into the inbox: the path, its sha256 and size, the run time, and no
    content. The delivered record in the state folder is updated after each pointer is in place.
 
+With EXCHANGE_PULL_ALERT_GLOB set, a delivered file whose name matches one of its patterns is
+an alert file: besides its pointer it pages once per (path, sha256) through the page command,
+with its name and hub path and nothing from its content.
+
 Every run that took the lock ends by writing `last-run.json` in the state folder (end time, ok,
 failing step, exit code), which exchange-relay-watch reads from its own timer.
 
@@ -30,7 +34,7 @@ message: once per episode, on a changed cause, and every 6 h, with a cleared lin
 
 Settings come from the environment only (the unit's EnvironmentFile): EXCHANGE_PULL_TREE, _CMD,
 _PRE_PUSH, _INBOX, _STATE, _PEER, and the optional _TIMEOUT (seconds, default 600), _HEARTBEAT
-(a path in the tree) and _PAGE_CMD (needed with _HEARTBEAT).
+(a path in the tree), _ALERT_GLOB (name patterns) and _PAGE_CMD (needed with either).
 
 Exit 0 clean, or another run holds the lock; 1 a failed run; 2 refused to start (a bad setting);
 3 an alarm or cleared notice could not be written.
@@ -39,6 +43,7 @@ Exit 0 clean, or another run holds the lock; 1 a failed run; 2 refused to start 
 from __future__ import annotations
 
 import contextlib
+import fnmatch
 import hashlib
 import json
 import os
@@ -54,7 +59,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import exchangelib as xl  # noqa: E402
 from pulllib import (  # noqa: E402
     INBOX, REMIND, STATE, STATUS, Config, Refused, Run, age_text, errname,
-    notice_due, parse_iso, peer_name, read_config, read_small, result_of, run_timed, send_notice, take_lock,
+    notice_due, page, parse_iso, peer_name, read_config, read_small, result_of, run_timed, send_notice, take_lock,
     timed_result, usable, write_json, write_new)
 
 PROG = "exchange-pull"
@@ -213,11 +218,20 @@ def pointer_text(cfg: Config, path: Path, sha: str, size: int, run: Run) -> str:
             "The path prints with the escapes of the exchange skill (SKILL.md § Check a tree).\n")
 
 
-def deliver(cfg: Config, take: list[str], seen: dict[str, tuple], run: Run, log) -> int:
-    """A pointer per file not yet pointed at with this sha256; the count written."""
+def is_alert(cfg: Config, rel: str) -> bool:
+    name = rel.rsplit("/", 1)[-1]
+    return any(fnmatch.fnmatchcase(name, pattern) for pattern in cfg.alerts)
+
+
+def deliver(cfg: Config, take: list[str], seen: dict[str, tuple], run: Run,
+            log) -> tuple[int, Failed | None]:
+    """A pointer per file not yet pointed at with this sha256, then a page per alert file not
+    yet paged with it. The count of pointers written, and the first alert page that failed: its
+    pointer stays, and the page is retried on the next clean run while the file is the same."""
     record = load_delivered(cfg)
     done = {(d["path"], d["sha256"]) for d in record}
     todo = []
+    current = []
     for rel in take:  # hash every file before the first pointer, so a bad file stops them all
         if rel not in seen:
             raise Failed("deliver", "a file changed after the check")
@@ -226,23 +240,45 @@ def deliver(cfg: Config, take: list[str], seen: dict[str, tuple], run: Run, log)
             sha, size = hash_file(path, seen[rel])
         except OSError as e:
             raise Failed("deliver", f"cannot read a file ({errname(e)})") from None
+        current.append((rel, path, sha))
         if (str(path), sha) not in done:
-            todo.append((path, sha, size))
+            todo.append((path, sha, size, is_alert(cfg, rel)))
     written = 0
-    for path, sha, size in todo:
+    for path, sha, size, alert in todo:
         stem = f"{run.prefix}-from-exchange-pull-{cfg.peer}-{sha[:12]}"
         try:
             name = write_new(cfg.inbox, stem, pointer_text(cfg, path, sha, size, run))
         except OSError as e:
             raise Failed("deliver", f"pointer write {errname(e)}", delivered=written) from None
         written += 1
-        record.append({"path": str(path), "sha256": sha, "pointer": name})
-        try:
-            write_json(cfg.state / DELIVERED, record)
-        except OSError as e:
-            raise Failed("deliver", f"record write {errname(e)}", delivered=written) from None
+        record.append({"path": str(path), "sha256": sha, "pointer": name,
+                       **({"alert_paged": False} if alert else {})})
+        save_delivered(cfg, record, written)
         log.write(f"{PROG}: deliver: {name}\n")
-    return written
+    entries = {(d["path"], d["sha256"]): d for d in record}
+    failed = None
+    for rel, path, sha in current:
+        entry = entries.get((str(path), sha))
+        if entry is None or entry.get("alert_paged", True) or not is_alert(cfg, rel):
+            continue
+        # The name and the path only: the check passed the name, and nothing reads the content.
+        line = (f"exchange alert from {cfg.peer}: {xl.escape_path(path.name)} "
+                f"({xl.escape_path(str(path))})")
+        log.write(f"{PROG}: alert page: start\n")
+        bad = page(cfg.page_cmd, line, log)
+        if bad:
+            failed = failed or Failed("alert-page", bad)
+            continue
+        entry["alert_paged"] = True
+        save_delivered(cfg, record, written)
+    return written, failed
+
+
+def save_delivered(cfg: Config, record: list[dict], written: int) -> None:
+    try:
+        write_json(cfg.state / DELIVERED, record)
+    except OSError as e:
+        raise Failed("deliver", f"record write {errname(e)}", delivered=written) from None
 
 
 # The heartbeat.
@@ -372,11 +408,10 @@ def heartbeat_step(cfg: Config, read: tuple[str, float | None] | None, run: Run,
 # Alarms.
 
 def alarm_text(peer: str, f: Failed, run: Run, since: str, kind: str, log: Path | None,
-               note: Failed | None = None) -> str:
+               notes: tuple[Failed, ...] = ()) -> str:
     lines = [f"# exchange-pull: the run for {peer} failed", "",
              f"- step: {f.step}", f"- result: {f.result}"]
-    if note is not None:
-        lines.append(f"- also failed: {note.step}: {note.result}")
+    lines += [f"- also failed: {note.step}: {note.result}" for note in notes]
     if f.defects is not None:
         lines.append(f"- defect lines: {f.defects}")
     if f.delivered is not None:
@@ -403,7 +438,7 @@ def load_episode(state: Path) -> dict | None:
 
 
 def owe_alarm(state: Path, peer: str, f: Failed, run: Run, inbox: Path,
-              note: Failed | None = None) -> int:
+              notes: tuple[Failed, ...] = ()) -> int:
     """Alarm within the budget; 1, or 3 when the alarm could not be written."""
     ep = load_episode(state)
     key = [f.step, f.result]
@@ -420,7 +455,7 @@ def owe_alarm(state: Path, peer: str, f: Failed, run: Run, inbox: Path,
     if kind is not None:
         try:
             write_new(inbox, f"{run.prefix}-from-exchange-pull-{peer}-alarm",
-                      alarm_text(peer, f, run, since, kind, state / LOG, note))
+                      alarm_text(peer, f, run, since, kind, state / LOG, notes))
         except OSError as e:
             print(f"{PROG}: {peer}: {f.step} failed ({f.result}) and the alarm could not be "
                   f"written: {errname(e)}", file=sys.stderr)
@@ -516,7 +551,7 @@ def run_once(cfg: Config, run: Run) -> tuple[int, str | None]:
         log = open_log(cfg.state)
     except OSError as e:
         return owe_alarm(cfg.state, cfg.peer, Failed("log", errname(e)), run, cfg.inbox), "log"
-    failure = page_failure = None
+    failure = page_failure = alert_failure = None
     read = None
     with log:
         log.write(f"{PROG}: run {run.iso}\n")
@@ -528,7 +563,9 @@ def run_once(cfg: Config, run: Run) -> tuple[int, str | None]:
             if cfg.heartbeat is not None:
                 read = read_heartbeat(cfg, take, seen, run)
                 take = [rel for rel in take if rel != cfg.heartbeat]  # read here, not pointed at
-            written = deliver(cfg, take, seen, run, log)
+            written, alert_failure = deliver(cfg, take, seen, run, log)
+            if alert_failure is not None:
+                log.write(f"{PROG}: failed at {alert_failure.step}: {alert_failure.result}\n")
         except Failed as f:
             failure = f
             log.write(f"{PROG}: failed at {f.step}: {f.result}\n")
@@ -536,13 +573,12 @@ def run_once(cfg: Config, run: Run) -> tuple[int, str | None]:
             page_failure = heartbeat_step(cfg, read, run, log)
             if page_failure is not None:
                 log.write(f"{PROG}: failed at {page_failure.step}: {page_failure.result}\n")
-        if failure is None and page_failure is None:
+        if failure is None and page_failure is None and alert_failure is None:
             log.write(f"{PROG}: clean; {written} pointer(s)\n")
-    if failure is not None:
-        return (owe_alarm(cfg.state, cfg.peer, failure, run, cfg.inbox, page_failure),
-                failure.step)
-    if page_failure is not None:
-        return owe_alarm(cfg.state, cfg.peer, page_failure, run, cfg.inbox), page_failure.step
+    failures = [f for f in (failure, alert_failure, page_failure) if f is not None]
+    if failures:
+        first, *rest = failures
+        return owe_alarm(cfg.state, cfg.peer, first, run, cfg.inbox, tuple(rest)), first.step
     print(f"{PROG}: {cfg.peer}: clean; {written} pointer(s) written")
     rc = clear_episode(cfg, run)
     return rc, (None if rc == 0 else "alarm-cleared")

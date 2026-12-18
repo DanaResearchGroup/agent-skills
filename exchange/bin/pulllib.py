@@ -23,6 +23,7 @@ TREE, CMD, PRE_PUSH = "EXCHANGE_PULL_TREE", "EXCHANGE_PULL_CMD", "EXCHANGE_PULL_
 INBOX, STATE, PEER = "EXCHANGE_PULL_INBOX", "EXCHANGE_PULL_STATE", "EXCHANGE_PULL_PEER"
 TIMEOUT = "EXCHANGE_PULL_TIMEOUT"
 HEARTBEAT, PAGE_CMD = "EXCHANGE_PULL_HEARTBEAT", "EXCHANGE_PULL_PAGE_CMD"
+ALERT_GLOB = "EXCHANGE_PULL_ALERT_GLOB"
 FOLDERS = (TREE, INBOX, STATE)
 PROGRAMS = (CMD, PRE_PUSH)
 DEFAULT_TIMEOUT = 600.0
@@ -48,6 +49,7 @@ class Config:
     timeout: float
     heartbeat: str | None = None  # the heartbeat file's path in the tree
     page_cmd: Path | None = None
+    alerts: tuple[str, ...] = ()  # fnmatch patterns for an alert file's name
 
 
 @dataclass
@@ -147,6 +149,19 @@ def heartbeat_path(env: dict[str, str], peer: str) -> str | None:
     return value
 
 
+def alert_patterns(env: dict[str, str]) -> tuple[str, ...]:
+    """The alert name patterns, `:`-separated; none when unset. Each matches a file name only,
+    so a pattern with `/` or an empty one is refused."""
+    if ALERT_GLOB not in env:
+        return ()
+    patterns = tuple(env[ALERT_GLOB].split(":"))
+    if any(not p.strip() for p in patterns):
+        raise Refused(f"{ALERT_GLOB} is empty or holds an empty pattern")
+    if any("/" in p for p in patterns):
+        raise Refused(f"{ALERT_GLOB} holds a /; a pattern matches a file name only")
+    return patterns
+
+
 def read_config(env: dict[str, str]) -> Config:
     folders = {name: real_path(name, env, "folder") for name in FOLDERS}
     programs = {name: real_path(name, env, "program") for name in PROGRAMS}
@@ -155,9 +170,13 @@ def read_config(env: dict[str, str]) -> Config:
     page_cmd = real_path(PAGE_CMD, env, "program") if PAGE_CMD in env else None
     if heartbeat is not None and page_cmd is None:
         raise Refused(f"{PAGE_CMD} is not set; {HEARTBEAT} needs it")
+    alerts = alert_patterns(env)
+    if alerts and page_cmd is None:
+        raise Refused(f"{PAGE_CMD} is not set; {ALERT_GLOB} needs it")
     return Config(tree=folders[TREE], cmd=programs[CMD], pre_push=programs[PRE_PUSH],
                   inbox=folders[INBOX], state=folders[STATE], peer=peer,
-                  timeout=timeout(env), heartbeat=heartbeat, page_cmd=page_cmd)
+                  timeout=timeout(env), heartbeat=heartbeat, page_cmd=page_cmd,
+                  alerts=alerts)
 
 
 # Files and commands.
@@ -291,6 +310,12 @@ def send_notice(inbox: Path, stem: str, text: str, page_cmd: Path, line: str,
         write_new(inbox, stem, text)
     except OSError as e:
         return f"notice file write {errname(e)}"
+    return page(page_cmd, line, log)
+
+
+def page(page_cmd: Path, line: str, log) -> str | None:
+    """Run the page command with the one line (no shell, PAGE_TIMEOUT): what went wrong, or
+    None when it worked."""
     try:
         rc, timed_out = run_timed([str(page_cmd), line], PAGE_TIMEOUT, log)
     except OSError as e:

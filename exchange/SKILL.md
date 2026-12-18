@@ -212,10 +212,11 @@ updated after each pointer is in place. A write error partway through fails the 
 pointers already written stay recorded, so they are not sent again.
 
 **Alarm.** A failed run writes `YYYY-MM-DD-HHMM-from-exchange-pull-<peer>-alarm.md` into the
-same inbox. It names the step (`config`, `lock`, `log`, `pull`, `stamp`, `check`, `deliver`
-or `page`), the result (`exit N`, `signal SIGNAME`, or an error name), the run time, when the
-failure began, and the log path (`exchange-pull.log` in the state folder, rolled to `.1` past
-1 MiB). For the check it gives the defect-line count. It copies no tool output, since a defect
+same inbox. It names the step (`config`, `lock`, `log`, `pull`, `stamp`, `check`, `deliver`,
+`alert-page` or `page`), the result (`exit N`, `signal SIGNAME`, or an error name), the run
+time, when the failure began, any other step that also failed, and the log path
+(`exchange-pull.log` in the state folder, rolled to `.1` past 1 MiB). For the check it gives the
+defect-line count. It copies no tool output, since a defect
 line can name a held file. Budget, kept in `alarm-episode.json`:
 
 - the first failure of an episode alarms;
@@ -250,6 +251,17 @@ defect, so every check would fail and nothing would be delivered.
   both the file and the page again. When another step also failed, that step's alarm carries an
   `also failed: page` line.
 
+**Alert files.** With `EXCHANGE_PULL_ALERT_GLOB` set (one or more `fnmatch` patterns, `:`
+between them, matched case-sensitively against the file name only), a file taken in whose name
+matches is an alert file. On a run whose check exits 0 it gets its pointer as usual, and one page
+through `EXCHANGE_PULL_PAGE_CMD`: `exchange alert from <peer>: <file name> (<hub path>)`, both
+with the escapes of § Check a tree. The page holds nothing from the file's content: the check
+passed the name, and nothing has read the content. Once per (path, sha256), kept as
+`alert_paged` in `delivered.json`. A page that fails is a run alarm with step `alert-page`, and
+the run exits 1; the pointer stays, and the next clean run pages again while the file is the
+same. A held alert file never pages: on a check exit 1 nothing is delivered, and the run's own
+alarm names the check step.
+
 **Run status.** At the end of every run that took the lock, it writes `last-run.json` in the
 state folder atomically: `{"at", "ok", "step", "exit"}`. `at` is the end time (UTC, with a
 zone), `ok` is true only when every step passed, `step` names the failing step or is null, and
@@ -272,14 +284,17 @@ stays owed to the next run).
 | `EXCHANGE_PULL_PEER` | the peer's slug |
 | `EXCHANGE_PULL_TIMEOUT` | optional, seconds for the pull, default 600 |
 | `EXCHANGE_PULL_HEARTBEAT` | optional, the heartbeat file's path in the tree, under `to-hl/` |
-| `EXCHANGE_PULL_PAGE_CMD` | the page command (a regular executable file); needed with a heartbeat |
+| `EXCHANGE_PULL_PAGE_CMD` | the page command (a regular executable file); needed with a heartbeat or alert patterns |
+| `EXCHANGE_PULL_ALERT_GLOB` | optional, alert file name patterns, `:` between them |
 
 It refuses to start, exit 2, when a required setting is unset or empty, is relative, starts
 with `~`, holds `..`, names nothing or the wrong kind of thing, or resolves through a symbolic
 link (`~/.claude/skills` is one: name the real checkout); also on a peer that is not a slug or
 a timeout that is not a positive number. `EXCHANGE_PULL_HEARTBEAT` is the one path given in the
 tree: it is refused when empty, absolute, starting with `~`, holding an empty part, `.` or `..`,
-or not under `to-hl/`. A heartbeat without `EXCHANGE_PULL_PAGE_CMD` is refused. When the
+or not under `to-hl/`. `EXCHANGE_PULL_ALERT_GLOB` is refused when empty, holding an empty
+pattern, or a pattern with `/`. A heartbeat or alert patterns without `EXCHANGE_PULL_PAGE_CMD`
+are refused. When the
 inbox is usable it also alarms, step `config`, within the budget when the state folder is
 usable. Without a usable state folder it alarms unless an alarm for this peer from the last 6 h
 is still in the inbox.
