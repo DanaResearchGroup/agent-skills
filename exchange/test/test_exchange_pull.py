@@ -27,6 +27,8 @@ from datetime import datetime, timezone
 from unittest import mock
 from pathlib import Path
 
+from readrace import rewritten_during_read
+
 HERE = Path(__file__).resolve().parent
 BIN = HERE.parent / "bin"
 TOOL = BIN / "exchange-pull"
@@ -819,7 +821,39 @@ class TestHeartbeat(HeartbeatBase):
         self.assertFalse((self.state / "heartbeat.json").exists())
 
 
-ALERT = "to-hl/artifacts/alpha/2026.12.01 a Alert Disk Full.md"
+class TestHeartbeatReadRace(HeartbeatBase):
+    """The heartbeat bytes count only when the file is the one the check passed both before
+    and after the read."""
+
+    def test_a_heartbeat_rewritten_during_its_read_is_malformed(self):
+        self.beat(age=31 * 60)
+        self.assertEqual(self.run_pull().returncode, 0)  # a stale episode, paged once
+        self.assertEqual(len(self.pages()), 1)
+        before = self.hb_state()
+        self.assertIsNotNone(before["episode"])
+        fresh = json.dumps({"source": "peer-probe", "at": iso(time.time() - 60),
+                            "host": "peer-a"})
+        self.assertEqual(len(fresh), (self.tree / HEARTBEAT).stat().st_size)  # same size
+        tool = load_tool()
+        env = {**self.env, "FAKE_PULL_MTIME": str(self.mtime)}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(tool, "become_subreaper", lambda: False), \
+                rewritten_during_read(self.tree / HEARTBEAT, fresh) as done, \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            rc = tool.main()
+        self.assertEqual(done, [True], "the rewrite never ran")
+        self.assertEqual(rc, 0)
+        after = self.hb_state()
+        self.assertEqual(after["last_read"], "malformed")
+        self.assertIsNone(after["last_sha256"])  # its bytes were not judged
+        self.assertEqual(after["last_at"], before["last_at"])
+        self.assertIsNotNone(after["episode"])
+        self.assertEqual(self.inbox_names(HB_CLEARED_RE), [])
+        self.assertFalse(any("cleared" in p for p in self.pages()))
+
+
+ALERT ="to-hl/artifacts/alpha/2026.12.01 a Alert Disk Full.md"
 ALERT_TWO = "to-hl/artifacts/beta/2026.12.01 b Queue Page Notice.txt"
 ALERT_GLOB = "* Alert *.md:* Page Notice.txt"  # two made-up name forms
 

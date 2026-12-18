@@ -255,8 +255,10 @@ defect, so every check would fail and nothing would be delivered.
   file is never read, by this check either. Good sets `last_at` in `heartbeat.json` in the state
   folder. Absent is recorded as missing. Anything else is malformed: another or a missing key,
   a value that is not a string, bad JSON, an `at` with no zone or more than 5 min ahead, a
-  link, not a regular file, more than 4 KiB, or not the file the check passed. It is read
-  once, and the bytes judged are the bytes hashed: `last_sha256` in `heartbeat.json`. The
+  link, not a regular file, more than 4 KiB, or not the file the check passed. The open file
+  must match the check's snapshot (inode, size, times) both before and after the read, so bytes
+  rewritten in place during the read are malformed and never judged. It is read once, and the
+  bytes judged are the bytes hashed: `last_sha256` in `heartbeat.json`. The
   heartbeat file gets no pointer and no copy: the tool reads it, no seat does.
 - **Judge.** On every run that reached the pull, whatever its result. The heartbeat is stale
   when the last good one is more than 30 min old (`STALE_AFTER`), when the last read gave
@@ -350,7 +352,8 @@ to start, and page nothing, exactly when a missing pull command or push guard st
   relay is also stale or failed, the one page names both causes.
 
 Malformed covers bad JSON, other keys or types, a time with no zone or more than 5 min ahead,
-a link, and a file that is not regular.
+a link, a file that is not regular, and a file that changed during the read (its inode, size or
+times differ after the read from before it).
 
 **Page.** A dead relay runs the page command with one line naming the peer, the cause and the
 age, and writes `YYYY-MM-DD-HHMM-from-exchange-relay-watch-<peer>.md` into the inbox. Once per

@@ -461,10 +461,25 @@ def page(page_cmd: Path, line: str, log) -> str | None:
     return timed_result(rc, timed_out, PAGE_TIMEOUT)
 
 
-def read_small(path: Path, limit: int) -> tuple[str, bytes | None, os.stat_result | None]:
+def snap(st: os.stat_result) -> tuple:
+    """What shows that a file changed: inode, size, modification and change times."""
+    return st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def steady(before: os.stat_result, after: os.stat_result, seen: tuple | None = None) -> bool:
+    """Whether bytes read from one open file between two fstats of it are that file's bytes:
+    the fstat after the read equals the one before it and, when given, the check's snapshot
+    `seen` (a `snap`). A test made only before the read passes bytes that a writer changed
+    during it."""
+    return snap(before) == snap(after) and (seen is None or snap(after) == seen)
+
+
+def read_small(path: Path, limit: int, seen: tuple | None = None
+               ) -> tuple[str, bytes | None, os.stat_result | None]:
     """A small file read whole, never through a link: ("missing", None, None); ("malformed",
-    None, None) for a link, a file that is not regular, or one over `limit` bytes; or ("read",
-    its bytes, its fstat taken before the read)."""
+    None, None) for a link, a file that is not regular, one over `limit` bytes, or one that
+    is not `steady` across the read (and so, when `seen` is given, not the file the check
+    passed); or ("read", its bytes, its fstat)."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NOCTTY | os.O_NONBLOCK)
     except FileNotFoundError:
@@ -478,8 +493,11 @@ def read_small(path: Path, limit: int) -> tuple[str, bytes | None, os.stat_resul
         data = b""
         while len(data) <= limit and (chunk := os.read(fd, limit + 1)):
             data += chunk
+        after = os.fstat(fd)
     except OSError:
         return "malformed", None, None
     finally:
         os.close(fd)
-    return ("malformed", None, None) if len(data) > limit else ("read", data, st)
+    if len(data) > limit or not steady(st, after, seen):
+        return "malformed", None, None
+    return "read", data, after

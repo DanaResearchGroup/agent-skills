@@ -6,6 +6,9 @@ clock by writing those times relative to now. The page command is a fake that re
 Peer and plane names are synthetic.
 """
 
+import contextlib
+import importlib.machinery
+import importlib.util
 import json
 import os
 import re
@@ -17,6 +20,9 @@ import time
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
+
+from readrace import rewritten_during_read
 
 HERE = Path(__file__).resolve().parent
 BIN = HERE.parent / "bin"
@@ -188,6 +194,51 @@ class TestDeadRelay(WatchBase):
         r = self.watch()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(len(self.pages()), 2)
+
+
+class TestReadRace(WatchBase):
+    """The stamp and the run status count only when the file is unchanged across the read: a
+    fresh time written in place during the read does not clear a dead-relay episode."""
+
+    def watch_in_process(self, path: Path, text: str) -> int:
+        sys.dont_write_bytecode = True
+        loader = importlib.machinery.SourceFileLoader("exchange_relay_watch_tool", str(TOOL))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        tool = importlib.util.module_from_spec(spec)
+        loader.exec_module(tool)
+        # A real file: the page command writes to this process's stderr by its fd.
+        with open(self.tmp / "watch.out", "w") as out, \
+                mock.patch.dict(os.environ, self.env, clear=True), \
+                rewritten_during_read(path, text) as done, \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            rc = tool.main([])
+        self.assertEqual(done, [True], "the rewrite never ran")
+        return rc
+
+    def assertNotCleared(self):
+        self.assertEqual(self.notes(CLEARED_RE), [])
+        self.assertFalse(any("cleared" in p for p in self.pages()))
+        self.assertIsNotNone(json.loads((self.state / STATE_FILE).read_text())["episode"])
+
+    def test_a_stamp_rewritten_during_its_read_is_malformed(self):
+        self.stamp(31 * 60)
+        self.assertPagedOnce("stamp", "stale")
+        path = self.tree / ".last-transfer"
+        fresh = iso(60) + "\n"
+        self.assertEqual(len(fresh), path.stat().st_size)  # same size
+        self.watch_in_process(path, fresh)
+        self.assertNotCleared()
+        self.assertIn("malformed", self.pages()[-1])
+
+    def test_a_status_rewritten_during_its_read_is_malformed(self):
+        self.last_run(60, ok=False, step="check", code=1)
+        self.assertPagedOnce("failed", "check")
+        path = self.state / "last-run.json"
+        fresh = json.dumps({"at": iso(60), "ok": True, "step": None, "exit": 0})
+        fresh = fresh.ljust(path.stat().st_size)  # the same size, as JSON allows
+        self.watch_in_process(path, fresh)
+        self.assertNotCleared()
+        self.assertIn("malformed", self.pages()[-1])
 
 
 class TestAlive(WatchBase):

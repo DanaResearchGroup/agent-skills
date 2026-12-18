@@ -62,8 +62,8 @@ import exchangelib as xl  # noqa: E402
 from pulllib import (  # noqa: E402
     INBOX, REMIND, STATE, STATUS, Config, Refused, Run, age_text, errname,
     become_subreaper, notice_due, notice_within, page, parse_iso, peer_name, read_config,
-    read_small, result_of, run_timed, send_notice, take_lock, timed_result, usable, write_json,
-    write_new)
+    read_small, result_of, run_timed, send_notice, snap, steady, take_lock, timed_result, usable,
+    write_json, write_new)
 
 PROG = "exchange-pull"
 PULL_CHECK = Path(__file__).resolve().parent / "exchange-pull-check"
@@ -148,8 +148,7 @@ def inbound_files(cfg: Config) -> dict[str, tuple]:
             with contextlib.suppress(OSError):
                 st = os.lstat(path)
                 if stat.S_ISREG(st.st_mode):
-                    out[path.relative_to(cfg.tree).as_posix()] = (
-                        st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+                    out[path.relative_to(cfg.tree).as_posix()] = snap(st)
     return out
 
 
@@ -215,18 +214,13 @@ def hash_file(path: Path, seen: tuple) -> tuple[str, int]:
         after = os.fstat(fd)
     finally:
         os.close(fd)
-    now = (after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)
-    if now != seen or (before.st_ino, before.st_size, before.st_mtime_ns) != seen[:3]:
+    if not steady(before, after, seen):
         raise Failed("deliver", "a file changed after the check")
     return digest.hexdigest(), after.st_size
 
 
 class Changed(Exception):
     """The source is not the file the check passed, or its copy is not those bytes."""
-
-
-def snap(st: os.stat_result) -> tuple:
-    return st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
 def read_chunk(fd: int) -> bytes:
@@ -288,7 +282,8 @@ def take_copy(folder: Path, path: Path, seen: tuple, sha: str) -> Path:
     src = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NOCTTY | os.O_NONBLOCK)
     tmp = folder / f".tmp.{os.getpid()}.{sha[:12]}"
     try:
-        if snap(os.fstat(src)) != seen:
+        before = os.fstat(src)
+        if snap(before) != seen:
             raise Changed
         dst = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         try:
@@ -298,7 +293,7 @@ def take_copy(folder: Path, path: Path, seen: tuple, sha: str) -> Path:
                 view = memoryview(chunk)
                 while view:
                     view = view[os.write(dst, view):]
-            if snap(os.fstat(src)) != seen or digest.hexdigest() != sha:
+            if not steady(before, os.fstat(src), seen) or digest.hexdigest() != sha:
                 raise Changed
             os.fchmod(dst, 0o444)
             os.fsync(dst)
@@ -430,17 +425,19 @@ def read_heartbeat(cfg: Config, take: list[str], seen: dict[str, tuple],
                    run: Run) -> tuple[str, float | None, str | None]:
     """Only on a run whose check exited 0, and only the file a `take in:` line names: a held
     file is never read. Read once; the bytes judged are the bytes hashed. ("good", at, sha256),
-    ("missing", None, None) or ("malformed", None, sha256 or None)."""
+    ("missing", None, None) or ("malformed", None, sha256 or None). The bytes count only when
+    the file is the one the check passed both before and after the read (`steady`): a file
+    rewritten in place during the read is malformed, and its bytes are not judged."""
     rel = cfg.heartbeat
     path = cfg.tree / rel
     if rel not in take:
         # On exit 0 every file under to-hl/ is named, so what is there unnamed is no file.
         return ("malformed" if os.path.lexists(path) else "missing"), None, None
-    kind, data, st = read_small(path, HB_MAX_BYTES)
+    if rel not in seen:
+        return "malformed", None, None  # not a file the check saw
+    kind, data, _ = read_small(path, HB_MAX_BYTES, seen[rel])
     if kind != "read":
         return kind, None, None
-    if snap(st) != seen.get(rel):
-        return "malformed", None, None  # not the file the check passed
     return (*parse_heartbeat(data, run.t), hashlib.sha256(data).hexdigest())
 
 
