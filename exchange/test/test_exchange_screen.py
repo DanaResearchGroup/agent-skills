@@ -1,0 +1,375 @@
+"""Tests for exchange/bin/exchange-screen. Run via exchange/test/ci.sh.
+
+Every term is synthetic and lives in a patterns file written per test; the real one is never
+read (PUSH_GUARD_PATTERNS always points at the test's file). The parity cases run the real
+push guard (`pre-push --match-lines` and `--match-index`) over the same patterns file; they skip
+where it is not installed. Fixtures are built at run time.
+"""
+
+import bz2
+import gzip
+import io
+import lzma
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+BIN = Path(__file__).resolve().parent.parent / "bin"
+SCREEN = BIN / "exchange-screen"
+PRE_PUSH = Path(os.environ.get("EXCHANGE_TEST_PRE_PUSH",
+                               Path.home() / ".claude/skills/push-guard/bin/pre-push"))
+ZSTD = shutil.which("zstd")
+
+CANARY = "zorblax"  # term 1
+PATTERNS = """\
+# synthetic terms only
+[always]
+zorblax
+quux[- ]?corp   # a regex
+\\<plugh\\>
+blörp
+frobs
+zz.zz
+[public]
+pubterm
+[public-owners]
+example-owner
+"""
+# The parity file adds a term that grep matches as empty text on any line with a word; pre-push
+# flags only a non-empty match (an `x` that ends a word).
+PARITY_PATTERNS = PATTERNS.replace("zz.zz\n", "zz.zz\nx*\\>\n")
+MEMBER = "membername"  # in every archive member's name; never printed
+HIT_RE = re.compile(r"(?P<path>.+): term (?P<term>[0-9]+): layer (?P<layer>[0-9.]+): "
+                    r"line (?P<line>[0-9]+)")
+
+
+def gz(data: bytes) -> bytes:
+    return gzip.compress(data, mtime=0)
+
+
+def tar_bytes(members: dict[str, bytes], compress=None) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.GNU_FORMAT) as tf:
+        for name, data in members.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            info.mtime = 0
+            tf.addfile(info, io.BytesIO(data))
+    raw = buf.getvalue()
+    return compress(raw) if compress else raw
+
+
+def zst(data: bytes) -> bytes:
+    return subprocess.run([ZSTD, "-q", "-c"], input=data, capture_output=True,
+                          check=True).stdout
+
+
+def stripped(data: bytes) -> bytes:
+    return data.replace(b"\0", b"").lower()
+
+
+def split_db(value_of, blob: bool) -> bytes:
+    """A SQLite file (1 KiB pages) whose one value holds the canary across a page boundary:
+    its NUL-stripped raw bytes do not hold it, so only the value read through sqlite3 does."""
+    for pad in range(800, 4000):
+        text = "." * pad + f" {CANARY} " + "." * 3000
+        conn = sqlite3.connect(":memory:")
+        conn.execute("PRAGMA page_size=1024")
+        conn.execute("CREATE TABLE t(v)")
+        conn.execute("INSERT INTO t VALUES (?)", (value_of(text),))
+        conn.commit()
+        data = conn.serialize()
+        conn.close()
+        if CANARY.encode() not in stripped(data):
+            return data
+    raise AssertionError("no split found")
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="exchange-screen-test-"))
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.patterns = self.tmp / "patterns.conf"
+        self.patterns.write_text(PATTERNS)
+        self.env = {**os.environ, "PUSH_GUARD_PATTERNS": str(self.patterns),
+                    "PYTHONDONTWRITEBYTECODE": "1"}
+
+    def put(self, name: str, data: bytes) -> Path:
+        p = self.tmp / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+        return p
+
+    def screen(self, *args, env=None) -> subprocess.CompletedProcess:
+        r = subprocess.run([sys.executable, str(SCREEN), *map(str, args)], capture_output=True,
+                           text=True, env={**self.env, **(env or {})})
+        self.assertNoLeak(r)
+        return r
+
+    def assertNoLeak(self, r):
+        out = (r.stdout + r.stderr).lower()
+        for needle in (CANARY, "quux", "plugh", "blörp", "frobs", MEMBER, "patterns.conf"):
+            self.assertNotIn(needle, out)
+        for line in r.stdout.splitlines():
+            self.assertRegex(line, r"^hit\t[0-9]+\t[0-9]+\t[0-9.]+\t[0-9]+$|^more\t" if
+                             line.startswith(("hit\t", "more\t")) else HIT_RE)
+        for line in r.stderr.splitlines():
+            self.assertRegex(line, r"^exchange-screen: (terms sha256 [0-9a-f]{64}|refused: .+)$")
+
+    def hits(self, r) -> set[tuple[str, int, str]]:
+        """(file name, term, layer) per hit line."""
+        return {(Path(m["path"]).name, int(m["term"]), m["layer"])
+                for m in map(HIT_RE.fullmatch, r.stdout.splitlines())}
+
+    def assertHit(self, name: str, data: bytes, layer: str, term: int = 1, *args):
+        path = self.put(name, data)
+        r = self.screen(*args, path)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn((name, term, layer), self.hits(r))
+
+    def assertClean(self, name: str, data: bytes, *args):
+        path = self.put(name, data)
+        r = self.screen(*args, path)
+        self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
+
+    def assertRefused(self, name: str, data: bytes, *args):
+        path = self.put(name, data)
+        r = self.screen(*args, path)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("refused", r.stderr)
+
+
+class TestParity(Base):
+    """Per line, the screen hits exactly where pre-push hits in any of its locales."""
+
+    LOCALES = (None, "C", "C.UTF-8")
+
+    def setUp(self):
+        super().setUp()
+        if not (PRE_PUSH.is_file() and os.access(PRE_PUSH, os.X_OK)):
+            self.skipTest(f"the push guard is not installed ({PRE_PUSH.name})")
+        self.patterns.write_text(PARITY_PATTERNS)
+
+    CORPUS = [
+        b"plain clean line",
+        b"ZorBlax at the start",
+        b"in the middle quux-corp here",
+        b"QUUXCORP",
+        b"plughs is not a whole word",
+        b"a PLUGH alone",
+        "BLÖRP folds only in UTF-8".encode(),
+        "blörp as listed".encode(),
+        "FROBſ long s folds only in UTF-8".encode(),
+        b"zz\xffzz dot over a byte that is not UTF-8, only in C",
+        b"zor\0blax split by a NUL",
+        b"\0\0\0",
+        b"x" * 200_000 + b" zorblax",
+        b"y" * 200_000,
+        b"box ends a word in x",
+        b"word only, an empty match",
+        "ZORBLAX".encode("utf-16-le"),
+        "café K clean".encode(),
+        b"",
+        b"a carriage return ends this plugh\r",
+        b"zorblax\r\r",
+        b"tail plugh",  # the last line, no newline after it
+    ]
+
+    def guard(self, mode: str, path: Path, locale) -> dict[int, int]:
+        """Line number to hit (match-lines: 1) or term index (match-index) per line."""
+        env = dict(self.env)
+        if locale:
+            env["LC_ALL"] = locale
+        r = subprocess.run([str(PRE_PUSH), mode, "always", str(path)], capture_output=True,
+                           env=env)
+        self.assertIn(r.returncode, (0, 1), r.stderr[-300:])
+        out = {}
+        for row in r.stdout.decode().splitlines():
+            cols = row.split("\t")
+            out[int(cols[-1])] = int(cols[0])
+        return out
+
+    def test_hit_lines_and_term_indexes_match_pre_push(self):
+        path = self.put("corpus.bin", b"\n".join(self.CORPUS))
+        r = self.screen("--machine", path)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        got = {}
+        for row in r.stdout.splitlines():
+            kind, k, term, layer, line = row.split("\t")
+            self.assertEqual((kind, k, layer), ("hit", "1", "0"))
+            got[int(line)] = int(term)
+        want: dict[int, int] = {}
+        for locale in self.LOCALES:
+            lines = self.guard("--match-lines", path, locale)
+            index = self.guard("--match-index", path, locale)
+            self.assertEqual(len(lines), len(self.CORPUS))
+            for n, hit in lines.items():
+                self.assertEqual(bool(hit), bool(index[n]), (locale, n))
+                if index[n]:
+                    want[n] = min(want.get(n, index[n]), index[n])
+        self.assertEqual(got, want)
+        # The corpus tells the locales apart, and has a line grep matches only as empty text.
+        c, utf8 = (set(k for k, v in self.guard("--match-lines", path, loc).items() if v)
+                   for loc in ("C", "C.UTF-8"))
+        self.assertTrue(c - utf8 and utf8 - c, (c, utf8))
+        self.assertNotIn(self.CORPUS.index(b"word only, an empty match") + 1, got)
+        self.assertIn(self.CORPUS.index(b"zor\0blax split by a NUL") + 1, got)
+
+    def test_folder_input_screens_each_file(self):
+        self.put("dir/a.txt", b"clean\n")
+        self.put("dir/sub/b.txt", b"see zorblax\n")
+        r = self.screen(self.tmp / "dir")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(self.hits(r), {("b.txt", 1, "0")})
+
+
+class TestLayers(Base):
+    """The canary is caught in each layer; the same file without it is clean."""
+
+    def test_raw(self):
+        self.assertHit("raw.bin", b"\x00\x01binary then zorblax\x02", "0")
+        self.assertClean("raw-clean.bin", b"\x00\x01binary then nothing\x02")
+
+    def test_tar_member_plain_and_in_each_compressor(self):
+        compressors = {"tar": None, "tgz": gz, "tbz": bz2.compress, "txz": lzma.compress}
+        if ZSTD:
+            compressors["tzst"] = zst
+        for ext, comp in compressors.items():
+            with self.subTest(ext):
+                layer = "0.2" if comp is None else "0.1.2"
+                members = {f"{MEMBER}-1.txt": b"clean\n", f"{MEMBER}-2.txt": b"a zorblax b\n"}
+                self.assertHit(f"t.{ext}", tar_bytes(members, comp), layer)
+                members[f"{MEMBER}-2.txt"] = b"a b\n"
+                self.assertClean(f"clean.{ext}", tar_bytes(members, comp))
+        if not ZSTD:
+            self.skipTest("zstd is not installed; its case did not run")
+
+    def test_member_header_name(self):
+        self.assertHit("named.tgz", tar_bytes({f"{CANARY}-{MEMBER}.txt": b"clean\n"}, gz),
+                       "0.1.0")
+        self.assertClean("named-clean.tgz", tar_bytes({f"{MEMBER}.txt": b"clean\n"}, gz))
+
+    def test_gz_inside_a_tar(self):
+        members = {f"{MEMBER}-1.txt": b"clean\n", f"{MEMBER}-2.gz": gz(b"x zorblax y\n")}
+        self.assertHit("nested.tar", tar_bytes(members), "0.2.1")
+        members[f"{MEMBER}-2.gz"] = gz(b"x y\n")
+        self.assertClean("nested-clean.tar", tar_bytes(members))
+
+    def test_zip_member(self):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(f"{MEMBER}.txt", b"zorblax " * 50)
+        self.assertNotIn(CANARY.encode(), stripped(buf.getvalue()))
+        self.assertHit("z.zip", buf.getvalue(), "0.1")
+
+    def test_sqlite_text_split_across_overflow_pages(self):
+        data = split_db(str, blob=False)
+        self.assertHit("text.sqlite", data, "0.1")
+        self.assertClean("text-clean.sqlite", data.replace(b" zor", b" xyz"))
+
+    def test_sqlite_blob_value(self):
+        data = split_db(lambda t: t.encode(), blob=True)
+        self.assertHit("blob.db", data, "0.1")
+
+    def test_sqlite_blob_holding_a_gz(self):
+        conn = sqlite3.connect(":memory:")
+        conn.execute("CREATE TABLE t(a, b)")
+        conn.execute("INSERT INTO t VALUES (?, ?)", ("clean", gz(b"zorblax\n")))
+        conn.commit()
+        data = conn.serialize()
+        self.assertNotIn(CANARY.encode(), stripped(data))
+        path = self.put("gzblob.db", data)
+        r = self.screen(path)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        # The value's own layer under the dump (0.1.<value>), decompressed (.1).
+        self.assertTrue(any(re.fullmatch(r"0\.1\.[0-9]+\.1", layer)
+                            for _, _, layer in self.hits(r)), r.stdout)
+
+    def test_sqlite_inside_a_tar(self):
+        data = split_db(str, blob=False)
+        self.assertHit("db.tgz", tar_bytes({f"{MEMBER}.db": data}, gz), "0.1.1.1")
+
+    def test_machine_mode_and_a_list_on_stdin(self):
+        a = self.put("a.txt", b"zorblax\n")
+        b = self.put("b.txt", b"clean\n")
+        r = subprocess.run([sys.executable, str(SCREEN), "--machine", "--files0-from", "-"],
+                           input=f"{b}\0{a}\0".encode(), capture_output=True, env=self.env)
+        self.assertEqual((r.returncode, r.stdout), (1, b"hit\t2\t1\t0\t1\n"))
+
+
+class TestFailClosed(Base):
+    """A layer that cannot be read whole refuses (exit 2), never passes."""
+
+    def test_truncated_tar(self):
+        members = {f"{MEMBER}-1.txt": b"a" * 3000, f"{MEMBER}-2.txt": b"b" * 3000}
+        data = tar_bytes(members)
+        self.assertRefused("mid.tar", data[:2000])  # inside a member
+        self.assertRefused("edge.tar", data[:512 + 3072])  # at a member boundary, no end block
+        self.assertRefused("header.tar", data[:512 + 3072 + 100])  # inside a header
+
+    def test_truncated_gz(self):
+        data = gz(os.urandom(5000))
+        self.assertRefused("cut.gz", data[:-10])
+        self.assertRefused("garbage.gz", data + b"not a stream")
+        self.assertClean("padded.gz", data + b"\0" * 7)  # gzip allows NUL padding
+
+    def test_truncated_bz2_and_xz(self):
+        for name, comp in (("cut.bz2", bz2.compress), ("cut.xz", lzma.compress)):
+            self.assertRefused(name, comp(os.urandom(5000))[:-10])
+
+    def test_bomb_past_the_ratio_or_size_cap(self):
+        data = gz(b"\0" * (20 << 20))
+        self.assertRefused("ratio.gz", data, "--max-ratio", "100")
+        self.assertRefused("size.gz", data, "--max-expand", str(2 << 20))
+        self.assertClean("fine.gz", data, "--max-ratio", "5000")
+
+    def test_depth_past_the_limit(self):
+        data = b"clean\n"
+        for _ in range(4):
+            data = gz(data)
+        self.assertRefused("deep.gz", data, "--max-depth", "3")
+        self.assertClean("deep-ok.gz", data, "--max-depth", "4")
+
+    def test_unsupported_compression(self):
+        self.assertRefused("x.lz4", b"\x04\x22\x4d\x18" + os.urandom(100))
+
+    def test_corrupt_sqlite(self):
+        data = bytearray(split_db(str, blob=False))
+        data[1024] = 0xFF  # the table's root page: no page type
+        self.assertRefused("bad.db", bytes(data))
+
+    def test_link_and_missing_path(self):
+        target = self.put("t.txt", b"clean\n")
+        (self.tmp / "link").symlink_to(target)
+        r = self.screen(self.tmp / "link", self.tmp / "missing")
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(r.stderr.count("refused"), 2)
+
+    def test_bad_patterns_file_refuses(self):
+        path = self.put("a.txt", b"clean\n")
+        for text in ("[always]\na*\n", "[always]\n(unclosed\n", "zorblax\n", "[other]\nx\n",
+                     "# nothing\n", "[public-owners]\nnot ok!\n"):
+            with self.subTest(text):
+                self.patterns.write_text(text)
+                r = self.screen(path)
+                self.assertEqual((r.returncode, r.stdout), (2, ""), r.stderr)
+        r = self.screen(path, env={"PUSH_GUARD_PATTERNS": str(self.tmp / "none.conf")})
+        self.assertEqual(r.returncode, 2)
+
+    def test_sha_line_names_the_patterns_file(self):
+        import hashlib
+        r = self.screen(self.put("a.txt", b"clean\n"))
+        sha = hashlib.sha256(self.patterns.read_bytes()).hexdigest()
+        self.assertEqual(r.stderr, f"exchange-screen: terms sha256 {sha}\n")
+
+
+if __name__ == "__main__":
+    unittest.main()

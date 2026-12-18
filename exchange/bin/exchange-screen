@@ -1,0 +1,1035 @@
+#!/usr/bin/env python3
+"""Screen files for the push guard's [always] terms, raw and decompressed, at grep speed.
+
+    exchange-screen [options] <path>...
+
+A path is a file, or a folder whose regular files are screened, walked in sorted order. Every
+byte is screened: each file's raw bytes, and every layer found inside it by magic bytes, never
+by name. A gzip, bzip2, xz or zstd stream is screened decompressed; a tar's member headers and
+each member; a zip's names and each member; a SQLite file's TEXT and BLOB values, read through
+sqlite3 opened read-only. A layer inside a layer is followed to `--max-depth`.
+
+The terms are the `[always]` section of the push guard's patterns file (`PUSH_GUARD_PATTERNS`,
+else `~/.config/push-guard/patterns.conf`), parsed as `pre-push` parses it. A line hits as it
+hits in `pre-push --match-lines always`: NUL bytes are removed, then each line is matched as a
+case-insensitive ERE, and hits when a term matches non-empty text in it. Matching runs in the
+caller's locale, in C and in C.UTF-8, and a line hits if it hits in any of them, so every line
+`pre-push` would flag in any of those locales is flagged.
+
+Exit 0 clean, 1 a term hits, 2 refused. A layer that cannot be opened or read whole is a
+refusal, never a pass. Stdout gets one line per hit:
+`<path>: term <index>: layer <dotted numbers>: line <n>`; stderr gets
+`exchange-screen: terms sha256 <hex>` and one line per refusal. No output holds a term, matched
+text, or a name from inside an archive. See the exchange skill, § The content screen.
+"""
+
+from __future__ import annotations
+
+import argparse
+import bisect
+import bz2
+import hashlib
+import io
+import lzma
+import os
+import re
+import select
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import tarfile
+import threading
+import zipfile
+import zlib
+from array import array
+from pathlib import Path
+from typing import Callable
+
+sys.dont_write_bytecode = True  # importing exchangelib leaves no __pycache__ in the skill
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import exchangelib as xl  # noqa: E402
+
+PROG = "exchange-screen"
+# What reads the bytes. grep is GNU grep at a fixed path, never one found on PATH.
+GREP = next((p for p in ("/usr/bin/grep", "/bin/grep") if os.access(p, os.X_OK)), "/usr/bin/grep")
+SED = next((p for p in ("/usr/bin/sed", "/bin/sed") if os.access(p, os.X_OK)), "/usr/bin/sed")
+ZSTD = next((p for p in ("/usr/bin/zstd", "/bin/zstd") if os.access(p, os.X_OK)), None) \
+    or shutil.which("zstd")
+UTF8_LOCALES = ("C.UTF-8", "C.utf8", "en_US.UTF-8", "en_US.utf8")
+
+CHUNK = 1 << 20  # bytes per read of a file, and per write to grep
+PULL = 1 << 16  # compressed bytes fed to a decoder at a time, so its ratio stays exact
+HEAD = 1024  # bytes read to know a layer's kind
+WINDOW = 1 << 16  # the last bytes a tar reader got, kept to see its end-of-archive block
+LINE_TEXT_CAP = 1 << 20  # a hit line longer than this is a hit with its term not resolved
+TEXT_BUDGET = 64 << 20  # hit line text kept per grep for resolving terms
+RATIO_FLOOR = 1 << 20  # a layer may expand past --max-ratio until it gives this many bytes
+HITS_SHOWN = 100  # hit lines printed per file; the rest are counted
+
+DEFAULT_MAX_DEPTH = 8
+DEFAULT_MAX_RATIO = 1000
+DEFAULT_MAX_EXPAND = 32 << 30  # decompressed bytes per file, all layers
+DEFAULT_MAX_SPOOL = 512 << 20  # a nested zip or SQLite file is read into memory up to this
+
+# Switches the gate-removed checks turn off by hand (exchange/test/test_exchange_screen.py).
+STRIP_NUL = True  # pre-push removes NUL bytes before it matches
+LAYERS = True  # look inside archives, compressed streams and SQLite files
+
+SECTION_RE = re.compile(rb"^\[([a-z-]+)\]$")
+OWNER_RE = re.compile(rb"^[A-Za-z0-9_.-]+$")
+GREP_ROW_RE = re.compile(rb"([0-9]+):")
+BZ2_RE = re.compile(rb"BZh[1-9](?:\x31\x41\x59\x26\x53\x59|\x17\x72\x45\x38\x50\x90)")
+TAR_MAGIC = b"ustar"
+# Formats it cannot open: a refusal, never a pass of the raw bytes alone.
+UNSUPPORTED = (
+    b"7z\xbc\xaf\x27\x1c",  # 7-Zip
+    b"Rar!\x1a\x07",  # RAR
+    b"\x04\x22\x4d\x18",  # LZ4 frame
+    b"\x02\x21\x4c\x18",  # LZ4 legacy
+    b"LZIP",  # lzip
+    b"\x1f\x9d",  # compress (.Z)
+    b"\x1f\xa0",  # LZH compress
+    b"\x1f\x8b",  # gzip with a method other than deflate (deflate is matched first)
+    b"\x89LZO\x00\r\n\x1a\n",  # lzop
+    b"MSCF",  # cabinet
+)
+
+
+class Refused(Exception):
+    """This file cannot be screened whole. The message names no term, text or inner name."""
+
+
+class Fatal(Exception):
+    """The screen itself cannot run (terms, grep, locale): every file is refused."""
+
+
+# The terms, as pre-push reads them.
+
+
+def patterns_path() -> str:
+    """`${PUSH_GUARD_PATTERNS:-"${HOME:-}/.config/push-guard/patterns.conf"}`, as in pre-push."""
+    return os.environ.get("PUSH_GUARD_PATTERNS") or \
+        f"{os.environ.get('HOME', '')}/.config/push-guard/patterns.conf"
+
+
+def grep_env(locale: str | None) -> dict[str, str]:
+    """The caller's environment (locale None) or one with LC_ALL set; no GREP_* variable."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GREP_")}
+    if locale is not None:
+        env["LC_ALL"] = locale
+    return env
+
+
+def caller_locale() -> str:
+    return os.environ.get("LC_ALL") or os.environ.get("LC_CTYPE") or os.environ.get("LANG") or "C"
+
+
+def utf8_locale() -> str:
+    """A UTF-8 locale whose case folding works here; Fatal when there is none."""
+    for name in UTF8_LOCALES:
+        try:
+            r = subprocess.run([GREP, "-q", "-i", "-e", "é"], input="É\n".encode(),
+                               env=grep_env(name), stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL)
+        except OSError:
+            raise Fatal("cannot run grep") from None
+        if r.returncode == 0:
+            return name
+    raise Fatal("no UTF-8 locale folds case here")
+
+
+def locales() -> list[str | None]:
+    """The caller's locale (None), then C and a UTF-8 locale when the caller's is neither."""
+    caller = caller_locale()
+    utf8 = utf8_locale()
+    out: list[str | None] = [None]
+    if caller not in ("C", "POSIX"):
+        out.append("C")
+    if caller != utf8:
+        out.append(utf8)
+    return out
+
+
+def feed_pipe(w: int, data: bytes) -> None:
+    """Write `data` to a pipe from a thread, so a long pattern list never blocks the caller."""
+    def write() -> None:
+        try:
+            with os.fdopen(w, "wb") as fh:
+                fh.write(data)
+        except OSError:
+            pass  # grep ended early; its exit code tells
+    threading.Thread(target=write, daemon=True).start()
+
+
+def start_grep(args: list[str], patterns: bytes, locale: str | None) -> subprocess.Popen:
+    """grep with its patterns on a pipe (`-f /dev/fd/N`), never in argv or a file."""
+    r, w = os.pipe()
+    try:
+        proc = subprocess.Popen([GREP, *args, "-f", f"/dev/fd/{r}"], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                pass_fds=(r,), env=grep_env(locale))
+    except OSError:
+        os.close(w)
+        raise Fatal("cannot run grep") from None
+    finally:
+        os.close(r)
+    feed_pipe(w, patterns)
+    return proc
+
+
+def run_grep(args: list[str], patterns: bytes, data: bytes, locale: str | None) -> tuple[int, bytes]:
+    proc = start_grep(args, patterns, locale)
+    out, _ = proc.communicate(data)
+    return proc.returncode, out
+
+
+def trim(values: list[bytes]) -> list[bytes]:
+    """Each value with leading and trailing [[:space:]] removed by sed in the caller's locale, as
+    pre-push trims (`sed 's/^[[:space:]]*//;s/[[:space:]]*$//'`)."""
+    if not values:
+        return []
+    try:
+        r = subprocess.run([SED, "s/^[[:space:]]*//;s/[[:space:]]*$//"],
+                           input=b"".join(v + b"\n" for v in values), capture_output=True,
+                           env=grep_env(None))
+    except OSError:
+        raise Fatal("cannot run sed") from None
+    out = r.stdout.split(b"\n")
+    if r.returncode != 0 or out.pop() != b"" or len(out) != len(values):
+        raise Fatal("cannot trim the patterns file")
+    return out
+
+
+def check_regex(term: bytes, locs: list[str | None]) -> None:
+    """Refuse a term that matches the empty line or that grep cannot read, in every locale."""
+    for loc in locs:
+        rc, _ = run_grep(["-E", "-i", "-q"], term + b"\n", b"\n", loc)
+        if rc == 0:
+            raise Fatal("a configured regex matches the empty string")
+        if rc != 1:
+            raise Fatal("a configured regex is malformed")
+
+
+def sha256_file(path: str) -> str | None:
+    try:
+        with open(path, "rb") as fh:
+            return hashlib.file_digest(fh, "sha256").hexdigest()
+    except OSError:
+        return None
+
+
+def read_terms(locs: list[str | None]) -> tuple[list[bytes], str]:
+    """The [always] terms in file order, and the sha256 of the bytes they came from.
+
+    Parsed as pre-push's parse_patterns parses: lines split at newlines (a last line without one
+    counts), NUL bytes dropped, one trailing carriage return dropped, `#` starts a comment, values
+    trimmed, `[always]`, `[public]` and `[public-owners]` sections, nothing before a section, an
+    owner shaped `[A-Za-z0-9_.-]+`, a term that is a valid ERE matching no empty line. The file is
+    hashed before and after the read; a change refuses.
+    """
+    path = patterns_path()
+    try:
+        if not stat.S_ISREG(os.stat(path).st_mode) or not os.access(path, os.R_OK):
+            raise OSError
+        with open(path, "rb") as fh:
+            data = fh.read()
+    except OSError:
+        raise Fatal("the patterns file is missing or unreadable") from None
+    sha = hashlib.sha256(data).hexdigest()
+    lines = data.split(b"\n")
+    if lines[-1] == b"":
+        lines.pop()
+    raw = []
+    for line in lines:
+        line = line.replace(b"\0", b"")
+        if line.endswith(b"\r"):
+            line = line[:-1]
+        raw.append(line.split(b"#", 1)[0])
+    always: list[bytes] = []
+    public = 0
+    section = None
+    for value in trim(raw):
+        if not value:
+            continue
+        m = SECTION_RE.match(value)
+        if m:
+            section = m[1]
+            if section not in (b"always", b"public", b"public-owners"):
+                raise Fatal("unknown section in the patterns file")
+            continue
+        if section is None:
+            raise Fatal("a patterns file entry appears before a section")
+        if section == b"public-owners":
+            if not OWNER_RE.match(value):
+                raise Fatal("malformed public owner entry")
+            continue
+        check_regex(value, locs)
+        if section == b"always":
+            always.append(value)
+        else:
+            public += 1
+    if not always and not public:
+        raise Fatal("the patterns file contains no patterns")
+    if sha256_file(path) != sha:
+        raise Fatal("the patterns file changed while it was read")
+    return always, sha
+
+
+# Matching: one grep per locale per nesting depth, fed the NUL-stripped bytes of every layer.
+
+
+class Sink:
+    """One stream to one grep per locale, each `grep -E -a -i -n`; hit lines come back.
+
+    Layers are written one after another as segments, each ending at a newline, so no line spans
+    two. `owners` maps a line of the stream back to (file ordinal, layer, first line).
+    """
+
+    def __init__(self, patterns: bytes, locs: list[str | None]):
+        self.procs: list[subprocess.Popen] = []
+        self.threads: list[threading.Thread] = []
+        self.found: list[tuple[array, dict[int, bytes | None], list[bool]]] = []
+        for loc in locs:
+            try:
+                proc = start_grep(["-E", "-a", "-i", "-n"], patterns, loc)
+            except Fatal:
+                self.kill()
+                raise
+            found = (array("Q"), {}, [False])
+            t = threading.Thread(target=self.collect, args=(proc.stdout, *found), daemon=True)
+            t.start()
+            self.procs.append(proc)
+            self.threads.append(t)
+            self.found.append(found)
+        self.line = 1  # the stream's line now being written
+        self.last = b"\n"
+        self.buf = bytearray()
+        self.starts: list[int] = []
+        self.owners: list[tuple[int, tuple[int, ...], int]] = []
+
+    @staticmethod
+    def collect(out, rows: array, texts: dict[int, bytes | None], bad: list[bool]) -> None:
+        """Read `<line>:<text>` rows; keep each line number, and its text within a budget."""
+        budget = TEXT_BUDGET
+        while True:
+            row = out.readline(LINE_TEXT_CAP + 32)
+            if not row:
+                return
+            m = GREP_ROW_RE.match(row)
+            if not m:
+                bad[0] = True
+                return
+            whole = row.endswith(b"\n")
+            while not row.endswith(b"\n"):  # a long line: skip the rest of it
+                row = out.readline(LINE_TEXT_CAP)
+                if not row:
+                    bad[0] = True
+                    return
+            n = int(m[1])
+            rows.append(n)
+            text = row[m.end():-1] if whole else None
+            if text is not None and len(text) <= budget:
+                budget -= len(text)
+                texts[n] = text
+            else:
+                texts[n] = None
+
+    def begin(self, owner: tuple[int, tuple[int, ...], int]) -> None:
+        self.terminate()
+        self.starts.append(self.line)
+        self.owners.append(owner)
+
+    def write(self, data: bytes) -> None:
+        if STRIP_NUL:
+            data = data.replace(b"\0", b"")
+        if not data:
+            return
+        self.buf += data
+        self.line += data.count(b"\n")
+        self.last = data[-1:]
+        if len(self.buf) >= CHUNK:
+            self.flush()
+
+    def terminate(self) -> None:
+        if self.last != b"\n":
+            self.write(b"\n")
+
+    def flush(self) -> None:
+        if not self.buf:
+            return
+        for proc in self.procs:
+            try:
+                proc.stdin.write(self.buf)
+            except (BrokenPipeError, ValueError):
+                raise Fatal("grep stopped reading") from None
+        self.buf.clear()
+
+    def where(self, line: int) -> tuple[int, tuple[int, ...], int]:
+        """(file ordinal, layer, line in the layer) of a line of the stream."""
+        i = bisect.bisect_right(self.starts, line) - 1
+        k, layer, first = self.owners[i]
+        return k, layer, first + line - self.starts[i]
+
+    def close(self) -> dict[int, bytes | None]:
+        """End the stream; every hit line, with its text where it was kept."""
+        self.terminate()
+        self.flush()
+        for proc in self.procs:
+            try:
+                proc.stdin.close()
+            except BrokenPipeError:
+                raise Fatal("grep stopped reading") from None
+        hits: dict[int, bytes | None] = {}
+        for proc, t, (rows, texts, bad) in zip(self.procs, self.threads, self.found):
+            t.join()
+            proc.wait()
+            if bad[0] or proc.returncode not in (0, 1) or (proc.returncode == 0) != bool(rows):
+                raise Fatal("grep failed")
+            for n in rows:
+                if hits.get(n) is None:
+                    hits[n] = texts.get(n)
+        return hits
+
+    def kill(self) -> None:
+        for proc in self.procs:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+
+def resolve(texts: list[bytes], terms: list[bytes], locs: list[str | None]) -> list[int]:
+    """Per hit line, the index of the first term that matches non-empty text in it, in any locale
+    (pre-push's match_term_index), or 0 when none does (grep matched only empty text)."""
+    best = [0] * len(texts)
+    if not texts:
+        return best
+    payload = b"".join(t + b"\n" for t in texts)
+    for loc in locs:
+        for index, term in enumerate(terms, 1):
+            rc, out = run_grep(["-E", "-a", "-i", "-o", "-n"], term + b"\n", payload, loc)
+            if rc not in (0, 1):
+                raise Fatal("grep failed")
+            for row in out.split(b"\n"):
+                m = GREP_ROW_RE.match(row)
+                if m:
+                    i = int(m[1]) - 1
+                    if 0 <= i < len(texts) and (best[i] == 0 or index < best[i]):
+                        best[i] = index
+    return best
+
+
+# Reading layers.
+
+
+def kind_of(head: bytes) -> str | None:
+    """A layer's kind by its magic bytes; None for bytes screened as they are."""
+    if not LAYERS:
+        return None
+    if head.startswith(b"SQLite format 3\0"):
+        return "sqlite"
+    if head.startswith(b"\x1f\x8b\x08"):
+        return "gz"
+    if BZ2_RE.match(head):
+        return "bz2"
+    if head.startswith(b"\xfd7zXZ\0"):
+        return "xz"
+    if head.startswith(b"\x28\xb5\x2f\xfd") or (
+            len(head) >= 4 and 0x50 <= head[0] <= 0x5f and head[1:4] == b"\x2a\x4d\x18"):
+        return "zst"
+    if head[:4] in (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"):
+        return "zip"
+    if any(head.startswith(m) for m in UNSUPPORTED):
+        return "unsupported"
+    if head[257:262] == TAR_MAGIC:
+        return "tar"
+    return None
+
+
+def dotted(layer: tuple[int, ...]) -> str:
+    return ".".join(map(str, layer))
+
+
+class Tee:
+    """Reads a layer's bytes from `src`, writing each byte to the sink once, as it is read."""
+
+    def __init__(self, src, sink: Sink):
+        self.src, self.sink = src, sink
+        self.head = b""  # read by peek, not yet given out
+        self.given = 0  # bytes given out
+        self.window = bytearray()  # the last WINDOW bytes given out
+        self.eof = False
+
+    def _pull(self, n: int) -> bytes:
+        if self.eof:
+            return b""
+        data = self.src.read(n)
+        if not data:
+            self.eof = True
+            return b""
+        self.sink.write(data)
+        return data
+
+    def peek(self, n: int) -> bytes:
+        while len(self.head) < n:
+            data = self._pull(n - len(self.head))
+            if not data:
+                break
+            self.head += data
+        return self.head[:n]
+
+    def read(self, n: int = -1) -> bytes:
+        if n is None or n < 0:
+            n = CHUNK
+        if self.head:
+            data, self.head = self.head[:n], self.head[n:]
+        else:
+            data = self._pull(n)
+        self.given += len(data)
+        self.window += data
+        if len(self.window) > WINDOW:
+            del self.window[:len(self.window) - WINDOW]
+        return data
+
+    def drain(self) -> None:
+        while self.read(CHUNK):
+            pass
+
+    def zero_block_at(self, offset: int) -> bool:
+        """Whether the 512 bytes at `offset` were given out, and are all zero."""
+        start = self.given - len(self.window)
+        if offset < start or offset + tarfile.BLOCKSIZE > self.given:
+            return False
+        return not any(self.window[offset - start:offset - start + tarfile.BLOCKSIZE])
+
+
+class Ctx:
+    """One file's screen: its ordinal and the caps that bound what its layers expand to."""
+
+    def __init__(self, k: int, max_ratio: float, max_expand: int):
+        self.k, self.max_ratio, self.max_expand = k, max_ratio, max_expand
+        self.expanded = 0
+
+    def expand(self, more: int, out: int, packed: int, layer: tuple[int, ...]) -> None:
+        self.expanded += more
+        if self.expanded > self.max_expand:
+            raise Refused(f"layer {dotted(layer)}: decompressed bytes past the size cap "
+                          f"({self.max_expand})")
+        if out > RATIO_FLOOR and out > self.max_ratio * max(packed, 1):
+            raise Refused(f"layer {dotted(layer)}: expands past the ratio cap "
+                          f"({self.max_ratio:g})")
+
+
+class Counted:
+    """A reader that counts what it gives; a decompressed zip member counts against the caps."""
+
+    def __init__(self, src, ctx: Ctx, layer: tuple[int, ...], packed: int | None):
+        self.src, self.ctx, self.layer, self.packed = src, ctx, layer, packed
+        self.n = 0
+
+    def read(self, n: int = -1) -> bytes:
+        data = self.src.read(CHUNK if n is None or n < 0 else n)
+        self.n += len(data)
+        if self.packed is not None:
+            self.ctx.expand(len(data), self.n, self.packed, self.layer)
+        return data
+
+
+class StreamDecoder:
+    """gzip, bzip2 or xz bytes in, the decompressed stream out; one stream after another.
+
+    It ends only at the end of its input, after a complete stream. Between and after streams it
+    allows NUL padding; any other byte that does not start a new stream refuses, as does input
+    that ends inside a stream.
+    """
+
+    NEW: dict[str, Callable] = {
+        "gz": lambda: zlib.decompressobj(31),
+        "bz2": bz2.BZ2Decompressor,
+        "xz": lambda: lzma.LZMADecompressor(lzma.FORMAT_XZ),
+    }
+
+    def __init__(self, src, kind: str, ctx: Ctx, layer: tuple[int, ...]):
+        self.src, self.kind, self.ctx, self.layer = src, kind, ctx, layer
+        self.dec = self.NEW[kind]()
+        self.pending = b""  # input not yet given to the decoder
+        self.src_eof = False
+        self.done = False
+        self.packed = 0
+        self.out = 0
+
+    def _pull(self) -> bool:
+        if self.src_eof:
+            return False
+        data = self.src.read(PULL)
+        if not data:
+            self.src_eof = True
+            return False
+        self.pending += data
+        self.packed += len(data)
+        return True
+
+    def _next_stream(self) -> bool:
+        """After a stream's end: start the next one, or end at the input's end."""
+        self.pending = self.dec.unused_data + self.pending
+        while True:
+            self.pending = self.pending.lstrip(b"\0")
+            if len(self.pending) >= HEAD or (self.src_eof and self.pending):
+                break
+            if not self._pull():
+                if not self.pending:
+                    self.done = True
+                    return False
+        if kind_of(self.pending[:HEAD]) != self.kind:
+            raise Refused(f"layer {dotted(self.layer)}: bytes after the compressed stream")
+        self.dec = self.NEW[self.kind]()
+        return True
+
+    def read(self, n: int = -1) -> bytes:
+        while not self.done:
+            if self.dec.eof:
+                if not self._next_stream():
+                    break
+                continue
+            if self.kind == "gz":
+                if not self.pending and not self._pull():
+                    raise Refused(f"layer {dotted(self.layer)}: the gz stream is truncated")
+                data = self.dec.decompress(self.pending, CHUNK)
+                self.pending = self.dec.unconsumed_tail
+            elif self.dec.needs_input:
+                if not self.pending and not self._pull():
+                    raise Refused(f"layer {dotted(self.layer)}: the {self.kind} stream is "
+                                  "truncated")
+                data = self.dec.decompress(self.pending, CHUNK)
+                self.pending = b""
+            else:
+                data = self.dec.decompress(b"", CHUNK)
+            if data:
+                self.out += len(data)
+                self.ctx.expand(len(data), self.out, self.packed, self.layer)
+                return data
+        return b""
+
+    def close(self) -> None:
+        pass
+
+
+class ProcDecoder:
+    """zstd bytes in, through `zstd -d`, the decompressed stream out; exit 0 or refused."""
+
+    def __init__(self, src, ctx: Ctx, layer: tuple[int, ...]):
+        if not ZSTD:
+            raise Refused(f"layer {dotted(layer)}: zstd is not installed")
+        self.src, self.ctx, self.layer = src, ctx, layer
+        try:
+            self.proc = subprocess.Popen([ZSTD, "-d", "-c", "-q", "--no-progress"],
+                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         stderr=subprocess.DEVNULL)
+        except OSError:
+            raise Refused(f"layer {dotted(layer)}: cannot run zstd") from None
+        self.inp, self.outp = self.proc.stdin.fileno(), self.proc.stdout.fileno()
+        os.set_blocking(self.inp, False)
+        self.pending = b""
+        self.src_eof = False
+        self.done = False
+        self.packed = 0
+        self.out = 0
+
+    def read(self, n: int = -1) -> bytes:
+        while not self.done:
+            wlist = [] if self.proc.stdin.closed else [self.inp]
+            readable, writable, _ = select.select([self.outp], wlist, [])
+            if writable:
+                if not self.pending and not self.src_eof:
+                    self.pending = self.src.read(PULL)
+                    self.packed += len(self.pending)
+                    self.src_eof = not self.pending
+                if self.pending:
+                    try:
+                        self.pending = self.pending[os.write(self.inp, self.pending):]
+                    except BlockingIOError:
+                        pass
+                    except BrokenPipeError:
+                        self.proc.stdin.close()
+                else:
+                    self.proc.stdin.close()
+            if readable:
+                data = os.read(self.outp, CHUNK)
+                if not data:
+                    self.done = True
+                    if self.proc.wait() != 0 or not self.src_eof or self.pending:
+                        raise Refused(f"layer {dotted(self.layer)}: the zst stream is truncated "
+                                      "or corrupt")
+                    break
+                self.out += len(data)
+                self.ctx.expand(len(data), self.out, self.packed, self.layer)
+                return data
+        return b""
+
+    def close(self) -> None:
+        if self.proc.poll() is None:
+            self.proc.kill()
+        self.proc.wait()
+        for f in (self.proc.stdin, self.proc.stdout):
+            if not f.closed:
+                f.close()
+
+
+class Screen:
+    def __init__(self, terms: list[bytes], locs: list[str | None], args: argparse.Namespace):
+        self.patterns = b"".join(t + b"\n" for t in terms)
+        self.locs = locs
+        self.max_depth, self.max_spool = args.max_depth, args.max_spool
+        self.max_ratio, self.max_expand = args.max_ratio, args.max_expand
+        self.sinks: list[Sink] = []
+        self.layer: tuple[int, ...] = (0,)  # the layer being read, for a refusal's message
+
+    def sink(self, depth: int) -> Sink:
+        while len(self.sinks) <= depth:
+            self.sinks.append(Sink(self.patterns, self.locs))
+        return self.sinks[depth]
+
+    def file(self, k: int, path: str) -> None:
+        """Screen one regular file: its raw bytes and every layer in it. The file must be the
+        same (device, inode, size, change and modify times) after the last read as before the
+        first, or it refuses."""
+        ctx = Ctx(k, self.max_ratio, self.max_expand)
+        self.layer = (0,)
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+        except OSError:
+            raise Refused("cannot open the file") from None
+        with os.fdopen(fd, "rb", buffering=0) as fh:
+            before = os.fstat(fd)
+            if not stat.S_ISREG(before.st_mode):
+                raise Refused("not a regular file")
+            os.set_blocking(fd, True)
+            try:
+                self.node(fh, 0, (0,), ctx, top=fh)
+            finally:
+                for sink in self.sinks:
+                    sink.terminate()
+            after = os.fstat(fd)
+        if stamp(before) != stamp(after):
+            raise Refused("the file changed while it was read")
+
+    def node(self, src, depth: int, layer: tuple[int, ...], ctx: Ctx, top=None) -> None:
+        """Screen one layer's bytes as read from `src`, and every layer inside it."""
+        self.layer = layer
+        sink = self.sink(depth)
+        sink.begin((ctx.k, layer, 1))
+        tee = Tee(src, sink)
+        kind = kind_of(tee.peek(HEAD))
+        if kind is not None and depth >= self.max_depth:
+            raise Refused(f"layer {dotted(layer)}: nested past the depth limit ({self.max_depth})")
+        if kind == "unsupported":
+            raise Refused(f"layer {dotted(layer)}: an archive or compression it cannot open")
+        if kind in ("gz", "bz2", "xz", "zst"):
+            dec = ProcDecoder(tee, ctx, layer) if kind == "zst" else \
+                StreamDecoder(tee, kind, ctx, layer)
+            try:
+                self.node(dec, depth + 1, layer + (1,), ctx)
+            finally:
+                dec.close()
+        elif kind == "tar":
+            self.tar(tee, depth, layer, ctx)
+        elif kind in ("zip", "sqlite"):
+            if top is not None:
+                tee.drain()
+                top.seek(0)
+                handle = top
+            else:
+                handle = io.BytesIO(self.spool(tee, layer))
+            if kind == "zip":
+                self.zip(handle, depth, layer, ctx)
+            else:
+                self.sqlite(handle, top is not None, depth, layer, ctx)
+        self.layer = layer
+        tee.drain()
+        sink.terminate()
+
+    def spool(self, tee: Tee, layer: tuple[int, ...]) -> bytes:
+        buf = bytearray()
+        while True:
+            data = tee.read(CHUNK)
+            if not data:
+                return bytes(buf)
+            buf += data
+            if len(buf) > self.max_spool:
+                raise Refused(f"layer {dotted(layer)}: a nested zip or SQLite file over the "
+                              f"spool cap ({self.max_spool})")
+
+    def names(self, depth: int, layer: tuple[int, ...], ctx: Ctx, at: int,
+              names: list[str]) -> int:
+        """Write an archive's names for a member as lines of its listing, layer `<layer>.0`,
+        from line `at`; the next line's number."""
+        data = b"".join(n.encode("utf-8", "surrogateescape") + b"\n" for n in names if n)
+        if not data:
+            return at
+        sink = self.sink(depth + 1)
+        sink.begin((ctx.k, layer + (0,), at))
+        sink.write(data)
+        return at + data.replace(b"\0", b"").count(b"\n")
+
+    def tar(self, tee: Tee, depth: int, layer: tuple[int, ...], ctx: Ctx) -> None:
+        """Each member's header strings (layer `.0`) and contents (layer `.k`). The archive must
+        end in an end-of-archive block, so a cut at a member boundary refuses."""
+        listed = 1
+        try:
+            tf = tarfile.open(fileobj=tee, mode="r|", encoding="utf-8", errors="surrogateescape")
+        except tarfile.TarError:
+            raise Refused(f"layer {dotted(layer)}: not a readable tar") from None
+        k = 0
+        for member in tf:
+            k += 1
+            tf.members.clear()  # a stream of many members keeps none of them
+            listed = self.names(depth, layer, ctx, listed, [
+                member.name, member.linkname, member.uname, member.gname,
+                *(f"{key}={value}" for key, value in sorted(member.pax_headers.items()))])
+            if not member.isreg():
+                continue
+            counted = Counted(tf.extractfile(member), ctx, layer + (k,), None)
+            self.node(counted, depth + 1, layer + (k,), ctx)
+            self.layer = layer
+            if counted.n != member.size:
+                raise Refused(f"layer {dotted(layer + (k,))}: the tar member is truncated")
+        if not tee.zero_block_at(tf.offset):
+            raise Refused(f"layer {dotted(layer)}: the tar is truncated or has a bad header")
+
+    def zip(self, handle, depth: int, layer: tuple[int, ...], ctx: Ctx) -> None:
+        """Each member's names (layer `.0`) and contents (layer `.k`); encrypted refuses."""
+        try:
+            zf = zipfile.ZipFile(handle)
+        except (zipfile.BadZipFile, zipfile.LargeZipFile, ValueError):
+            raise Refused(f"layer {dotted(layer)}: not a readable zip") from None
+        with zf:
+            listed = self.names(depth, layer, ctx, 1,
+                                [zf.comment.decode("utf-8", "surrogateescape")])
+            for k, info in enumerate(zf.infolist(), 1):
+                listed = self.names(depth, layer, ctx, listed, [
+                    info.filename, info.comment.decode("utf-8", "surrogateescape"),
+                    info.extra.decode("latin-1")])
+                if info.flag_bits & 0x1:
+                    raise Refused(f"layer {dotted(layer + (k,))}: an encrypted zip member")
+                if info.is_dir():
+                    continue
+                packed = None if info.compress_type == zipfile.ZIP_STORED else info.compress_size
+                with zf.open(info) as fh:
+                    counted = Counted(fh, ctx, layer + (k,), packed)
+                    self.node(counted, depth + 1, layer + (k,), ctx)
+                self.layer = layer
+                if counted.n != info.file_size:
+                    raise Refused(f"layer {dotted(layer + (k,))}: the zip member is truncated")
+
+    def sqlite(self, handle, on_disk: bool, depth: int, layer: tuple[int, ...],
+               ctx: Ctx) -> None:
+        """Every TEXT and BLOB value of every table, one per line (layer `.1`). A value that is
+        an archive or a compressed stream is screened inside too (layer `.1.v`, v its ordinal
+        among the values). The raw pages went through this layer already."""
+        try:
+            if on_disk:  # the open file itself, never the name again
+                conn = sqlite3.connect(f"file:/proc/self/fd/{handle.fileno()}?mode=ro&immutable=1",
+                                       uri=True)
+            else:
+                data = bytearray(handle.getbuffer())
+                if data[18:20] == b"\x02\x02":  # WAL mode: read as a rollback-journal file
+                    data[18:20] = b"\x01\x01"
+                conn = sqlite3.connect(":memory:")
+                conn.deserialize(bytes(data))
+        except (sqlite3.Error, OverflowError):
+            raise Refused(f"layer {dotted(layer)}: not a readable SQLite file") from None
+        try:
+            self.sqlite_values(conn, depth, layer, ctx)
+        except sqlite3.Error:
+            raise Refused(f"layer {dotted(layer)}: the SQLite file cannot be read whole") from None
+        finally:
+            conn.close()
+
+    def sqlite_values(self, conn: sqlite3.Connection, depth: int, layer: tuple[int, ...],
+                      ctx: Ctx) -> None:
+        if conn.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+            raise Refused(f"layer {dotted(layer)}: the SQLite file fails its quick check")
+        tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+        conn.text_factory = bytes
+        dump = layer + (1,)
+        sink = self.sink(depth + 1)
+        sink.begin((ctx.k, dump, 1))
+        v = 0
+        for name in ["sqlite_master", *tables]:
+            quoted = '"' + name.replace('"', '""') + '"'
+            for row in conn.execute(f"SELECT * FROM {quoted}"):
+                for value in row:
+                    if not isinstance(value, bytes):
+                        continue
+                    v += 1
+                    sink.write(value)
+                    sink.write(b"\n")
+                    if kind_of(value[:HEAD]) is not None:
+                        self.node(io.BytesIO(value), depth + 2, dump + (v,), ctx)
+                        self.layer = layer
+        sink.terminate()
+
+
+def stamp(st: os.stat_result) -> tuple:
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def expand_paths(paths: list[str]) -> list[tuple[str, str | None]]:
+    """(path, refusal or None) per file: a file as given, a folder's regular files sorted."""
+    out: list[tuple[str, str | None]] = []
+    for path in paths:
+        try:
+            st = os.lstat(path)
+        except OSError:
+            out.append((path, "cannot read the path"))
+            continue
+        if stat.S_ISREG(st.st_mode):
+            out.append((path, None))
+        elif stat.S_ISDIR(st.st_mode):
+            out.extend(walk(path))
+        else:
+            out.append((path, "not a regular file or folder"))
+    return out
+
+
+def walk(root: str) -> list[tuple[str, str | None]]:
+    """A folder's regular files, sorted; any other entry (a link, a device) refuses."""
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        return [(root, "cannot read the folder")]
+    out: list[tuple[str, str | None]] = []
+    for name in names:
+        path = os.path.join(root, name)
+        try:
+            st = os.lstat(path)
+        except OSError:
+            out.append((path, "cannot read the path"))
+            continue
+        if stat.S_ISREG(st.st_mode):
+            out.append((path, None))
+        elif stat.S_ISDIR(st.st_mode):
+            out.extend(walk(path))
+        else:
+            out.append((path, "not a regular file or folder"))
+    return out
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(prog=PROG, description=__doc__.splitlines()[0])
+    ap.add_argument("paths", nargs="*", help="files or folders to screen")
+    ap.add_argument("--files0-from", metavar="FILE",
+                    help="also screen the NUL-separated paths in FILE (`-` for stdin)")
+    ap.add_argument("--machine", action="store_true",
+                    help="print `hit<TAB>k<TAB>term<TAB>layer<TAB>line` and "
+                         "`more<TAB>k<TAB>count`, k the file's ordinal, instead of paths")
+    ap.add_argument("--max-depth", type=int, default=DEFAULT_MAX_DEPTH,
+                    help=f"layers inside layers to follow (default {DEFAULT_MAX_DEPTH})")
+    ap.add_argument("--max-ratio", type=float, default=DEFAULT_MAX_RATIO,
+                    help=f"most a layer may expand, output over input, once past 1 MiB "
+                         f"(default {DEFAULT_MAX_RATIO})")
+    ap.add_argument("--max-expand", type=int, default=DEFAULT_MAX_EXPAND,
+                    help=f"most decompressed bytes per file (default {DEFAULT_MAX_EXPAND})")
+    ap.add_argument("--max-spool", type=int, default=DEFAULT_MAX_SPOOL,
+                    help=f"largest nested zip or SQLite file, read into memory (default "
+                         f"{DEFAULT_MAX_SPOOL})")
+    args = ap.parse_args(argv)
+    if args.max_depth < 0 or args.max_ratio <= 0 or args.max_expand <= 0 or args.max_spool <= 0:
+        ap.error("the caps must be positive")
+    return args
+
+
+def read_list(name: str) -> list[str]:
+    try:
+        data = sys.stdin.buffer.read() if name == "-" else Path(name).read_bytes()
+    except OSError:
+        raise Fatal("cannot read the --files0-from list") from None
+    parts = data.split(b"\0")
+    if parts[-1] == b"":
+        parts.pop()
+    return [os.fsdecode(p) for p in parts]
+
+
+def screen_all(screen: Screen, files: list[tuple[str, str | None]],
+               refused: dict[int, str]) -> list[tuple[int, tuple[int, ...], int, bytes | None]]:
+    """Screen every file; (file ordinal, layer, line, text or None) per hit line grep found."""
+    for k, (path, why) in enumerate(files, 1):
+        if why:
+            continue
+        try:
+            screen.file(k, path)
+        except Refused as e:
+            refused[k] = str(e)
+        except OSError:
+            refused[k] = f"layer {dotted(screen.layer)}: a read error"
+        except Fatal:
+            raise
+        except Exception as e:  # a parser's error: the layer cannot be read whole
+            refused[k] = f"layer {dotted(screen.layer)}: cannot be read whole " \
+                         f"({type(e).__name__})"
+    found = []
+    for sink in screen.sinks:
+        for line, text in sorted(sink.close().items()):
+            found.append((*sink.where(line), text))
+    return found
+
+
+def run(args: argparse.Namespace) -> int:
+    locs = locales()
+    terms, sha = read_terms(locs)
+    print(f"{PROG}: terms sha256 {sha}", file=sys.stderr)
+    paths = list(args.paths) + (read_list(args.files0_from) if args.files0_from else [])
+    files = expand_paths(paths)
+    refused = {k: why for k, (_, why) in enumerate(files, 1) if why}
+    screen = Screen(terms, locs, args)
+    try:
+        found = screen_all(screen, files, refused)
+    finally:
+        for sink in screen.sinks:
+            sink.kill()
+    known = [i for i, f in enumerate(found) if f[3] is not None]
+    index = dict(zip(known, resolve([found[i][3] for i in known], terms, locs)))
+    hits: dict[int, list[tuple[tuple[int, ...], int, int]]] = {}
+    for i, (k, layer, line, text) in enumerate(found):
+        term = index.get(i, 0)
+        if text is not None and term == 0:
+            continue  # grep matched empty text only; pre-push does not flag that
+        hits.setdefault(k, []).append((layer, line, term))
+    for k, (path, _) in enumerate(files, 1):
+        shown = xl.escape_path(path)
+        rows = sorted(hits.get(k, []))
+        for layer, line, term in rows[:HITS_SHOWN]:
+            if args.machine:
+                print(f"hit\t{k}\t{term}\t{dotted(layer)}\t{line}")
+            else:
+                print(f"{shown}: term {term}: layer {dotted(layer)}: line {line}")
+        if len(rows) > HITS_SHOWN:
+            more = len(rows) - HITS_SHOWN
+            print(f"more\t{k}\t{more}" if args.machine else f"{shown}: {more} more hits")
+        if k in refused:
+            print(f"{PROG}: refused: {shown}: {refused[k]}", file=sys.stderr)
+    if refused:
+        return 2
+    return 1 if hits else 0
+
+
+def main(argv: list[str]) -> int:
+    try:
+        args = parse_args(argv)
+    except SystemExit as e:
+        return 0 if not e.code else 2
+    sys.stdout.reconfigure(errors="backslashreplace")
+    sys.stderr.reconfigure(errors="backslashreplace")
+    try:
+        return run(args)
+    except Fatal as e:
+        print(f"{PROG}: refused: {e}", file=sys.stderr)
+        return 2
+    except Exception as e:  # a crash must not exit 1, which reads as a hit
+        print(f"{PROG}: could not run: {type(e).__name__}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
