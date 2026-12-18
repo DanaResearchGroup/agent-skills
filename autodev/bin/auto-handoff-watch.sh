@@ -672,16 +672,19 @@ wait_first_idle(){ # $1 timeout; 0 at the first reading that is not busy, 1 on t
   done
   return 1
 }
+# Look first, then test the deadline: a watcher descheduled past its deadline
+# (a loaded or suspended host) still gets one look, so a turn that already ended
+# is never reported as timed out (I-1119). The compaction wait below does the same.
 wait_turn_done(){ # $1 = since epoch, $2 = timeout: idle marker newer AND pane idle
   local since="$1" deadline=$(( $(date +%s) + $2 )) v
-  while [ "$(date +%s)" -lt "$deadline" ]; do
+  while :; do
     if [ -f "$STATE/$sid.idle" ]; then
       v=$(cat "$STATE/$sid.idle" 2>/dev/null || echo 0)
       if [ "${v:-0}" -gt "$since" ] 2>/dev/null && ! pane_busy; then return 0; fi
     fi
+    [ "$(date +%s)" -lt "$deadline" ] || return 1
     sleep "$POLL"
   done
-  return 1
 }
 
 # The pane is showing a question or prompt put to the HUMAN. Typing now would
@@ -1146,12 +1149,15 @@ if [ "$DRY" = 0 ]; then
       sleep 1
     done
   fi
+  # The deadline counts from t1, before the send: a slow send can use it all up.
+  # Look once even then (see wait_turn_done).
   deadline=$(( t1 + WAIT_COMPACT )); ok=0
-  while [ "$(date +%s)" -lt "$deadline" ]; do
+  while :; do
     if [ -f "$STATE/$sid.compacted" ]; then
       cv=$(cat "$STATE/$sid.compacted" 2>/dev/null || echo 0)
       [ "${cv:-0}" -gt "$t1" ] 2>/dev/null && { ok=1; break; }
     fi
+    [ "$(date +%s)" -lt "$deadline" ] || break
     sleep "$COMPACT_POLL"
   done
   if [ "$ok" != 1 ]; then abort_cycle "/compact did not complete within ${WAIT_COMPACT}s"; fi
