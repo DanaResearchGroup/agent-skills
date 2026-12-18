@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""A stand-in for push-guard's `pre-push --match-lines always -`, for the exchange tests.
+
+It holds two synthetic terms (never real ones) and answers per input line as the real match mode
+does: `<0|1><TAB><line number>`, exit 1 when a line hits, 0 when none does, 2 when refused. On
+stderr it prints what the real guard may print there (a sha line) plus its term word and its own
+path, so a test can prove the lint never shows its stderr.
+
+FAKE_PRE_PUSH_MODE breaks it on purpose: refuse (exit 2), short (one verdict too few), garbled
+(a verdict that is not `<0|1><TAB><n>`), noeol (the last verdict without its newline), liar
+(exit 0 although a line hits), hang (sleep past any time-out). FAKE_PRE_PUSH_LOG names a file
+that gets one line per call: the call's arguments, a tab, the count of lines it read, a tab, and
+the count of bytes it read on stdin. FAKE_PRE_PUSH_TERM adds one more synthetic term, matched as
+the real guard matches (a substring, any case), so a test can list a short term.
+"""
+
+import hashlib
+import os
+import re
+import sys
+import time
+
+TERMS = re.compile(r"(?<![a-z0-9])(?:zorblax|blörp)(?![a-z0-9])|quux[- ]?corp", re.IGNORECASE)
+TERMS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "zorblax-patterns.conf")
+
+
+def main() -> int:
+    mode = os.environ.get("FAKE_PRE_PUSH_MODE", "")
+    sha = hashlib.sha256(TERMS.pattern.encode()).hexdigest()
+    print(f"push-guard: terms sha256 {sha}", file=sys.stderr)
+    print(f"push-guard: read zorblax terms from {TERMS_FILE} ({os.path.abspath(__file__)})",
+          file=sys.stderr)
+    if sys.argv[1:] != ["--match-lines", "always", "-"]:
+        print("push-guard: REFUSED: usage", file=sys.stderr)
+        return 2
+    raw = sys.stdin.buffer.read()
+    data = raw.replace(b"\0", b"")
+    lines = data.split(b"\n")
+    if lines and lines[-1] == b"":
+        lines.pop()  # bash `read` sees no line after the last newline
+    log = os.environ.get("FAKE_PRE_PUSH_LOG")
+    if log:
+        with open(log, "a") as fh:
+            fh.write(" ".join(sys.argv[1:]) + f"\t{len(lines)}\t{len(raw)}\n")
+    if mode == "refuse":
+        print("push-guard: REFUSED: patterns file zorblax is malformed", file=sys.stderr)
+        return 2
+    if mode == "hang":
+        time.sleep(120)
+    extra = os.environ.get("FAKE_PRE_PUSH_TERM", "").lower()
+
+    def hit(line: bytes) -> bool:
+        text = line.decode("utf-8", "replace")
+        return bool(TERMS.search(text)) or bool(extra and extra in text.lower())
+
+    verdicts = [1 if hit(line) else 0 for line in lines]
+    rows = [f"{v}\t{n}\n" for n, v in enumerate(verdicts, 1)]
+    if mode == "short" and rows:
+        rows.pop()
+    if mode == "garbled" and rows:
+        rows[0] = "maybe\t1\n"
+    if mode == "noeol" and rows:
+        rows[-1] = rows[-1].rstrip("\n")
+    sys.stdout.write("".join(rows))
+    if mode == "liar":
+        return 0
+    return 1 if any(verdicts) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
