@@ -313,6 +313,27 @@ class TestLayers(Base):
         data = split_db(lambda t: t.encode(), blob=True)
         self.assertHit("blob.db", data, "0.2")
 
+    def test_sqlite_text_with_a_nul_bare_and_in_a_zip(self):
+        # The dump's quote() ends a TEXT value at its first NUL, so a TEXT value that holds a
+        # NUL is screened whole too (layer .2). Split across overflow pages, only that view
+        # holds the term; in one page, the raw bytes hold it as well.
+        for case, value_of in (("after", lambda t: t.replace(f" {CANARY}", f"\0 {CANARY}")),
+                               ("split", lambda t: t.replace(CANARY, "zor\0blax"))):
+            with self.subTest(case):
+                conn = sqlite3.connect(":memory:")
+                conn.execute("CREATE TABLE t(v)")
+                conn.execute("INSERT INTO t VALUES (?)", (value_of(f"a {CANARY} b"),))
+                conn.commit()
+                small = conn.serialize()
+                conn.close()
+                self.assertHit(f"nul-{case}-small.db", small, "0.2")
+                data = split_db(value_of, blob=False)
+                self.assertHit(f"nul-{case}.db", data, "0.2")
+                buf = io.BytesIO()
+                with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+                    zf.writestr("x.db", data)
+                self.assertHit(f"nul-{case}.zip", buf.getvalue(), "0.1.2")
+
     def test_sqlite_blob_holding_a_gz(self):
         conn = sqlite3.connect(":memory:")
         conn.execute("CREATE TABLE t(a, b)")
@@ -442,6 +463,99 @@ class TestMemberKinds(Base):
         self.assertEqual(r.returncode, 2)
         self.assertIn(("both.tar", 1, "0.1"), self.hits(r))
         self.assertEqual(self.refusals(r), [("0.2", 2, len(PNG), "b.png")])
+
+
+class TestSkippedBytes(Base):
+    """Bytes a parser would skip are read and screened: a zip member past its stated size, a zip
+    folder entry, a tar member of a type tarfile does not know. Such an entry that holds data
+    refuses the file and is named (I-1133 rework)."""
+
+    REFUSAL = re.compile(r"exchange-screen: refused: .*: layer (?P<layer>[0-9.]+): (?P<why>[^(]+) "
+                         r"\(member [0-9]+, (?P<size>[0-9]+) bytes, name (?P<name>.*)\)")
+    DATA = b"a zorblax b\n" * 10
+
+    def refusals(self, r) -> list[tuple[str, str, int, str]]:
+        return [(m["layer"], m["why"], int(m["size"]), m["name"])
+                for m in map(self.REFUSAL.fullmatch, r.stderr.splitlines()) if m]
+
+    @staticmethod
+    def zip_of(name: str, data: bytes, method=zipfile.ZIP_DEFLATED, stated=None,
+               crc=True) -> bytes:
+        """A one-entry zip; `stated` overwrites the size both headers give, and `crc=False`
+        zeroes the CRC they give."""
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr(zipfile.ZipInfo(name), data, compress_type=method)
+        raw = bytearray(buf.getvalue())
+        local, central = raw.find(b"PK\x03\x04"), raw.find(b"PK\x01\x02")
+        if stated is not None:
+            size = stated.to_bytes(4, "little")
+            raw[local + 22:local + 26] = raw[central + 24:central + 28] = size
+        if not crc:
+            raw[local + 14:local + 18] = raw[central + 16:central + 20] = bytes(4)
+        return bytes(raw)
+
+    @staticmethod
+    def typed_tar(kind: bytes, data: bytes) -> bytes:
+        """A tar whose first member has type `kind` and holds `data`, then a clean text file."""
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w", format=tarfile.GNU_FORMAT) as tf:
+            info = tarfile.TarInfo("m")
+            info.type, info.size = kind, len(data)
+            if kind in (tarfile.SYMTYPE, tarfile.LNKTYPE):
+                info.linkname = "x"
+            tf.addfile(info, io.BytesIO(data))
+            info = tarfile.TarInfo("after.txt")
+            info.size = 3
+            tf.addfile(info, io.BytesIO(b"ok\n"))
+        return buf.getvalue()
+
+    def test_a_zip_folder_entry_that_holds_data_refuses(self):
+        # Red at 827bf6a7: the folder entry was skipped unread, and this exited 0.
+        data = self.zip_of("adir/", self.DATA)
+        self.assertNotIn(CANARY.encode(), stripped(data))
+        r = self.screen(self.put("dir.zip", data))
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn(("dir.zip", 1, "0.1"), self.hits(r))
+        self.assertEqual(self.refusals(r),
+                         [("0.1", "a folder entry that holds data", len(self.DATA), "adir/")])
+        r = self.screen(self.put("dir-clean.zip", self.zip_of("adir/", b"clean\n")))
+        self.assertEqual((r.returncode, r.stdout), (2, ""), r.stderr)
+        self.assertEqual(self.refusals(r), [("0.1", "a folder entry that holds data", 6, "adir/")])
+
+    def test_an_empty_zip_folder_entry_passes(self):
+        for method in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            with self.subTest(method):
+                self.assertClean(f"empty-{method}.zip", self.zip_of("adir/", b"", method))
+
+    def test_a_zip_member_holding_more_than_its_stated_size_refuses(self):
+        # zipfile stops at the stated size; the stream is read to its end. With the CRC zeroed
+        # too, the stated size 0 cases were red at 827bf6a7 (exit 0).
+        for name in ("adir/", "a.txt"):
+            for crc in (True, False):
+                with self.subTest(name=name, crc=crc):
+                    data = self.zip_of(name, self.DATA, stated=0, crc=crc)
+                    self.assertRefused("past.zip", data)
+
+    def test_a_tar_member_of_an_unknown_type_that_holds_data_refuses(self):
+        # tarfile skips the data of a type it does not know. Red at 827bf6a7: exit 0.
+        packed = gz(self.DATA)
+        for kind in (b"Z", b"V", b"D"):
+            with self.subTest(kind):
+                r = self.screen(self.put("odd.tar", self.typed_tar(kind, packed)))
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn(("odd.tar", 1, "0.1.1"), self.hits(r))
+                self.assertEqual(self.refusals(r), [(
+                    "0.1", "a member of a type it does not know, that holds data", len(packed),
+                    "m")])
+        self.assertClean("odd-empty.tar", self.typed_tar(b"Z", b""))
+
+    def test_a_tar_link_folder_or_device_that_holds_data_refuses(self):
+        # tarfile reads such a member's data blocks as the next header, which is bad.
+        for kind in (tarfile.DIRTYPE, tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.FIFOTYPE,
+                     tarfile.CHRTYPE):
+            with self.subTest(kind):
+                self.assertRefused("dev.tar", self.typed_tar(kind, gz(self.DATA)))
 
 
 class TestFailClosed(Base):

@@ -137,7 +137,7 @@ stands for its regular files, walked in sorted order.
   | gzip, bzip2, xz, zstd stream | the stream decompressed (each concatenated stream) | `<layer>.1` |
   | tar (`ustar` magic) | each member's name, link name, owner, group and pax headers, one per line; each member's contents | `<layer>.0`, `<layer>.<member>` |
   | zip | the archive comment, each member's name, comment and extra field; each member's contents | `<layer>.0`, `<layer>.<member>` |
-  | SQLite file | its dump text, from Python's `Connection.iterdump()` on a read-only, immutable open (`mode=ro&immutable=1`); every BLOB value, one per line, since the dump writes a BLOB as hex; a BLOB that is itself a layer is opened too; `sqlite_master` (each entry's type, name, table name and SQL text) and every table's column names, one per line | `<layer>.1`, `<layer>.2`, `<layer>.2.<blob>`, `<layer>.3` |
+  | SQLite file | its dump text, from Python's `Connection.iterdump()` on a read-only, immutable open (`mode=ro&immutable=1`); every BLOB value, one per line, since the dump writes a BLOB as hex, and every TEXT value that holds a NUL byte, since the dump (`quote()`) ends one there; a BLOB that is itself a layer is opened too; `sqlite_master` (each entry's type, name, table name and SQL text) and every table's column names, one per line | `<layer>.1`, `<layer>.2`, `<layer>.2.<blob>`, `<layer>.3` |
 
   A file `x.tar.gz` thus has `0` (its raw bytes), `0.1` (the tar), `0.1.0` (the member names)
   and `0.1.<k>` (member k). Members count from 1 in archive order. A SQLite file's dump catches
@@ -156,17 +156,24 @@ stands for its regular files, walked in sorted order.
   layer <layer>: a member that is neither text nor SQLite (member <k>, <size> bytes, name
   <name>)`. The size is the member's size in the archive. The name prints only when its own
   lines in the listing (`<layer>.0`) hit no term; otherwise it prints as `[withheld]`.
-- **Fail closed.** It refuses (exit 2) a truncated or corrupt layer (a tar cut inside a member,
-  at a member boundary with no end-of-archive block, or inside a header; a stream that ends
-  early or has bytes after it other than NUL padding; a SQLite file that fails `PRAGMA
-  quick_check`), an encrypted zip member, a format it cannot open (7z, RAR, LZ4, lzip, `.Z`,
-  lzop, cabinet, gzip with a method other than deflate), a layer that expands past
-  `--max-ratio` (default 1000, once past 1 MiB) or a file whose layers expand past
-  `--max-expand` bytes (default 32 GiB), a nested zip or SQLite file over `--max-spool` bytes
-  (default 512 MiB; it is read into memory), nesting past `--max-depth` (every limit refuses;
-  none skips), a link or other
-  non-regular file, a read error, and a file that changed while it was read (same device, inode,
-  size and times before the first read and after the last).
+- **Members that hold data they should not.** A zip folder entry (a name ending in `/`) and a
+  tar member of a type Python's `tarfile` does not know (it skips such a member's data) are
+  read too, and when they hold any byte, the bytes are screened and the file refuses, named as
+  above: `a folder entry that holds data` or `a member of a type it does not know, that holds
+  data` in place of `a member that is neither text nor SQLite`. An empty folder entry passes,
+  stored or deflated. A tar link, folder or device that holds data refuses as a bad header:
+  `tarfile` reads its data blocks as the next header.
+- **Fail closed.** It refuses (exit 2) a truncated or corrupt layer (a tar cut inside a member, at a
+  member boundary with no end-of-archive block, or inside a header; a stream that ends early or has
+  bytes after it other than NUL padding; a SQLite file that fails `PRAGMA quick_check`), a zip
+  member whose stream holds more or fewer bytes than its header states (it is read to the stream's
+  end, past the stated size), an encrypted zip member, a format it cannot open (7z, RAR, LZ4, lzip,
+  `.Z`, lzop, cabinet, gzip with a method other than deflate), a layer that expands past
+  `--max-ratio` (default 1000, once past 1 MiB) or a file whose layers expand past `--max-expand`
+  bytes (default 32 GiB), a nested zip or SQLite file over `--max-spool` bytes (default 512 MiB; it
+  is read into memory), nesting past `--max-depth` (every limit refuses; none skips), a link or
+  other non-regular file, a read error, and a file that changed while it was read (same device,
+  inode, size and times before the first read and after the last).
 - **Output.** A hit names the caller's own path, the term's index and numbers only. It never
   prints a term or matched text. The one name from inside an archive it prints is a refused
   member's, and only one that hits no term (§ Members); any other refusal names the path and

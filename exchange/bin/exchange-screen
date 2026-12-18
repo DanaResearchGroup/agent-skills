@@ -7,10 +7,12 @@ A path is a file, or a folder whose regular files are screened, walked in sorted
 byte is screened: each file's raw bytes, and every layer found inside it by magic bytes, never
 by name. A gzip, bzip2, xz or zstd stream is screened decompressed; a tar's member headers and
 each member; a zip's names and each member; a SQLite file's dump text (`Connection.iterdump()`),
-its BLOB values and its schema (`sqlite_master`), read through sqlite3 opened read-only, and any
-`-wal`, `-shm` or `-journal` file beside it, raw. A layer inside a layer is followed to
-`--max-depth`. An archive member must be text (valid UTF-8 with no NUL byte) or a SQLite file,
-judged by what it decompresses to; any other member refuses the file and is named.
+its BLOB values, its TEXT values that hold a NUL byte (the dump ends one there) and its schema
+(`sqlite_master`), read through sqlite3 opened read-only, and any `-wal`, `-shm` or `-journal`
+file beside it, raw. A layer inside a layer is followed to `--max-depth`. An archive member must
+be text (valid UTF-8 with no NUL byte) or a SQLite file, judged by what it decompresses to; any
+other member refuses the file and is named. So does a zip folder entry, or a tar member of a type
+tarfile does not know, that holds data: its bytes are screened, then it refuses.
 
 The terms are the `[always]` section of the push guard's patterns file (`PUSH_GUARD_PATTERNS`,
 else `~/.config/push-guard/patterns.conf`), parsed as `pre-push` parses it. A line hits as it
@@ -22,8 +24,10 @@ caller's locale, in C and in C.UTF-8, and a line hits if it hits in any of them,
 Exit 0 clean, 1 a term hits, 2 refused. A layer that cannot be opened or read whole is a
 refusal, never a pass. Stdout gets one line per hit:
 `<path>: term <index>: layer <dotted numbers>: line <n>`; stderr gets
-`exchange-screen: terms sha256 <hex>` and one line per refusal. No output holds a term, matched
-text, or a name from inside an archive. See the exchange skill, § The content screen.
+`exchange-screen: terms sha256 <hex>` and one line per refusal. No output holds a term or
+matched text. The one name from inside an archive it prints is a refused member's, on stderr, and
+only when that name's own lines in the archive's listing hit no term; otherwise `[withheld]`
+stands in its place. See the exchange skill, § The content screen.
 """
 
 from __future__ import annotations
@@ -32,6 +36,7 @@ import argparse
 import bisect
 import bz2
 import codecs
+import copy
 import hashlib
 import io
 import lzma
@@ -510,12 +515,15 @@ class Tee:
 
 
 class Member:
-    """An archive member, for a refusal that names it: its layer, its size in the archive, and
-    where its name sits in the archive's listing (layer, first line, line count)."""
+    """An archive member, for a refusal that names it: its layer, its size in the archive,
+    where its name sits in the archive's listing (layer, first line, line count), and why it
+    refuses."""
 
     def __init__(self, layer: tuple[int, ...], size: int, name: str,
-                 listing: tuple[tuple[int, ...], int, int]):
+                 listing: tuple[tuple[int, ...], int, int],
+                 why: str = "a member that is neither text nor SQLite"):
         self.layer, self.size, self.name, self.listing = layer, size, name, listing
+        self.why = why
 
 
 class Ctx:
@@ -840,14 +848,21 @@ class Screen:
             listed = self.names(depth, layer, ctx, listed, [
                 member.name, member.linkname, member.uname, member.gname,
                 *(f"{key}={value}" for key, value in sorted(member.pax_headers.items()))])
-            if not member.isreg():
+            known = member.type in tarfile.SUPPORTED_TYPES
+            if not member.isreg() and (known or not member.size):
+                # A link, folder or device has no data blocks: tarfile reads any bytes after
+                # its header as the next header, so they are screened as members or refuse.
                 continue
+            # A regular member, or one of a type tarfile does not know, whose data it skips.
             counted = Counted(tf.extractfile(member), ctx, layer + (k,), None)
-            self.node(counted, depth + 1, layer + (k,), ctx,
-                      member=Member(layer + (k,), member.size, member.name, where))
+            self.node(counted, depth + 1, layer + (k,), ctx, member=Member(
+                layer + (k,), member.size, member.name, where) if member.isreg() else None)
             self.layer = layer
             if counted.n != member.size:
                 raise Refused(f"layer {dotted(layer + (k,))}: the tar member is truncated")
+            if not known:
+                ctx.odd.append(Member(layer + (k,), member.size, member.name, where,
+                                      "a member of a type it does not know, that holds data"))
         if not tee.zero_block_at(tf.offset):
             raise Refused(f"layer {dotted(layer)}: the tar is truncated or has a bad header")
 
@@ -867,23 +882,32 @@ class Screen:
                     info.extra.decode("latin-1")])
                 if info.flag_bits & 0x1:
                     raise Refused(f"layer {dotted(layer + (k,))}: an encrypted zip member")
-                if info.is_dir():
-                    continue
                 packed = None if info.compress_type == zipfile.ZIP_STORED else info.compress_size
-                with zf.open(info) as fh:
+                # zipfile stops at the stated size and drops what the stream holds past it, so
+                # read through a copy with no such stop: every byte the stream holds is screened.
+                whole = copy.copy(info)
+                whole.file_size = 1 << 62
+                with zf.open(whole) as fh:
                     counted = Counted(fh, ctx, layer + (k,), packed)
-                    self.node(counted, depth + 1, layer + (k,), ctx,
-                              member=Member(layer + (k,), info.file_size, info.filename, where))
+                    # A folder entry holds no bytes; any it holds are screened, then refuse.
+                    self.node(counted, depth + 1, layer + (k,), ctx, member=None
+                              if info.is_dir() else
+                              Member(layer + (k,), info.file_size, info.filename, where))
                 self.layer = layer
                 if counted.n != info.file_size:
-                    raise Refused(f"layer {dotted(layer + (k,))}: the zip member is truncated")
+                    raise Refused(f"layer {dotted(layer + (k,))}: the zip member is truncated, or "
+                                  "holds more than its stated size")
+                if info.is_dir() and counted.n:
+                    ctx.odd.append(Member(layer + (k,), counted.n, info.filename, where,
+                                          "a folder entry that holds data"))
 
     def sqlite(self, handle, on_disk: bool, depth: int, layer: tuple[int, ...],
                ctx: Ctx) -> None:
         """Two views besides the raw pages (screened as this layer already): the dump text
         (layer `.1`), and every BLOB value, one per line (layer `.2`), since the dump writes a
-        BLOB as hex. A BLOB that is an archive or a compressed stream is screened inside too
-        (layer `.2.v`, v its ordinal among the BLOBs)."""
+        BLOB as hex, with every TEXT value that holds a NUL byte, which the dump ends at the
+        NUL. A BLOB that is an archive or a compressed stream is screened inside too (layer
+        `.2.v`, v its ordinal among the BLOBs)."""
         try:
             if on_disk:  # the open file itself, never the name again
                 conn = sqlite3.connect(f"file:/proc/self/fd/{handle.fileno()}?mode=ro&immutable=1",
@@ -924,6 +948,9 @@ class Screen:
             quoted = '"' + name.replace('"', '""') + '"'
             for row in conn.execute(f"SELECT * FROM {quoted}"):
                 for value in row:
+                    if isinstance(value, str) and "\0" in value:
+                        # The dump's quote() ends a TEXT value at its first NUL byte.
+                        sink.write(value.encode("utf-8", "surrogateescape") + b"\n")
                     if not isinstance(value, bytes):
                         continue
                     v += 1
@@ -1124,7 +1151,7 @@ def run(args: argparse.Namespace) -> int:
                 listing, first, count = why.listing
                 clean = not any((k, listing, n) in hit_lines for n in range(first, first + count))
                 name = xl.escape_path(why.name) if clean else xl.WITHHELD
-                why = (f"layer {dotted(why.layer)}: a member that is neither text nor SQLite "
+                why = (f"layer {dotted(why.layer)}: {why.why} "
                        f"(member {why.layer[-1]}, {why.size} bytes, name {name})")
             print(f"{PROG}: refused: {shown}: {why}", file=sys.stderr)
     if refused:
