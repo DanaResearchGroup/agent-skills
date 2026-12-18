@@ -39,7 +39,7 @@ Exit 0 written, 2 could not run.
 |---|---|
 | 0 | clean |
 | 1 | defects, one line each: `rule N: <path in the tree>: <what is wrong>` |
-| 2 | could not run: bad arguments, a missing or bad planes file or term source, a bad stamp |
+| 2 | could not run: bad arguments, a missing or bad planes file or term source, a bad stamp, a file the content screen cannot read whole |
 
 - Rule 7 needs exactly one term source: `--terms FILE` or `--terms-via-push-guard PRE_PUSH`
   (next section). With neither or both, the lint refuses to run, so the term check never passes
@@ -69,40 +69,101 @@ Exit 0 written, 2 could not run.
 ## Rule 7 through the push guard
 
 By ruling, no second copy of the term list may exist, and a peer holds none. So
-`--terms-via-push-guard PRE_PUSH` asks the push guard instead, through its match mode
-(`pre-push --match-lines always -`; contract: the `push-guard` skill, § match mode). The lint
-holds no term. Give the guard's path by this flag; the lint never guesses it. A leading `~` is
-expanded and a relative path is from the working folder; a bare name is not looked up on `PATH`.
+`--terms-via-push-guard PRE_PUSH` uses the push guard's own term list. The lint holds no term.
+Give the guard's path by this flag; the lint never guesses it. A leading `~` is expanded and a
+relative path is from the working folder; a bare name is not looked up on `PATH`.
 
-- Every name and every line that rule 7 reads goes to the guard on stdin, in batches of 2000
-  lines or 1 MiB of UTF-8, each distinct line once. Nothing goes as an argument.
-- In this mode rule 7 reads every regular file. A text file goes whole. A binary file (a NUL
-  byte in its first 8 KB) is mostly noise: compressed bytes (PNG, PDF streams, archives, HDF5)
-  hold a short term by chance. So only its runs of 16 or more printable characters go, found in
-  UTF-8 (printable ASCII, tab, and valid multi-byte characters), UTF-16LE and UTF-16BE (each
-  code unit a printable Latin-1 character or tab).
-- Content goes as pieces: split at each newline and NUL byte, and a longer run cut into pieces of
-  at most 4096 bytes. Bytes that are not UTF-8 go as U+FFFD. Each cut piece repeats at least the
-  last 256 bytes of the one before. Once a file hits, the lint stops reading it. Secret shapes
-  are still sought in text files only.
-- The guard reads a piece's ends as word boundaries, so each cut falls just after a separator
-  (an ASCII character that is not a letter, a digit or `_`), found by searching back up to 256
-  bytes. A term inside a longer word then never hits because a cut made it look whole. Where
-  those 256 bytes hold no separator (a long run of word characters), the cut falls at the fixed
-  place inside the word, and such a term can hit there.
-- What this mode misses: a term longer than 256 bytes across a cut; and in a binary file, a term
-  in a run shorter than 16 characters, in another encoding (UTF-16 outside Latin-1, UTF-32, any
-  legacy code page), or compressed.
+- **Names** go to the guard's match mode (`pre-push --match-lines always -`; contract: the
+  `push-guard` skill, § match mode), on stdin, in batches of 2000 lines or 1 MiB of UTF-8, each
+  distinct line once. Nothing goes as an argument. Names are few and short, so the guard's
+  speed (about 1 ms per line per term) does not matter here.
+- **Content** goes to the content screen, `exchange-screen` beside the lint (next section), in
+  one call over every regular file in the tree, text or not: one pass per file. A file the
+  screen says hits is `rule 7: <path>: a listed term in the content`. The screen reads the same
+  patterns file the guard reads (`PUSH_GUARD_PATTERNS`, else
+  `~/.config/push-guard/patterns.conf`), so the lint and the guard judge with one list.
+- Secret shapes are still sought in text files only (no NUL byte in the first 8 KB), line by
+  line.
 - It fails closed: exit 2 when the guard is missing or not executable, exits other than 0 or 1,
   gives a garbled or missing verdict, a verdict count other than the line count, an exit that
   disagrees with its verdicts, or runs over `--push-guard-timeout` seconds per call (default
-  300). One call with no line runs first, so a guard that cannot read its terms fails at once.
-- The lint discards the guard's stderr, so its term file path and sha line never print.
+  300). So it does when the screen exits 2 (a file it cannot screen whole, a bad patterns file),
+  gives a row it cannot parse, an exit that disagrees with its rows, or runs over
+  `--screen-timeout` seconds (default 3600). One guard call with no line runs first, so a guard
+  that cannot read its terms fails at once.
+- The lint discards the guard's and the screen's stderr, so a term file path, a sha line, or a
+  path a refusal names never prints.
 - The guard says only whether a line hits, not where. To mask a hit, the lint asks again on ever
   smaller pieces: path parts, then words, then runs of letters and digits. A hit inside one
   word prints as in `--terms` mode (`to-[withheld]/`); a term across pieces withholds the whole
   piece.
-- The real guard spends about 1 ms per line per term, so a tree with much text takes minutes.
+
+## The content screen: exchange-screen
+
+```bash
+~/.claude/skills/exchange/bin/exchange-screen <file or folder>...
+```
+
+It checks every byte that would cross against the push guard's `[always]` terms, raw and
+decompressed, at grep speed: a 926 MB tar of 23,573 members took about 50 s on HL. A folder
+stands for its regular files, walked in sorted order.
+
+| Exit | Meaning |
+|---|---|
+| 0 | clean |
+| 1 | a term hits; one stdout line per hit line: `<path>: term <index>: layer <dotted numbers>: line <n>` |
+| 2 | refused: a file or a layer it cannot screen whole, or a bad patterns file; never a pass |
+
+- **Terms.** The `[always]` section of the guard's patterns file, parsed as `pre-push` parses
+  it: sections, `#` comments, values trimmed by the same `sed` in the caller's locale, a term
+  that matches the empty line or that grep cannot read refused (checked in each locale below).
+  The file is hashed before and after the read, and a change refuses, as `--match-index` does;
+  stderr gets `exchange-screen: terms sha256 <hex>`. The terms reach grep only through a pipe
+  (`-f /dev/fd/N`): never an argument, a file or a log. It parses the file itself rather than
+  asking `pre-push`, which has no interface that hands its parsed list over without printing it.
+- **Matching.** As `pre-push --match-lines always` judges a line: NUL bytes removed, each line
+  matched by GNU grep as a case-insensitive ERE, and a hit only where a term matches non-empty
+  text. One `grep -E -a -i -n -f` per locale reads each stream. Case folding differs by locale
+  (`.` matches a byte that is not UTF-8 only in C; `ſ` folds to `s` only in UTF-8), so it runs in
+  the caller's locale, in C and in C.UTF-8, and a line hits if it hits in any of them. For each
+  hit line it then asks grep, term by term, which term is first to match non-empty text there:
+  the index `--match-index` prints. A hit line over 1 MiB, or past 64 MiB of hit lines per grep,
+  prints index 0: a hit whose term was not resolved.
+- **Layers.** Found by magic bytes, never by name, and followed to `--max-depth` (default 8):
+
+  | Layer | What it screens | Numbered |
+  |---|---|---|
+  | any file | its raw bytes | `0` |
+  | gzip, bzip2, xz, zstd stream | the stream decompressed (each concatenated stream) | `<layer>.1` |
+  | tar (`ustar` magic) | each member's name, link name, owner, group and pax headers, one per line; each member's contents | `<layer>.0`, `<layer>.<member>` |
+  | zip | the archive comment, each member's name, comment and extra field; each member's contents | `<layer>.0`, `<layer>.<member>` |
+  | SQLite file | every TEXT and BLOB value of every table (and `sqlite_master`), one per line, read through sqlite3 opened read-only (`mode=ro&immutable=1`); a value that is itself a layer is opened too | `<layer>.1`, `<layer>.1.<value>` |
+
+  A file `x.tar.gz` thus has `0` (its raw bytes), `0.1` (the tar), `0.1.0` (the member names)
+  and `0.1.<k>` (member k). Members count from 1 in archive order. A SQLite file's values catch
+  a term that overflow pages split across pages the raw bytes keep apart.
+- **Fail closed.** It refuses (exit 2) a truncated or corrupt layer (a tar cut inside a member,
+  at a member boundary with no end-of-archive block, or inside a header; a stream that ends
+  early or has bytes after it other than NUL padding; a SQLite file that fails `PRAGMA
+  quick_check`), an encrypted zip member, a format it cannot open (7z, RAR, LZ4, lzip, `.Z`,
+  lzop, cabinet, gzip with a method other than deflate), a layer that expands past
+  `--max-ratio` (default 1000, once past 1 MiB) or a file whose layers expand past
+  `--max-expand` bytes (default 32 GiB), a nested zip or SQLite file over `--max-spool` bytes
+  (default 512 MiB; it is read into memory), nesting past `--max-depth`, a link or other
+  non-regular file, a read error, and a file that changed while it was read (same device, inode,
+  size and times before the first read and after the last).
+- **Output.** A hit names the caller's own path, the term's index and numbers only. It never
+  prints a term, matched text, or a name from inside an archive; a refusal names the path and
+  the layer by number. A file prints its first 100 hit lines, then `<path>: <n> more hits`.
+  `--machine` prints `hit<TAB><file ordinal><TAB><index><TAB><layer><TAB><line>` (and
+  `more<TAB><ordinal><TAB><n>`) instead; `--files0-from FILE` (`-` for stdin) reads a
+  NUL-separated path list. The lint uses both.
+- **Limits.** Compression that does not start a layer is screened only as raw bytes: deflate
+  streams inside a PDF, HDF5 chunks, git packs, a `.deb`'s members, LZMA-alone files, and a
+  tar with no `ustar` magic (old v7). A SQLite file's WAL file is screened raw, not as pages. A
+  locale other than the caller's, C and C.UTF-8 (Turkish dotless i, for example) is not
+  modelled. Every byte is screened, so in compressed or random bytes a short term can hit by
+  chance; that is a hit, never a skip.
 
 ## Rule 7 on a peer
 
@@ -394,7 +455,7 @@ local to each side too: it names the side, so the lint compares it with this sid
 - Files inside a data item have free names; the item folder and its manifest carry the rules.
 - Rule 2 compares file times only; a new empty folder is not a defect.
 - With `--terms`, rule 7 reads text files only (no NUL byte in the first 8 KB), so UTF-16 text
-  and a term after a NUL near the start are not scanned. The push guard mode reads every file,
-  a binary one by its printable runs (see above).
+  and a term after a NUL near the start are not scanned. The push guard mode screens every byte
+  of every file, raw and decompressed (§ The content screen).
 - Rule 8's shape test reads the first 8 KB: front matter with a `description:`, an opening like
   "You are a/the …" or "Your task", or the phrase "paste below this line".

@@ -19,12 +19,15 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 BIN = Path(__file__).resolve().parent.parent / "bin"
 LINT = BIN / "exchange-lint"
 INIT = BIN / "exchange-init"
 PULL_CHECK = BIN / "exchange-pull-check"
 FAKE_GUARD = Path(__file__).resolve().parent / "fixtures" / "fake-pre-push"
+# The patterns file exchange-screen reads in every test: fake-pre-push's terms as ERE.
+FAKE_PATTERNS = Path(__file__).resolve().parent / "fixtures" / "fake-patterns.conf"
 
 PLANES = """\
 # slug repo owning_persona zone
@@ -122,6 +125,10 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="exchange-test-"))
         self.addCleanup(self._cleanup)
+        # Never the real patterns file: every lint and screen this test starts reads the fake's.
+        env = mock.patch.dict(os.environ, {"PUSH_GUARD_PATTERNS": str(FAKE_PATTERNS)})
+        env.start()
+        self.addCleanup(env.stop)
         self.planes = self.tmp / "planes"
         self.planes.write_text(PLANES)
         self.terms = self.tmp / "terms"
@@ -752,6 +759,10 @@ class TestRule7PushGuard(Base):
                 "--planes", str(self.planes),
                 "--terms-via-push-guard", str(self.guard if guard is None else guard)]
         run_env = {**self.env, **(env or {}), "FAKE_PRE_PUSH_MODE": mode}
+        if run_env.get("FAKE_PRE_PUSH_TERM"):  # the screen lists the fake's extra term too
+            patterns = self.tmp / "patterns.conf"
+            patterns.write_text(FAKE_PATTERNS.read_text() + run_env["FAKE_PRE_PUSH_TERM"] + "\n")
+            run_env["PUSH_GUARD_PATTERNS"] = str(patterns)
         r = subprocess.run(args + list(extra), capture_output=True, text=True, cwd=cwd,
                            env=run_env)
         self.assertNoLeak(r)
@@ -857,8 +868,8 @@ class TestRule7PushGuard(Base):
         r = self.guard_lint()
         self.assertIn(f"rule 7: {self.GATE}/2026.11.25 b Long Log.md: "
                       "a listed term in the content", self.defects(r))
-        self.assertGreater(max(n for _, n in self.calls()), 0)
-        self.assertGreaterEqual(len(self.calls()), 4)  # 4500 lines need three batches and more
+        # Content goes to exchange-screen, not to the guard: the guard reads names only.
+        self.assertLess(sum(n for _, n in self.calls()), 100)
 
     def test_no_output_names_the_term_or_the_guard(self):
         """The fake writes its term word, its own path and its term file to stderr; none of it,
@@ -883,38 +894,17 @@ class TestRule7PushGuard(Base):
         self.assertIn(f"rule 7: {self.GATE}/2026.11.25 b Plot Data.md: "
                       "a listed term in the content", self.defects(r))
 
-    def test_term_across_a_piece_cut_is_found(self):
-        piece, overlap = XL.GUARD_PIECE_BYTES, XL.GUARD_PIECE_OVERLAP
-        step = piece - overlap
-        # The first cut, and one far into a run longer than a read block, the term across each.
-        for name, cut in (("First Cut", piece), ("Far Cut", 30 * step + piece)):
-            self.assertGreater(cut, 3)
-            run = b"x" * (cut - 4) + b" zorblax " + b"y" * (2 * piece)  # a whole word
+    def test_term_far_into_a_long_line_is_found(self):
+        # Where the old piece cuts fell (4096 bytes, and far into a run over a 64 KiB read).
+        for name, at in (("First Cut", 4092), ("Far Cut", 30 * 3840 + 4092)):
+            run = b"x" * at + b" zorblax " + b"y" * 8192  # a whole word
             self.write_bytes(f"{self.GATE}/2026.11.25 b {name}.md", b"\0" + run)
-        self.assertGreater(30 * step + piece, XL.GUARD_READ_BYTES)
         lines = self.defects(self.guard_lint())
         for name in ("First Cut", "Far Cut"):
             self.assertIn(f"rule 7: {self.GATE}/2026.11.25 b {name}.md: "
                           "a listed term in the content", lines)
-        self.assertGreater(overlap, len(" zorblax "))
 
-    def test_pieces_are_capped_and_cover_the_run(self):
-        piece, overlap = XL.GUARD_PIECE_BYTES, XL.GUARD_PIECE_OVERLAP
-        step = piece - overlap
-        rng = random.Random(3)
-        run = bytes(rng.choice(b"abcdefgh") for _ in range(50_000))
-        for data in (b"\0" + run + b"\n", b"\0" + run):  # the run ends at a split or at EOF
-            pieces = list(XL.PushGuardTerms.content_lines(io.BytesIO(data)))
-            self.assertTrue(all(0 < len(p) <= piece for p in pieces))
-            self.assertEqual(pieces[0], run[:piece].decode())
-            # Each piece starts one step after the one before; together they hold the whole run.
-            self.assertEqual("".join(p[:step] for p in pieces[:-1]) + pieces[-1], run.decode())
-            self.assertTrue(all(len(p) == piece for p in pieces[:-1]))
-        self.assertEqual(list(XL.PushGuardTerms.content_lines(io.BytesIO(b"a\n\0\0b\n\n"))),
-                         ["a", "b"])
-
-    # Cuts fall just after a separator, never inside a word (rework r3). The fake's terms are
-    # word-bounded, and the guard reads a piece's ends as word boundaries.
+    # A line is judged whole, as pre-push judges it: a term inside a longer word never hits.
 
     @staticmethod
     def words(n: int) -> str:
@@ -922,17 +912,13 @@ class TestRule7PushGuard(Base):
         return ("abcd " * (n // 5 + 1))[:n]
 
     def cut_texts(self) -> dict[str, str]:
-        """Long lines that put the term next to where the old fixed cuts fell (at
-        GUARD_PIECE_BYTES, and GUARD_PIECE_OVERLAP before it for the next piece's start)."""
-        piece, overlap = XL.GUARD_PIECE_BYTES, XL.GUARD_PIECE_OVERLAP
-        start = piece - overlap
+        """Long lines with the term next to where the old fixed cuts fell (at 4096, and 256
+        before it for the next piece's start)."""
         tail = " " + self.words(3000)
         return {
-            # Inside a longer word: no hit.
-            "Word End": self.words(piece - 8) + " zorblaxqq" + tail,  # a piece ended after it
-            "Word Start": self.words(start - 2) + "qqzorblax" + tail,  # a piece started at it
-            # Alone, across a cut: a hit.
-            "Alone": self.words(piece - 4) + " zorblax" + tail,
+            "Word End": self.words(4096 - 8) + " zorblaxqq" + tail,  # inside a longer word
+            "Word Start": self.words(3840 - 2) + "qqzorblax" + tail,
+            "Alone": self.words(4096 - 4) + " zorblax" + tail,  # a whole word: a hit
         }
 
     def assertCutVerdicts(self, lines: list[str], suffix: str) -> None:
@@ -940,61 +926,20 @@ class TestRule7PushGuard(Base):
         self.assertEqual(rule7, [f"rule 7: {self.GATE}/2026.11.25 b Alone{suffix}.md: "
                                  "a listed term in the content"])
 
-    def test_term_inside_a_word_at_an_old_cut_does_not_hit_in_a_text_line(self):
-        texts = self.cut_texts()
-        piece, overlap = XL.GUARD_PIECE_BYTES, XL.GUARD_PIECE_OVERLAP
-        # The term sits right at the old cuts: ending at the first, starting at the next.
-        self.assertEqual(texts["Word End"].index("zorblaxqq") + len("zorblax"), piece)
-        self.assertEqual(texts["Word Start"].index("zorblax"), piece - overlap)
-        self.assertLess(texts["Alone"].index("zorblax"), piece)
-        self.assertGreater(texts["Alone"].index("zorblax") + len("zorblax"), piece)
-        for name, text in texts.items():
+    def test_term_inside_a_word_does_not_hit_in_a_text_line(self):
+        for name, text in self.cut_texts().items():
             self.write(f"{self.GATE}/2026.11.25 b {name}.md", text + "\n")
         self.assertCutVerdicts(self.defects(self.guard_lint()), "")
 
-    def test_term_inside_a_word_at_an_old_cut_does_not_hit_in_a_utf16le_run(self):
+    def test_term_inside_a_word_does_not_hit_in_utf16le_text(self):
         for name, text in self.cut_texts().items():
             self.write_bytes(f"{self.GATE}/2026.11.25 b {name} Le.md",
                              self.noise_with(text.encode("utf-16-le")))
         self.assertCutVerdicts(self.defects(self.guard_lint()), " Le")
 
-    def test_cuts_fall_after_separators_and_overlap_enough(self):
-        piece, overlap = XL.GUARD_PIECE_BYTES, XL.GUARD_PIECE_OVERLAP
-        rng = random.Random(1097)
-        text = "".join(rng.choice("abcdefghij") * rng.randint(1, 40) + rng.choice(" -.,/")
-                       for _ in range(4000))
-        self.assertGreater(len(text), 10 * piece)
-        data = text.encode()
-        pieces = list(XL.PushGuardTerms.pieces(iter([data])))
-        for size in (1, 7, 4096, 5000):  # the same pieces wherever the reads end
-            blocks = (data[i:i + size] for i in range(0, len(data), size))
-            self.assertEqual(list(XL.PushGuardTerms.pieces(blocks)), pieces, size)
-        starts, at = [], 0
-        for p in pieces:
-            at = text.index(p, at)
-            starts.append(at)
-            at += 1
-        self.assertEqual(starts[0], 0)
-        self.assertEqual(starts[-1] + len(pieces[-1]), len(text))
-        for i, (s, p) in enumerate(zip(starts, pieces)):
-            self.assertLessEqual(len(p), piece)
-            if i:  # starts just after a separator, and repeats at least `overlap` bytes
-                self.assertNotRegex(text[s - 1], r"\w")
-                self.assertGreaterEqual(starts[i - 1] + len(pieces[i - 1]) - s, overlap)
-            if i < len(pieces) - 1:  # ends with a separator
-                self.assertNotRegex(p[-1], r"\w")
-
-    def test_long_run_of_word_characters_is_cut_at_the_cap(self):
-        """With no separator in a window, the cut falls at the fixed place (SKILL.md)."""
-        piece, overlap = XL.GUARD_PIECE_BYTES, XL.GUARD_PIECE_OVERLAP
-        step = piece - overlap
-        run = "x" * 10_000
-        pieces = list(XL.PushGuardTerms.pieces(iter([run.encode()])))
-        self.assertEqual([len(p) for p in pieces], [piece, piece, len(run) - 2 * step])
-        self.assertEqual("".join(p[:step] for p in pieces[:-1]) + pieces[-1], run)
-        # Still read: an unbounded term across the first cut, inside the run, hits.
+    def test_term_inside_a_long_run_of_word_characters_hits(self):
         self.write(f"{self.GATE}/2026.11.25 b Long Word.md",
-                   "x" * (piece - 3) + "plugh" + "x" * (10_000 - piece - 2) + "\n")
+                   "x" * 4093 + "plugh" + "x" * 5902 + "\n")
         lines = self.defects(self.guard_lint(env={"FAKE_PRE_PUSH_TERM": "plugh"}))
         self.assertEqual(lines, [f"rule 7: {self.GATE}/2026.11.25 b Long Word.md: "
                                  "a listed term in the content"])
@@ -1008,63 +953,34 @@ class TestRule7PushGuard(Base):
         self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
         self.assertLess(time.monotonic() - start, timeout)
 
-    def test_binary_hit_stops_the_read_early(self):
-        """Once a binary file hits, the lint stops reading it, at the first batch that holds the
-        hit. Counted in-process: the queue also stops sending a hit file's pieces to the guard,
-        so the guard's call log cannot tell a stopped read from a skipped send."""
-        rng = random.Random(11)
-        tail = b"\n".join(b"%06d-%016x" % (n, rng.getrandbits(64)) for n in range(40_000))
-        path = self.write_bytes(f"{self.GATE}/2026.11.25 b Early.md",
-                                b"\0zorblax in a long run\n" + tail)
-        terms = XL.PushGuardTerms(str(self.guard), 30)
-        read, pieces = [], terms.binary_lines
+    # Every byte is screened (I-1133): no printable-run filter, no content-class skip.
 
-        def counting(fh):
-            for piece in pieces(fh):
-                read.append(piece)
-                yield piece
-
-        terms.binary_lines = counting
-        lint = XL.Lint(self.tree, "hl", "lmf", {}, terms, None, 10 ** 9)
-        lint.check_content_rule7(f"{self.GATE}/Early", path)
-        lint.rule7.flush()
-        self.assertIn((f"{self.GATE}/Early", "content"), lint.rule7.hit)
-        self.assertEqual(len(read), XL.GUARD_BATCH_LINES)  # of 40001 pieces
-
-    # A binary file sends only its printable runs of GUARD_MIN_RUN or more (rework r2).
-
-    def test_random_bytes_do_not_hit_a_short_term_found_in_them(self):
-        """Compressed files look random; a 3-letter term occurs in 20 MB of noise by chance."""
+    def test_random_bytes_that_hold_a_short_term_hit(self):
+        """Compressed files look random, and a 3-letter term occurs in 20 MB of noise by chance.
+        The screen judges every byte, as pre-push would: that is a hit, never a skip."""
         data = b"\0" + random.Random(1097).randbytes(20_000_000)
         rel = f"{self.GATE}/2026.11.25 b Noise.md"
         # A 3-letter term that occurs in the raw bytes, and in no name or text of the tree.
         tree_text = " ".join(str(p.relative_to(self.tree)) + " " + (
             p.read_text() if p.is_file() else "") for p in self.tree.rglob("*")).lower()
-        tree_text += " " + rel.lower() + " run.md"
+        tree_text += " " + rel.lower()
         term = next(m[0].decode() for m in re.finditer(rb"[a-z]{3}", data)
                     if m[0].decode() not in tree_text)
-        self.assertIn(term.encode(), data)
         self.write_bytes(rel, data)
-        r = self.guard_lint(env={"FAKE_PRE_PUSH_TERM": term})
-        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
-        # The same term in a run of 18 hits, so the term reaches the guard as listed.
-        self.write_bytes(f"{self.GATE}/2026.11.25 b Run.md", b"\0\x01" + term.encode() * 6 + b"\0")
         lines = self.defects(self.guard_lint(env={"FAKE_PRE_PUSH_TERM": term}))
-        self.assertEqual(lines, [f"rule 7: {self.GATE}/2026.11.25 b Run.md: "
-                                 "a listed term in the content"])
+        self.assertEqual(lines, [f"rule 7: {rel}: a listed term in the content"])
 
     def noise_with(self, run: bytes) -> bytes:
         """Binary noise with `run` in its middle, cut off from the noise on both sides."""
         rng = random.Random(97)
         return b"\0" + rng.randbytes(50_000) + b"\x01" + run + b"\x01" + rng.randbytes(50_000)
 
-    def test_term_in_a_run_of_16_in_binary_noise_hits_in_each_encoding(self):
-        # Each UTF-16 run is built so that the other byte order, one byte off, misses the term:
-        # LE starts with it (BE would lose its first character), BE ends with it (LE would lose
-        # its last).
+    def test_term_in_binary_noise_hits_in_each_encoding(self):
+        # UTF-16 reads as its text once the NUL bytes are removed, as pre-push removes them.
         runs = {"Utf8": "a run with zorblax in it".encode("utf-8"),
                 "Utf16le": "zorblax starts this run".encode("utf-16-le"),
-                "Utf16be": "this run ends in zorblax".encode("utf-16-be")}
+                "Utf16be": "this run ends in zorblax".encode("utf-16-be"),
+                "Short": b"zorblax"}
         for name, run in runs.items():
             self.write_bytes(f"{self.GATE}/2026.11.25 b {name}.md", self.noise_with(run))
         lines = self.defects(self.guard_lint())
@@ -1072,32 +988,37 @@ class TestRule7PushGuard(Base):
             self.assertIn(f"rule 7: {self.GATE}/2026.11.25 b {name}.md: "
                           "a listed term in the content", lines)
 
-    def test_term_in_a_run_of_15_does_not_hit(self):
-        self.assertEqual(XL.GUARD_MIN_RUN, 16)
-        hits, misses = "zorblax 12345678", "zorblax 1234567"
-        self.assertEqual((len(hits), len(misses)), (16, 15))
-        for enc in ("utf-8", "utf-16-le", "utf-16-be"):
-            tag = enc.replace("-", " ").title().replace(" ", "")
-            self.write_bytes(f"{self.GATE}/2026.11.25 b Short {tag}.md",
-                             self.noise_with(misses.encode(enc)))
-            self.write_bytes(f"{self.GATE}/2026.11.25 b Long {tag}.md",
-                             self.noise_with(hits.encode(enc)))
+    def test_term_inside_an_archive_hits(self):
+        import gzip
+        import tarfile
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            data = b"see zorblax here\n"
+            info = tarfile.TarInfo("inner.txt")
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+        self.write_bytes(f"{self.GATE}/2026.11.25 b Bundle.md", buf.getvalue())
+        self.write_bytes(f"{self.GATE}/2026.11.25 b Packed.md", gzip.compress(b"quux corp\n"))
         lines = self.defects(self.guard_lint())
-        self.assertEqual(len(lines), 3)
-        self.assertTrue(all(" b Long " in line for line in lines), lines)
+        for name in ("Bundle", "Packed"):
+            self.assertIn(f"rule 7: {self.GATE}/2026.11.25 b {name}.md: "
+                          "a listed term in the content", lines)
 
-    def test_long_runs_cross_read_blocks_in_each_encoding(self):
-        """A run read in blocks of any size gives the same pieces as one read."""
-        text = "x" * 9000 + " zorblax " + "é" * 50
-        step = XL.GUARD_PIECE_BYTES - XL.GUARD_PIECE_OVERLAP
-        for scan, enc in zip(XL.RUN_SCANS, ("utf-8", "utf-16-le", "utf-16-be")):
-            data = b"\x01" + text.encode(enc) + b"\x01"
-            whole = list(XL.PushGuardTerms.pieces(scan.runs(iter([data]))))
-            self.assertEqual("".join(p[:step] for p in whole[:-1]) + whole[-1], text, enc)
-            for size in (1, 3, 7, 4096):
-                blocks = (data[i:i + size] for i in range(0, len(data), size))
-                self.assertEqual(list(XL.PushGuardTerms.pieces(scan.runs(blocks))), whole,
-                                 (enc, size))
+    def test_archive_that_cannot_be_read_whole_cannot_run(self):
+        import gzip
+        self.write_bytes(f"{self.GATE}/2026.11.25 b Cut.md", gzip.compress(b"x" * 9000)[:-12])
+        r = self.guard_lint()
+        self.assertCannotRun(r)
+        self.assertIn("the content screen refused (exit 2)", r.stderr)
+
+    def test_screen_rows_are_checked(self):
+        """The lint reads the screen's rows as strictly as the guard's verdicts."""
+        terms = XL.PushGuardTerms(str(self.guard), 30, 30)
+        a = self.write_bytes(f"{self.GATE}/a.md", b"zorblax\n")
+        b = self.write_bytes(f"{self.GATE}/b.md", b"clean\n")
+        self.assertEqual(terms.screen([b, a]), {1})
+        self.assertEqual(terms.screen([b]), set())
+        self.assertEqual(terms.screen([]), set())
 
     def test_binary_in_a_quoted_name_with_spaces(self):
         self.write_bytes(f"{self.GATE}/2026.11.25 b \"Odd\" Plan's.md",
@@ -1150,10 +1071,11 @@ class TestRule7PushGuard(Base):
         self.assertCannotRun(self.guard_lint())
 
     def test_batches_stay_under_the_byte_limit_with_multi_byte_text(self):
-        body = "".join(f"{n:05d} " + "€" * 500 + "\n" for n in range(3000))
-        self.write(f"{self.GATE}/2026.11.25 b Euro Log.md", body)
-        r = self.guard_lint()
-        self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
+        """Names (and the pieces a mask judges) are what go to the guard now."""
+        terms = XL.PushGuardTerms(str(self.guard), 30, 30)
+        names = [f"{n:05d} " + "€" * 500 for n in range(3000)]
+        with mock.patch.dict(os.environ, {"FAKE_PRE_PUSH_LOG": str(self.log)}):
+            self.assertEqual(terms.hits(names), [False] * len(names))
         sizes = [size for _, _, size in self.call_rows()]
         self.assertGreater(sum(sizes), 3 * XL.GUARD_BATCH_BYTES)  # the text needs several batches
         self.assertLessEqual(max(sizes), XL.GUARD_BATCH_BYTES)
