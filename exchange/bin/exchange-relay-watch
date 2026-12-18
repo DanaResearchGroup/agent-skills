@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""Page when the relay that pulls from a peer has stopped, so a dead relay never looks like a
+quiet peer. Runs on its own timer, apart from the pull unit.
+
+It reads two files and writes nothing in the tree. The relay is dead when any of these holds:
+
+- `<tree>/.last-transfer` is missing, malformed, or older than RELAY_STALE_AFTER (30 min);
+- `last-run.json` in the state folder (exchange-pull writes it after each run that took its
+  lock) is missing, malformed, or older than RELAY_STALE_AFTER;
+- `last-run.json` has `ok` false.
+
+That covers a pull unit that failed, was disabled, hangs, or keeps failing. A dead relay runs
+EXCHANGE_PULL_PAGE_CMD with one line (the peer, the cause, the age) and writes
+`YYYY-MM-DD-HHMM-from-exchange-relay-watch-<peer>.md` into the inbox: once per episode, again on
+a changed cause, a reminder every 6 h, and a cleared line when the relay is alive again. The
+episode lives in `relay-watch.json` in the state folder, apart from the pull's own files.
+
+`--test-page` sends one test line and writes one `...-test.md` file, then exits; it reads and
+changes no episode state.
+
+It reads the pull's settings, with the same refusals, and needs EXCHANGE_PULL_PAGE_CMD.
+Exit 0 checked (paged or not), or another watch holds the lock; 1 a page or notice file failed
+(still owed to the next run); 2 refused to start.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import exchangelib as xl  # noqa: E402
+from pulllib import (  # noqa: E402
+    PAGE_CMD, STATUS, Config, Refused, Run, notice_due, parse_iso, read_config, read_small,
+    send_notice, take_lock, write_json)
+
+PROG = "exchange-relay-watch"
+RELAY_STALE_AFTER = 30 * 60  # a stamp or a run status older than this means a dead relay
+FUTURE = 5 * 60  # a time further ahead than this is malformed
+MAX_BYTES = 64 * 1024
+WATCH_STATE = "relay-watch.json"
+WATCH_LOCK = "exchange-relay-watch.lock"
+STATUS_KEYS = {"at", "ok", "step", "exit"}
+
+
+def read_status(data: bytes, now: float) -> dict | None:
+    """The run status, or None when it is malformed."""
+    try:
+        st = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return None
+    if not (isinstance(st, dict) and set(st) == STATUS_KEYS and isinstance(st["ok"], bool)
+            and isinstance(st["at"], str) and (st["step"] is None or isinstance(st["step"], str))
+            and isinstance(st["exit"], int) and not isinstance(st["exit"], bool)):
+        return None
+    when = parse_iso(st["at"])
+    if when is None or when > now + FUTURE:
+        return None
+    return {**st, "when": when}
+
+
+def stale(age: float) -> bool:
+    return age > RELAY_STALE_AFTER
+
+
+def judge(cfg: Config, now: float) -> tuple[str, str, float | None] | None:
+    """(cause key, cause text, age in seconds) for a dead relay; None when it is alive."""
+    kind, data, _ = read_small(cfg.state / STATUS, MAX_BYTES)
+    if kind != "read":
+        return f"status-{kind}", f"the pull status is {kind}", None
+    status = read_status(data, now)
+    if status is None:
+        return "status-malformed", "the pull status is malformed", None
+    age = now - status["when"]
+    if not status["ok"]:
+        step = status["step"] or "an unnamed step"
+        return (f"pull-failed:{step}", f"the last pull failed at {step} (exit {status['exit']})",
+                age)
+    if stale(age):
+        return "status-stale", "the pull status is stale; no run has finished since", age
+    kind, data, _ = read_small(cfg.tree / xl.STAMP, MAX_BYTES)
+    if kind != "read":
+        return f"stamp-{kind}", f"the transfer stamp is {kind}", None
+    try:
+        when = parse_iso(data.decode("utf-8"))
+    except UnicodeDecodeError:
+        when = None
+    if when is None or when > now + FUTURE:
+        return "stamp-malformed", "the transfer stamp is malformed", None
+    age = now - when
+    if stale(age):
+        return "stamp-stale", "the transfer stamp is stale; no pull has worked since", age
+    return None
+
+
+def age_part(age: float | None) -> str:
+    return "age unknown" if age is None else f"age {int(max(age, 0) // 60)} min"
+
+
+def load_state(state: Path) -> dict:
+    """The watch's own state; empty when absent or unreadable, which pages again rather than
+    stays quiet."""
+    try:
+        st = json.loads((state / WATCH_STATE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return st if isinstance(st, dict) else {}
+
+
+def notice(cfg: Config, run: Run, suffix: str, line: str, text: str) -> bool:
+    stem = f"{run.prefix}-from-{PROG}-{cfg.peer}{suffix}"
+    bad = send_notice(cfg.inbox, stem, text, cfg.page_cmd, line, sys.stderr)
+    if bad:
+        print(f"{PROG}: {cfg.peer}: the notice failed: {bad}", file=sys.stderr)
+        return False
+    return True
+
+
+def test_page(cfg: Config, run: Run) -> int:
+    line = f"{PROG}: test page for the relay watch of {cfg.peer}; no action needed"
+    text = (f"# {PROG}: test page for {cfg.peer}\n\n- run: {run.iso}\n\n"
+            "A test of the page command and this inbox; no action needed.\n")
+    return 0 if notice(cfg, run, "-test", line, text) else 1
+
+
+def watch(cfg: Config, run: Run) -> int:
+    st = load_state(cfg.state)
+    ep = st.get("episode") if isinstance(st.get("episode"), dict) else None
+    dead = judge(cfg, run.t)
+    ok = True
+    if dead is not None:
+        key, cause, age = dead
+        kind = notice_due(ep, key, run.t)
+        if kind is not None:
+            line = f"{PROG}: the relay for {cfg.peer} looks dead: {cause}; {age_part(age)}"
+            text = (f"# {PROG}: the relay for {cfg.peer} looks dead\n\n"
+                    f"- cause: {cause}\n- {age_part(age)}\n- run: {run.iso}\n- page: {kind}\n\n"
+                    f"Dead means: the transfer stamp or the pull status ({STATUS} in the "
+                    f"state folder) is missing, malformed or older than "
+                    f"{RELAY_STALE_AFTER // 60} min, or the last pull failed. Look at the "
+                    "pull unit (failed, disabled, hung) and its log in the state folder.\n")
+            ok = notice(cfg, run, "", line, text)
+            if ok:
+                st["episode"] = {"cause": key, "since": ep["since"] if ep else run.t,
+                                 "last_page": run.t}
+        print(f"{PROG}: {cfg.peer}: dead relay: {cause}; "
+              + ("paged" if kind else "already paged for this episode"))
+    elif ep is not None:
+        line = f"{PROG}: the relay for {cfg.peer} is alive again (cleared)"
+        text = (f"# {PROG}: the relay for {cfg.peer} is alive again\n\n- cleared by the run at: "
+                f"{run.iso}\n")
+        ok = notice(cfg, run, "-cleared", line, text)
+        if ok:
+            st["episode"] = None
+    st.setdefault("episode", None)
+    try:
+        write_json(cfg.state / WATCH_STATE, st)
+    except OSError as e:
+        print(f"{PROG}: {cfg.peer}: its state could not be written: {type(e).__name__}",
+              file=sys.stderr)
+        ok = False
+    return 0 if ok else 1
+
+
+def main(argv: list[str]) -> int:
+    if argv not in ([], ["--test-page"]):
+        print(f"{PROG}: usage: {PROG} [--test-page]", file=sys.stderr)
+        return 2
+    env = dict(os.environ)
+    try:
+        cfg = read_config(env)
+        if cfg.page_cmd is None:
+            raise Refused(f"{PAGE_CMD} is not set; the watch pages through it")
+    except Refused as e:
+        print(f"{PROG}: refused to start: {e}", file=sys.stderr)
+        return 2
+    run = Run(time.time())
+    if argv:
+        return test_page(cfg, run)
+    try:
+        fd = take_lock(cfg.state / WATCH_LOCK)
+    except OSError as e:
+        print(f"{PROG}: {cfg.peer}: its lock cannot open: {type(e).__name__}", file=sys.stderr)
+        return 1
+    if fd is None:
+        print(f"{PROG}: {cfg.peer}: another watch holds the lock; nothing done", file=sys.stderr)
+        return 0
+    try:
+        return watch(cfg, run)
+    finally:
+        os.close(fd)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

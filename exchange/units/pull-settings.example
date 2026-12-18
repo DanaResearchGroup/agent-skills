@@ -26,5 +26,6 @@ EXCHANGE_PULL_STATE=<home>/.local/state/exchange-pull/<peer>
 # to-hl/gates/<plane>/2026.12.01 a Peer Health.json. Unset: no heartbeat check.
 #EXCHANGE_PULL_HEARTBEAT=to-hl/gates/<plane>/<YYYY.MM.DD a Title>.json
 # The page command, run with one argument (a one-line message) when the heartbeat is stale,
-# missing or malformed. Required when EXCHANGE_PULL_HEARTBEAT is set.
-#EXCHANGE_PULL_PAGE_CMD=<path to the page command>
+# missing or malformed, and by exchange-relay-watch when the relay looks dead. Required by the
+# relay watch, and when EXCHANGE_PULL_HEARTBEAT is set.
+EXCHANGE_PULL_PAGE_CMD=<path to the page command>

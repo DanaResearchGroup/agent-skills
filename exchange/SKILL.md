@@ -250,6 +250,12 @@ defect, so every check would fail and nothing would be delivered.
   both the file and the page again. When another step also failed, that step's alarm carries an
   `also failed: page` line.
 
+**Run status.** At the end of every run that took the lock, it writes `last-run.json` in the
+state folder atomically: `{"at", "ok", "step", "exit"}`. `at` is the end time (UTC, with a
+zone), `ok` is true only when every step passed, `step` names the failing step or is null, and
+`exit` is the exit code. A run that finds the lock held, or is refused before it, writes none.
+The relay watch (next section) reads it.
+
 **Exit.** 0 clean or lock held; 1 a failed run, so systemd shows the unit failed; 2 refused to
 start; 3 an alarm or cleared notice could not be written (one line on stderr, and the notice
 stays owed to the next run).
@@ -283,6 +289,40 @@ is still in the inbox.
 (5 min after boot, then 10 min after each run starts, not persistent);
 `units/pull-settings.example` lists the settings by role. Nothing installs them: the owner
 copies both units into `~/.config/systemd/user/` and enables `exchange-pull@<peer>.timer`.
+
+## The relay watch: exchange-relay-watch
+
+A relay that stops must not look like a quiet peer. `bin/exchange-relay-watch` checks, from its
+own timer, that the pull still runs and works. It reads the same settings file, with the same
+refusals, and refuses to start (exit 2) without `EXCHANGE_PULL_PAGE_CMD`. It writes nothing in
+the tree.
+
+**Dead relay.** Any of these, with 30 min as `RELAY_STALE_AFTER`:
+
+- `last-run.json` is missing, malformed, or its `at` is older than 30 min: the pull unit
+  failed before a run finished, was disabled, or hangs;
+- `last-run.json` has `ok` false: the runs keep failing;
+- `.last-transfer` is missing, malformed, or older than 30 min: no pull has worked since.
+
+Malformed covers bad JSON, other keys or types, a time with no zone or more than 5 min ahead,
+a link, and a file that is not regular.
+
+**Page.** A dead relay runs the page command with one line naming the peer, the cause and the
+age, and writes `YYYY-MM-DD-HHMM-from-exchange-relay-watch-<peer>.md` into the inbox. Once per
+episode, again when the cause changes, a reminder every 6 h, and a cleared line
+(`...-<peer>-cleared.md`) once the relay is alive again. The episode lives in
+`relay-watch.json` in the state folder, apart from the pull's files, under its own lock. A page
+or file that fails exits 1 and stays owed to the next run.
+
+**`--test-page`.** Sends one test line through the page command and writes one
+`...-relay-watch-<peer>-test.md`, then exits 0, or 1 when either fails. It reads and changes no
+episode state. Use it at install to prove the page path.
+
+**Its own unit.** `units/exchange-relay-watch@.service` (oneshot, the same settings file) and
+`units/exchange-relay-watch@.timer` (7 min after boot, then every 5 min). It is not part of the
+pull unit and does not depend on it, so a pull unit that failed, was disabled or hangs leaves
+the watch running: a watch inside the pull timer would stop with the very thing it watches.
+Nothing installs them; the owner enables `exchange-relay-watch@<peer>.timer` beside the pull's.
 
 ## The transfer stamp
 

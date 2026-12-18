@@ -1,0 +1,11 @@
+# The relay watch for the peer named by the instance: pages when the pull has stopped working.
+# Its own unit on its own timer, with no dependency on exchange-pull@, so a failed, disabled or
+# hung pull unit leaves the watch running. Same settings file as the pull.
+[Unit]
+Description=exchange-relay-watch for peer %i: page when the pull relay looks dead
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.config/exchange/pull-%i.env
+ExecStart=/usr/bin/python3 -I %h/.claude/skills/exchange/bin/exchange-relay-watch
+TimeoutStartSec=5min

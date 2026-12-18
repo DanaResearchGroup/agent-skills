@@ -14,6 +14,9 @@ One run does four steps in order, under an exclusive lock in the state folder:
    write one pointer file into the inbox: the path, its sha256 and size, the run time, and no
    content. The delivered record in the state folder is updated after each pointer is in place.
 
+Every run that took the lock ends by writing `last-run.json` in the state folder (end time, ok,
+failing step, exit code), which exchange-relay-watch reads from its own timer.
+
 A failed run writes an alarm into the inbox, within the alarm budget: the first failure of an
 episode, a changed step or result, and a reminder every 6 h. The first clean run after an
 episode writes a cleared notice. An alarm names the step, the result and the defect-line count,
@@ -36,58 +39,42 @@ Exit 0 clean, or another run holds the lock; 1 a failed run; 2 refused to start 
 from __future__ import annotations
 
 import contextlib
-import errno
-import fcntl
 import hashlib
 import json
-import math
 import os
 import re
-import signal
 import stat
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import exchangelib as xl  # noqa: E402
+from pulllib import (  # noqa: E402
+    INBOX, REMIND, STATE, STATUS, Config, Refused, Run, age_text, errname,
+    notice_due, parse_iso, peer_name, read_config, read_small, result_of, run_timed, send_notice, take_lock,
+    timed_result, usable, write_json, write_new)
 
 PROG = "exchange-pull"
 PULL_CHECK = Path(__file__).resolve().parent / "exchange-pull-check"
 TAKE_IN = "take in: "
-
-TREE, CMD, PRE_PUSH = "EXCHANGE_PULL_TREE", "EXCHANGE_PULL_CMD", "EXCHANGE_PULL_PRE_PUSH"
-INBOX, STATE, PEER = "EXCHANGE_PULL_INBOX", "EXCHANGE_PULL_STATE", "EXCHANGE_PULL_PEER"
-TIMEOUT = "EXCHANGE_PULL_TIMEOUT"
-HEARTBEAT, PAGE_CMD = "EXCHANGE_PULL_HEARTBEAT", "EXCHANGE_PULL_PAGE_CMD"
-FOLDERS = (TREE, INBOX, STATE)
-PROGRAMS = (CMD, PRE_PUSH)
-DEFAULT_TIMEOUT = 600.0
-KILL_GRACE = 10.0  # seconds between SIGTERM and SIGKILL to a pull past its timeout
 
 LOCK = "exchange-pull.lock"
 LOG = "exchange-pull.log"
 LOG_MAX = 1 << 20  # the log rolls over to LOG.1 past this many bytes
 DELIVERED = "delivered.json"
 EPISODE = "alarm-episode.json"
-REMIND = 6 * 3600
 
 HB_STATE = "heartbeat.json"
 STALE_AFTER = 30 * 60  # a heartbeat older than this is stale
 HB_MAX_BYTES = 4096
 HB_FUTURE = 5 * 60  # an `at` further ahead than this is malformed
 HB_KEYS = {"source", "at", "host"}
-PAGE_TIMEOUT = 60.0
 
 POINTER_LINE = "Read the file at that path; this pointer carries no content."
 CHECK_ENV = {"PYTHONIOENCODING": "utf-8:strict"}
-
-
-class Refused(Exception):
-    """A setting is unusable: refuse to start, exit 2."""
 
 
 class Failed(Exception):
@@ -99,209 +86,7 @@ class Failed(Exception):
         self.step, self.result, self.defects, self.delivered = step, result, defects, delivered
 
 
-@dataclass
-class Config:
-    tree: Path
-    cmd: Path
-    pre_push: Path
-    inbox: Path
-    state: Path
-    peer: str
-    timeout: float
-    heartbeat: str | None = None  # the heartbeat file's path in the tree
-    page_cmd: Path | None = None
-
-
-@dataclass
-class Run:
-    """One run's clock: epoch seconds, the UTC text in files, and the local name prefix."""
-    t: float
-
-    @property
-    def iso(self) -> str:
-        return datetime.fromtimestamp(self.t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-    @property
-    def prefix(self) -> str:
-        return datetime.fromtimestamp(self.t).strftime("%Y-%m-%d-%H%M")
-
-
-# Settings.
-
-def real_path(name: str, env: dict[str, str], kind: str) -> Path:
-    """A setting that names a real folder (`kind` "folder") or a regular executable file:
-    absolute, no `~`, no `..`, and no symbolic link anywhere on the way."""
-    value = env.get(name, "")
-    if not value:
-        raise Refused(f"{name} is not set")
-    if value.startswith("~"):
-        raise Refused(f"{name} starts with ~; give an absolute path")
-    if not os.path.isabs(value):
-        raise Refused(f"{name} is not an absolute path")
-    path = Path(value)
-    if ".." in path.parts:
-        raise Refused(f"{name} holds ..")
-    try:
-        resolved = path.resolve(strict=True)
-        st = os.lstat(path)
-    except (OSError, RuntimeError):
-        raise Refused(f"{name} names nothing that exists") from None
-    if resolved != path:
-        raise Refused(f"{name} resolves through a symbolic link")
-    if kind == "folder":
-        if not stat.S_ISDIR(st.st_mode):
-            raise Refused(f"{name} is not a folder")
-    elif not (stat.S_ISREG(st.st_mode) and os.access(path, os.X_OK)):
-        raise Refused(f"{name} is not a regular executable file")
-    return path
-
-
-def peer_name(env: dict[str, str]) -> str:
-    value = env.get(PEER, "")
-    if not value:
-        raise Refused(f"{PEER} is not set")
-    try:
-        slug = xl.peer_slug(value)
-    except xl.CannotRun:
-        raise Refused(f"{PEER} is not a peer slug") from None
-    if slug != value:
-        raise Refused(f"{PEER} is not a peer slug")
-    return slug
-
-
-def timeout(env: dict[str, str]) -> float:
-    value = env.get(TIMEOUT)
-    if value is None:
-        return DEFAULT_TIMEOUT
-    try:
-        seconds = float(value)
-    except ValueError:
-        raise Refused(f"{TIMEOUT} is not a number of seconds") from None
-    if not (math.isfinite(seconds) and seconds > 0):
-        raise Refused(f"{TIMEOUT} is not a positive number of seconds")
-    return seconds
-
-
-def usable(name: str, env: dict[str, str]) -> Path | None:
-    try:
-        return real_path(name, env, "folder")
-    except Refused:
-        return None
-
-
-def heartbeat_path(env: dict[str, str], peer: str) -> str | None:
-    """The heartbeat file's path in the tree, or None when unset: relative, plain parts only,
-    and under the inbound folder, where the hub check can name it in a `take in:` line."""
-    if HEARTBEAT not in env:
-        return None
-    value = env[HEARTBEAT]
-    if not value:
-        raise Refused(f"{HEARTBEAT} is empty")
-    if value.startswith("~"):
-        raise Refused(f"{HEARTBEAT} starts with ~; give a path in the tree")
-    if os.path.isabs(value):
-        raise Refused(f"{HEARTBEAT} is absolute; give a path in the tree")
-    parts = value.split("/")
-    if any(part in ("", ".", "..") for part in parts):
-        raise Refused(f"{HEARTBEAT} holds an empty part, . or ..")
-    if len(parts) < 2 or parts[0] != xl.inbound("hl", peer):
-        raise Refused(f"{HEARTBEAT} is not a file under {xl.inbound('hl', peer)}/")
-    return value
-
-
-def read_config(env: dict[str, str]) -> Config:
-    folders = {name: real_path(name, env, "folder") for name in FOLDERS}
-    programs = {name: real_path(name, env, "program") for name in PROGRAMS}
-    peer = peer_name(env)
-    heartbeat = heartbeat_path(env, peer)
-    page_cmd = real_path(PAGE_CMD, env, "program") if PAGE_CMD in env else None
-    if heartbeat is not None and page_cmd is None:
-        raise Refused(f"{PAGE_CMD} is not set; {HEARTBEAT} needs it")
-    return Config(tree=folders[TREE], cmd=programs[CMD], pre_push=programs[PRE_PUSH],
-                  inbox=folders[INBOX], state=folders[STATE], peer=peer,
-                  timeout=timeout(env), heartbeat=heartbeat, page_cmd=page_cmd)
-
-
-# Files.
-
-def write_new(folder: Path, stem: str, text: str) -> str:
-    """Write `<stem>.md` into `folder` atomically and never over a file already there: a
-    temporary name in the same folder, then a link to the final name (`-2`, `-3`, ... when the
-    name is taken). Returns the name written."""
-    tmp = folder / f".{stem}.md.tmp.{os.getpid()}"
-    try:
-        with open(tmp, "x", encoding="utf-8") as fh:
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
-        for n in range(1, 1000):
-            name = f"{stem}.md" if n == 1 else f"{stem}-{n}.md"
-            try:
-                os.link(tmp, folder / name)
-                return name
-            except FileExistsError:
-                continue
-        raise FileExistsError(f"no free name for {stem}")
-    finally:
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(tmp)
-
-
-def write_json(path: Path, data) -> None:
-    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    try:
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, indent=1)
-            fh.write("\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-    finally:
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(tmp)
-
-
-def errname(e: OSError) -> str:
-    return f"error {errno.errorcode.get(e.errno, e.errno)}" if e.errno else type(e).__name__
-
-
-def result_of(rc: int) -> str:
-    if rc < 0:
-        try:
-            return f"signal {signal.Signals(-rc).name}"
-        except ValueError:
-            return f"signal {-rc}"
-    return f"exit {rc}"
-
-
 # The steps.
-
-def run_timed(argv: list[str], seconds: float, log) -> tuple[int, bool]:
-    """Run `argv` with no shell, its output to the log, in its own process group. Past
-    `seconds` the group gets SIGTERM, and SIGKILL KILL_GRACE later. Its exit code (negative
-    for a signal) and whether it timed out. OSError when it cannot start."""
-    log.flush()
-    proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                            start_new_session=True, close_fds=True)
-    try:
-        return proc.wait(timeout=seconds), False
-    except subprocess.TimeoutExpired:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(proc.pid, signal.SIGTERM)
-        try:
-            return proc.wait(timeout=KILL_GRACE), True
-        except subprocess.TimeoutExpired:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGKILL)
-            return proc.wait(), True
-
-
-def timed_result(rc: int, timed_out: bool, seconds: float) -> str | None:
-    """None for a clean exit; otherwise what went wrong, as an alarm names it."""
-    if timed_out:
-        return f"{result_of(rc)} after the {seconds:g} s timeout"
-    return None if rc == 0 else result_of(rc)
-
 
 def pull(cfg: Config, log) -> None:
     log.write(f"{PROG}: pull: start\n")
@@ -477,14 +262,8 @@ def parse_heartbeat(data: bytes, now: float) -> tuple[str, float | None]:
     if not (isinstance(obj, dict) and set(obj) == HB_KEYS
             and all(isinstance(v, str) for v in obj.values())):
         return "malformed", None
-    try:
-        at = datetime.fromisoformat(obj["at"].replace("Z", "+00:00"))
-    except ValueError:
-        return "malformed", None
-    if at.tzinfo is None or at.utcoffset() is None:
-        return "malformed", None
-    when = at.timestamp()
-    if when > now + HB_FUTURE:
+    when = parse_iso(obj["at"])
+    if when is None or when > now + HB_FUTURE:
         return "malformed", None
     return "good", when
 
@@ -498,27 +277,11 @@ def read_heartbeat(cfg: Config, take: list[str], seen: dict[str, tuple],
     if rel not in take:
         # On exit 0 every file under to-hl/ is named, so what is there unnamed is no file.
         return ("malformed" if os.path.lexists(path) else "missing"), None
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NOCTTY | os.O_NONBLOCK)
-    except FileNotFoundError:
-        return "missing", None
-    except OSError:
-        return "malformed", None  # a link, among others
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size > HB_MAX_BYTES:
-            return "malformed", None
-        if (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns) != seen.get(rel):
-            return "malformed", None  # not the file the check passed
-        data = b""
-        while len(data) <= HB_MAX_BYTES and (chunk := os.read(fd, HB_MAX_BYTES + 1)):
-            data += chunk
-    except OSError:
-        return "malformed", None
-    finally:
-        os.close(fd)
-    if len(data) > HB_MAX_BYTES:
-        return "malformed", None
+    kind, data, st = read_small(path, HB_MAX_BYTES)
+    if kind != "read":
+        return kind, None
+    if (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns) != seen.get(rel):
+        return "malformed", None  # not the file the check passed
     return parse_heartbeat(data, run.t)
 
 
@@ -546,25 +309,12 @@ def staleness(st: dict, now: float) -> tuple[str | None, float | None]:
     return None, age
 
 
-def age_text(age: float | None) -> str:
-    return "none on record" if age is None else f"{int(max(age, 0) // 60)} min ago"
-
-
 def heartbeat_notice(cfg: Config, run: Run, log, suffix: str, line: str,
                      text: str) -> Failed | None:
-    """Write the inbox file, then run the page command with the one line; a Failed for the
-    first that goes wrong, else None."""
-    try:
-        write_new(cfg.inbox, f"{run.prefix}-from-exchange-pull-{cfg.peer}-{suffix}", text)
-    except OSError as e:
-        return Failed("page", f"heartbeat file write {errname(e)}")
-    log.write(f"{PROG}: page: start\n")
-    try:
-        rc, timed_out = run_timed([str(cfg.page_cmd), line], PAGE_TIMEOUT, log)
-    except OSError as e:
-        return Failed("page", f"could not start: {errname(e)}")
-    log.write(f"{PROG}: page: {result_of(rc)}\n")
-    bad = timed_result(rc, timed_out, PAGE_TIMEOUT)
+    """The inbox file, then the page; a Failed for the first that goes wrong, else None."""
+    log.write(f"{PROG}: page: {suffix}\n")
+    bad = send_notice(cfg.inbox, f"{run.prefix}-from-exchange-pull-{cfg.peer}-{suffix}", text,
+                      cfg.page_cmd, line, log)
     return Failed("page", bad) if bad else None
 
 
@@ -584,14 +334,7 @@ def heartbeat_step(cfg: Config, read: tuple[str, float | None] | None, run: Run,
             if isinstance(st.get("last_at"), (int, float)) else None)
     failure = None
     if cause is not None:
-        if ep is None:
-            kind = "the first of this episode"
-        elif ep.get("cause") != cause:
-            kind = "the cause changed"
-        elif run.t - ep.get("last_page", 0) >= REMIND:
-            kind = "a reminder; one every 6 h while it lasts"
-        else:
-            kind = None
+        kind = notice_due(ep, cause, run.t)
         if kind is not None:
             line = (f"exchange-pull: the heartbeat from {cfg.peer} is {cause}; "
                     f"last good one: {age_text(age)}")
@@ -732,7 +475,7 @@ def refuse(env: dict[str, str], reason: str, run: Run, have_lock: bool = False) 
         if have_lock:
             return 3 if owe_alarm(state, peer, f, run, inbox) == 3 else 2
         try:
-            fd = take_lock(state)
+            fd = take_lock(state / LOCK)
         except OSError:
             fd = None  # the lock cannot open: fall back to the inbox, as with no state folder
         else:
@@ -759,20 +502,6 @@ def refuse(env: dict[str, str], reason: str, run: Run, have_lock: bool = False) 
     return 2
 
 
-def take_lock(state: Path) -> int | None:
-    """The exclusive lock's file descriptor, held; None when another run holds it."""
-    fd = os.open(state / LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        os.close(fd)
-        return None
-    except OSError:
-        os.close(fd)
-        raise
-    return fd
-
-
 def open_log(state: Path):
     path = state / LOG
     with contextlib.suppress(OSError):
@@ -781,11 +510,12 @@ def open_log(state: Path):
     return open(path, "a", encoding="utf-8")
 
 
-def run_once(cfg: Config, run: Run) -> int:
+def run_once(cfg: Config, run: Run) -> tuple[int, str | None]:
+    """One run under the lock: its exit code, and the step that failed (None when none did)."""
     try:
         log = open_log(cfg.state)
     except OSError as e:
-        return owe_alarm(cfg.state, cfg.peer, Failed("log", errname(e)), run, cfg.inbox)
+        return owe_alarm(cfg.state, cfg.peer, Failed("log", errname(e)), run, cfg.inbox), "log"
     failure = page_failure = None
     read = None
     with log:
@@ -809,11 +539,27 @@ def run_once(cfg: Config, run: Run) -> int:
         if failure is None and page_failure is None:
             log.write(f"{PROG}: clean; {written} pointer(s)\n")
     if failure is not None:
-        return owe_alarm(cfg.state, cfg.peer, failure, run, cfg.inbox, page_failure)
+        return (owe_alarm(cfg.state, cfg.peer, failure, run, cfg.inbox, page_failure),
+                failure.step)
     if page_failure is not None:
-        return owe_alarm(cfg.state, cfg.peer, page_failure, run, cfg.inbox)
+        return owe_alarm(cfg.state, cfg.peer, page_failure, run, cfg.inbox), page_failure.step
     print(f"{PROG}: {cfg.peer}: clean; {written} pointer(s) written")
-    return clear_episode(cfg, run)
+    rc = clear_episode(cfg, run)
+    return rc, (None if rc == 0 else "alarm-cleared")
+
+
+def write_status(state: Path, rc: int, step: str | None) -> int:
+    """`last-run.json`, for the relay watch: the run's end time, whether every step passed, the
+    step that failed, and the exit code. A status that cannot be written fails the run, so the
+    unit shows it; the watch then sees the status age."""
+    status = {"at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "ok": rc == 0 and step is None, "step": step, "exit": rc}
+    try:
+        write_json(state / STATUS, status)
+    except OSError as e:
+        print(f"{PROG}: the run status could not be written: {errname(e)}", file=sys.stderr)
+        return rc or 1
+    return rc
 
 
 def main() -> int:
@@ -824,7 +570,7 @@ def main() -> int:
     except Refused as e:
         return refuse(env, str(e), run)
     try:
-        fd = take_lock(cfg.state)
+        fd = take_lock(cfg.state / LOCK)
     except OSError as e:
         return owe_alarm(cfg.state, cfg.peer, Failed("lock", errname(e)), run, cfg.inbox)
     if fd is None:
@@ -834,10 +580,11 @@ def main() -> int:
         try:  # again under the lock: a setting checked before it may have changed since
             cfg = read_config(env)
         except Refused as e:
-            return refuse(env, str(e), run, have_lock=True)
-        return run_once(cfg, run)
+            return write_status(cfg.state, refuse(env, str(e), run, have_lock=True), "config")
+        return write_status(cfg.state, *run_once(cfg, run))
     finally:
         os.close(fd)
+
 
 if __name__ == "__main__":
     sys.exit(main())

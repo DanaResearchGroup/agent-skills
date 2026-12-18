@@ -424,6 +424,52 @@ class TestConfig(PullBase):
             self.assertRefused(self.run_pull(EXCHANGE_PULL_STATE="state"))
         self.assertEqual(len(self.alarms()), 1)
 
+class TestRunStatus(PullBase):
+    """`last-run.json` in the state folder, the relay watch's view of each run."""
+
+    def status(self) -> dict:
+        return json.loads((self.state / "last-run.json").read_text())
+
+    def assertRecent(self, at: str):
+        when = datetime.fromisoformat(at.replace("Z", "+00:00"))
+        self.assertIsNotNone(when.tzinfo)
+        self.assertLess(abs(time.time() - when.timestamp()), 120)
+
+    def test_a_failed_pull_writes_ok_false_and_the_step(self):
+        r = self.run_pull(FAKE_PULL_EXIT="23")
+        self.assertEqual(r.returncode, 1)
+        st = self.status()
+        self.assertEqual(set(st), {"at", "ok", "step", "exit"})
+        self.assertEqual((st["ok"], st["step"], st["exit"]), (False, "pull", 1))
+        self.assertRecent(st["at"])
+
+    def test_a_failed_check_names_the_check(self):
+        self.peer_writes(BAD_NAME)
+        self.assertEqual(self.run_pull().returncode, 1)
+        self.assertEqual((self.status()["ok"], self.status()["step"]), (False, "check"))
+
+    def test_a_clean_pull_writes_ok_true(self):
+        self.run_pull(FAKE_PULL_EXIT="23")
+        self.peer_writes(REPORT)
+        self.assertEqual(self.run_pull().returncode, 0)
+        st = self.status()
+        self.assertEqual((st["ok"], st["step"], st["exit"]), (True, None, 0))
+        self.assertRecent(st["at"])
+
+    def test_a_run_that_finds_the_lock_held_leaves_it_alone(self):
+        self.assertEqual(self.run_pull(FAKE_PULL_EXIT="23").returncode, 1)
+        before = (self.state / "last-run.json").read_bytes()
+        with open(self.state / "exchange-pull.lock", "a") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            self.assertEqual(self.run_pull().returncode, 0)
+        self.assertEqual((self.state / "last-run.json").read_bytes(), before)
+
+    def test_a_run_refused_before_the_lock_writes_none(self):
+        self.assertEqual(self.run_pull(EXCHANGE_PULL_TREE="relative").returncode, 2)
+        self.assertEqual(len(self.alarms()), 1)  # the refusal ran, under the lock for its budget
+        self.assertFalse((self.state / "last-run.json").exists())
+
+
 HEARTBEAT = "to-hl/gates/beta/2026.12.01 a Peer Health.json"  # a name rule 4 accepts
 FAKE_PAGE = HERE / "fixtures" / "fake-page"
 HB_RE = re.compile(rf"^\d{{4}}-\d{{2}}-\d{{2}}-\d{{4}}-from-exchange-pull-{PEER}"
