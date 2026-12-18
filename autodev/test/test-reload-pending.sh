@@ -91,6 +91,15 @@ enable_tmux() {
   : > "$SB/tmux-text-sends.log"
   cat > "$SB/fakebin/tmux" <<'STUB'
 #!/usr/bin/env bash
+# A turn's Stop hook (and the compaction's) stamps plain `date +%s` when the
+# turn ends, a later second than its submit. Model that by order: wait for the
+# clock to leave the submit's second. The watcher read its "since" before this
+# submit, so the stamp is strictly newer however loaded the host is (I-1119).
+stamp_after_submit(){
+  local s; s=$(date +%s)
+  while [ "$(date +%s)" -le "$s" ]; do sleep 0.05; done
+  date +%s
+}
 case "${1:-}" in
   list-panes) printf '%%7\n' ;;
   capture-pane)
@@ -115,10 +124,10 @@ case "${1:-}" in
       input=$(cat "$SB/tmux-input.txt" 2>/dev/null || true)
       printf 'SUBMIT %s\n' "$input" >> "$SB/tmux-submits.log"
       if [ "$input" = /handoff ] && [ -f "$SB/tmux-complete-handoff" ]; then
-        printf '%s\n' "$(( $(date +%s) + 2 ))" > "$STATE/$SID.idle"
+        stamp_after_submit > "$STATE/$SID.idle"
       fi
       if [ "$input" = /compact ] && [ -f "$SB/tmux-complete-compact" ]; then
-        printf '%s\n' "$(( $(date +%s) + 2 ))" > "$STATE/$SID.compacted"
+        stamp_after_submit > "$STATE/$SID.compacted"
       fi
       : > "$SB/tmux-input.txt"
     fi ;;
@@ -545,16 +554,25 @@ sandbox_rm
 
 # A strictly newer .idle proves the staged line was submitted. The lock clears
 # under the cycle lock, and a normal explicit handoff cycle can then proceed.
-setup
-enable_tmux
-printf '%s\n' staged > "$STATE/$SID.reload-attempt"
-touch -d '20 minutes ago' "$STATE/$SID.reload-attempt"
-printf '%s\n' "$(( $(date +%s) + 2 ))" > "$STATE/$SID.idle"
-: > "$STATE/$SID.handoff-request"
-: > "$SB/tmux-complete-handoff"
-: > "$SB/tmux-complete-compact"
-cp "$FX/idle-prompt.txt" "$SB/tmux-screen.txt"
-bash "$BIN/auto-handoff-watch.sh" "$SID" >"$SB/watch-after-idle.out" 2>&1
+#
+# The idle stamp is a turn that ended now, after the staged attempt and before
+# the watcher runs: no `now + N`, so it never reads as the /handoff turn too.
+# Only the fake's stamp written after the /handoff submit can prove that turn
+# (I-1119: a future stamp made the result depend on how loaded the host was).
+staged_then_idle() { # $1 = label for the watcher output; $2.. = VAR=value for the watcher
+  setup
+  enable_tmux
+  printf '%s\n' staged > "$STATE/$SID.reload-attempt"
+  touch -d '20 minutes ago' "$STATE/$SID.reload-attempt"
+  date +%s > "$STATE/$SID.idle"
+  pre_idle=$(cat "$STATE/$SID.idle")
+  : > "$STATE/$SID.handoff-request"
+  : > "$SB/tmux-complete-handoff"
+  : > "$SB/tmux-complete-compact"
+  cp "$FX/idle-prompt.txt" "$SB/tmux-screen.txt"
+  env "${@:2}" bash "$BIN/auto-handoff-watch.sh" "$SID" >"$SB/watch-$1.out" 2>&1
+}
+staged_then_idle after-idle
 assert_no_file "newer idle clears the staged-input lock" "$STATE/$SID.reload-attempt"
 assert_contains "normal cycle resumes with /handoff" \
   "$(cat "$SB/tmux-text-sends.log")" "/handoff"
@@ -563,6 +581,24 @@ assert_contains "normal cycle resumes with /compact" \
 assert_contains "normal cycle resumes and completes" \
   "$(cat "$SB/watch-after-idle.out")$(LOG)" "CYCLE COMPLETE"
 assert_no_file "successful resumed cycle leaves no reload marker" "$STATE/$SID.reload-pending"
+if [ "$(cat "$STATE/$SID.idle")" -gt "$pre_idle" ]; then
+  _pass "the /handoff turn was proved by a stamp written after its submit"
+else
+  _fail "the /handoff turn was proved by a stamp written after its submit" \
+    "idle stamp [$(cat "$STATE/$SID.idle")] is not newer than the pre-run one [$pre_idle]"
+fi
+sandbox_rm
+
+# The same cycle with no time left on either wait: a watcher descheduled past
+# its deadlines (a loaded host) must still look once, see the turn and the
+# compaction that already ended, and complete. This is the I-1119 race with
+# the clock taken out: before the look-first loops it aborted every time.
+staged_then_idle no-time-left AUTODEV_WAIT_IDLE=0 AUTODEV_WAIT_COMPACT=0
+assert_contains "no time left: /compact still follows the ended /handoff turn" \
+  "$(cat "$SB/tmux-text-sends.log")" "/compact"
+assert_contains "no time left: the cycle completes" \
+  "$(cat "$SB/watch-no-time-left.out")$(LOG)" "CYCLE COMPLETE"
+assert_not_contains "no time left: no timeout abort" "$(LOG)" "ABORT"
 sandbox_rm
 
 finish
