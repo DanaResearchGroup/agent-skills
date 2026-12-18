@@ -11,7 +11,8 @@ HL it is `~/exchange/<peer>/`; on the peer it is `~/exchange/hl/`. The tree is t
 ends. Its `AGENTS.md`, written from [`templates/AGENTS.md.tmpl`](templates/AGENTS.md.tmpl), states
 the tree and the nine rules for an agent that lands there. Read that template for the rules.
 
-This skill has no transport. Nothing here copies, syncs or schedules.
+This skill has no transport. Nothing here copies, syncs or schedules. Whatever pulls a peer's
+files to HL runs the hub check after each pull (below).
 
 ## Write a tree
 
@@ -41,8 +42,9 @@ Exit 0 written, 2 could not run.
 
 - Rule 7 needs exactly one term source: `--terms FILE` or `--terms-via-push-guard PRE_PUSH`
   (next section). With neither or both, the lint refuses to run, so the term check never passes
-  silently. It never prints a term: a path that holds a term or a secret value prints with that
-  part as `[withheld]`.
+  silently. The one exception is a peer, which leaves the term check of rule 7 to the hub with
+  `--terms-on-hub` (§ Rule 7 on a peer). It never prints a term: a path that holds a term or a
+  secret value prints with that part as `[withheld]`.
 - `--terms FILE`: one term per line, matched as a whole word in any case; a line `re:<regex>` is
   a regex. `#` starts a comment.
 - `--max-item-bytes N` sets the rule 6 limit (default 1 GB, 10^9 bytes). A data item counts as
@@ -86,6 +88,79 @@ expanded and a relative path is from the working folder; a bare name is not look
   word prints as in `--terms` mode (`to-[withheld]/`); a term across pieces withholds the whole
   piece.
 - The real guard spends about 1 ms per line per term, so a tree with much text takes minutes.
+
+## Rule 7 on a peer
+
+A peer holds no term list, and no copy of it may exist there. So on a peer, the term check of
+rule 7 runs on HL, and a tool on the peer that lints before it writes uses `--terms-on-hub`:
+
+```bash
+~/.claude/skills/exchange/bin/exchange-lint ~/exchange/hl --side peer --peer lmf --terms-on-hub
+```
+
+- Rule 7 has two halves, and they run in different places:
+
+  | Half of rule 7 | Needs a term list | Runs |
+  |---|---|---|
+  | term check: a listed term in a name or text | yes | on HL, in the hub check after the pull |
+  | secret checks: a secret value in a name or a text file, a key file by its name | no | on the peer, as with `--terms` |
+
+  A secret hit on the peer is a `rule 7:` defect line and exits 1, as on HL. Every other rule
+  runs as before, and the exit codes are the same.
+- Every run that gets to check the tree prints
+  `rule 7: term check deferred to the hub (--terms-on-hub); secret checks ran` to stdout as its
+  first line, also on a clean tree, which still exits 0. The line has no second `: `, so it
+  does not parse as a defect line.
+- Refused, exit 2 with one line, in three cases: with `--side hl`; with a term source
+  (`--terms` or `--terms-via-push-guard`); and when this machine is not known to be a peer. The
+  lint asks `factory-machine get MACHINE`, found beside this skill in the skills checkout
+  (`~/.claude/skills/factory-machine/bin/factory-machine`). An answer of `HL`, an exit other
+  than 0, a missing tool, or an empty answer is a refusal, whatever `--side` says.
+- Masking: with no term list, a term in a printed path prints as it is. Secret values are still
+  masked.
+
+## The hub check after a pull
+
+What a peer wrote has had no term check. So on HL, after each pull into `~/exchange/<peer>/`,
+and before any file from the pulled `to-hl/` is taken in (opened, copied out, moved or shown),
+run:
+
+```bash
+~/.claude/skills/exchange/bin/exchange-pull-check ~/exchange/lmf
+```
+
+It runs `exchange-lint --side hl` over the whole tree, so rule 7 reads every file in `to-hl/`.
+The peer is the folder name unless `--peer` names it. The term source is
+`--terms-via-push-guard` with the push guard beside this skill
+(`~/.claude/skills/push-guard/bin/pre-push`), unless `--terms FILE` or
+`--terms-via-push-guard PRE_PUSH` names another. `--planes` and `--push-guard-timeout` pass to
+the lint. It prints the lint's lines unchanged, then one `take in: <path>` line for each file
+under `to-hl/` that may be taken in, with the lint's escapes. Take in only the files those lines
+name, whatever the exit:
+
+| Exit | What the hub does |
+|---|---|
+| 0 | the scan is clean; a `take in:` line names every file in `to-hl/` |
+| 1 | take in only the files a `take in:` line names; each defect line is printed, a term as `[withheld]` |
+| 2 | take in nothing from this pull; no `take in:` line is printed |
+
+Only a scan that finished cleanly lets anything in: exit 0 with no output, or exit 1 with one
+or more defect lines, each line parsed, and nothing on stderr. Any other exit, a signal, a line
+that is not a defect line, output that does not end in a newline, text on stderr, or a tree
+that changed while the lint ran refuses the whole pull with exit 2. So a lint that crashes after
+printing some lines lets nothing in. The lint's output is read as UTF-8 and split into lines on
+`\n` only, so a name that holds another line break (U+2028, for example) stays in one line.
+
+A defect line rejects the path it names and everything below it, at any depth, compared without
+case or trailing slashes. So a term in a data item's folder name holds back every file in the
+item, though the lint names the folder only. `[withheld]` in a line stands for any text, so a
+masked path rejects every path it can stand for. A line that names no path in the tree (a file
+missing from its manifest) rejects the folder that surely holds it: the nearest one that exists,
+by exact name, among the folders before the first `[withheld]`. A masked path outside rule 7
+rejects that folder too, since it may name nothing; rule 7's lines always name what exists.
+When no folder surely holds the path, the whole pull is refused with exit 2. A link is never
+taken in. No pull tool exists in the skills repo yet. When one is written, it runs this check
+after each pull and takes in only what the `take in:` lines name.
 
 ## The transfer stamp
 

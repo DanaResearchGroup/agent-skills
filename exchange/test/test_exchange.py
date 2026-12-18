@@ -23,6 +23,7 @@ from pathlib import Path
 BIN = Path(__file__).resolve().parent.parent / "bin"
 LINT = BIN / "exchange-lint"
 INIT = BIN / "exchange-init"
+PULL_CHECK = BIN / "exchange-pull-check"
 FAKE_GUARD = Path(__file__).resolve().parent / "fixtures" / "fake-pre-push"
 
 PLANES = """\
@@ -77,6 +78,8 @@ def lint_module():
 XL = lint_module()
 
 DEFECT_LINE = re.compile(r"^rule [1-8]: \S.*: \S.*$")
+DEFERRED = "rule 7: term check deferred to the hub (--terms-on-hub); secret checks ran"
+TAKE_IN = "take in: "  # exchange-pull-check: one line per file the hub may take in
 
 
 def listing(root: Path) -> list[str]:
@@ -1182,6 +1185,596 @@ class TestRule7PushGuard(Base):
         env = {"PATH": f"{self.guard.parent}{os.pathsep}{os.environ.get('PATH', '')}"}
         r = self.guard_lint(guard="pre-push", env=env, cwd=self.tmp)
         self.assertGuardFails(r, self.NOT_EXECUTABLE)
+
+
+def copy_skill(skills: Path) -> Path:
+    """A copy of the exchange skill in a scratch skills folder; returns its bin folder."""
+    shutil.copytree(BIN.parent, skills / "exchange",
+                    ignore=shutil.ignore_patterns("test", "__pycache__"))
+    return skills / "exchange" / "bin"
+
+
+class TestTermsOnHub(Base):
+    """`--terms-on-hub`: a peer runs the secret checks of rule 7 and leaves its term
+    check to the hub's pull check.
+
+    The lint asks factory-machine, found beside the exchange skill, which machine this is. Each
+    test runs a copy of the skill in a scratch skills folder, with a fake factory-machine or none.
+    """
+
+    side = "peer"
+    ALARM = "to-hl/gates/alpha/2026.11.25 c Zorblax Alarm.md"
+
+    def setUp(self):
+        super().setUp()
+        skills = self.tmp / "skills"
+        self.lint_copy = copy_skill(skills) / "exchange-lint"
+        self.fm = skills / "factory-machine" / "bin" / "factory-machine"
+        self.fm_log = self.tmp / "factory-machine.log"
+        self.fake_machine("LMF")
+
+    def fake_machine(self, answer: str | None, code: int = 0):
+        """A factory-machine that prints `answer` and exits `code`; None removes it."""
+        if answer is None:
+            shutil.rmtree(self.fm.parent.parent)
+            return
+        self.fm.parent.mkdir(parents=True, exist_ok=True)
+        self.fm.write_text(f'#!/bin/sh\necho "$*" >> "{self.fm_log}"\n'
+                           f'echo "{answer}"\nexit {code}\n')
+        self.fm.chmod(0o755)
+
+    def hub_lint(self, *extra, side=None):
+        args = [sys.executable, str(self.lint_copy), str(self.tree), "--side", side or self.side,
+                "--peer", "lmf", "--planes", str(self.planes), "--terms-on-hub"]
+        return subprocess.run(args + list(extra), capture_output=True, text=True)
+
+    def assertRefused(self, r, needle: str):
+        self.assertCannotRun(r)
+        self.assertIn(needle, r.stderr)
+        self.assertEqual(len(r.stderr.splitlines()), 1, r.stderr)
+
+    def test_term_in_a_name_is_left_to_the_hub_and_other_rules_still_run(self):
+        self.build_clean()
+        self.write(self.ALARM, "zorblax rang\n")
+        self.write("to-hl/gates/alpha/undated alarm.md")
+        r = self.hub_lint()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        lines = r.stdout.splitlines()
+        self.assertEqual(lines.count(DEFERRED), 1, r.stdout)
+        defects = [line for line in lines if line != DEFERRED]
+        self.assertFalse([line for line in defects if line.startswith("rule 7:")], r.stdout)
+        self.assertIn("rule 4: to-hl/gates/alpha/undated alarm.md: ", "\n".join(defects))
+        for line in defects:
+            self.assertRegex(line, DEFECT_LINE)
+        self.assertEqual(self.fm_log.read_text(), "get MACHINE\n")
+
+    def test_clean_tree_passes_and_still_prints_the_deferral(self):
+        self.build_clean()
+        r = self.hub_lint()
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, DEFERRED + "\n", ""))
+
+    def test_fresh_peer_tree_passes(self):
+        self.assertEqual(self.init().returncode, 0)
+        r = self.hub_lint()
+        self.assertEqual((r.returncode, r.stdout), (0, DEFERRED + "\n"), r.stderr)
+
+    def test_secret_in_content_is_still_caught_on_the_peer(self):
+        # The secret shapes need no term list, so only the term half of rule 7 is deferred.
+        self.build_clean()
+        key = "AKIA" + "QX7Z" * 4  # built at run time so no literal key sits in the repo
+        self.write("to-hl/gates/alpha/2026.11.25 b Other Question.md", f"key={key}\n")
+        r = self.hub_lint()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.splitlines(), [
+            DEFERRED,
+            "rule 7: to-hl/gates/alpha/2026.11.25 b Other Question.md: "
+            "a secret pattern in the content"])
+        self.assertNotIn(key, r.stdout + r.stderr)
+
+    def test_key_file_by_name_is_still_caught_on_the_peer(self):
+        self.build_clean()
+        self.write("archive/2026-10/deploy.pem", "not a real key\n")
+        r = self.hub_lint()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.splitlines(), [
+            DEFERRED, "rule 7: archive/2026-10/deploy.pem: a secret or key file by its name"])
+
+    def test_side_hl_is_refused(self):
+        self.build_clean()
+        self.assertRefused(self.hub_lint(side="hl"), "--side hl")
+
+    def test_with_terms_is_refused(self):
+        self.build_clean()
+        self.assertRefused(self.hub_lint("--terms", str(self.terms)), "term source")
+
+    def test_with_push_guard_is_refused(self):
+        self.build_clean()
+        guard = self.tmp / "pre-push"
+        shutil.copy(FAKE_GUARD, guard)
+        guard.chmod(0o755)
+        self.assertRefused(self.hub_lint("--terms-via-push-guard", str(guard)), "term source")
+
+    def test_factory_machine_saying_hl_is_refused(self):
+        self.build_clean()
+        self.fake_machine("HL")
+        self.assertRefused(self.hub_lint(), "factory-machine says this machine is HL")
+        self.assertEqual(self.fm_log.read_text(), "get MACHINE\n")
+
+    def test_factory_machine_missing_is_refused(self):
+        self.build_clean()
+        self.fake_machine(None)
+        self.assertRefused(self.hub_lint(), "factory-machine cannot say")
+
+    def test_factory_machine_erroring_is_refused(self):
+        self.build_clean()
+        self.fake_machine("machine.env: MACHINE missing", code=2)
+        self.assertRefused(self.hub_lint(), "factory-machine cannot say")
+
+    def test_factory_machine_saying_nothing_is_refused(self):
+        self.build_clean()
+        self.fake_machine("")
+        self.assertRefused(self.hub_lint(), "factory-machine cannot say")
+
+    def test_hub_pull_check_catches_what_the_peer_deferred(self):
+        self.build_clean()
+        self.write(self.ALARM, "zorblax rang\n")
+        r = self.hub_lint()
+        self.assertEqual((r.returncode, r.stdout), (0, DEFERRED + "\n"), r.stderr)
+        peer_tree, self.tree = self.tree, self.tmp / "lmf"
+        self.assertEqual(self.init(side="hl").returncode, 0)
+        shutil.copytree(peer_tree / "to-hl", self.tree / "to-hl", dirs_exist_ok=True)
+        (self.tree / ".last-transfer").write_text(STAMP + "\n")  # the pull's stamp
+        for p in self.tree.rglob("*"):
+            os.utime(p, (OLD, OLD))
+        scratch_terms = self.tmp / "scratch-terms"
+        scratch_terms.write_text("zorblax\n")
+        r = subprocess.run([sys.executable, str(PULL_CHECK), str(self.tree), "--planes",
+                            str(self.planes), "--terms", str(scratch_terms)],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        lines = r.stdout.splitlines()
+        self.assertEqual(lines[:2], ["rule 7: to-hl/gates/alpha/2026.11.25 c [withheld] Alarm.md: "
+                                     "a listed term in the content",
+                                     "rule 7: to-hl/gates/alpha/2026.11.25 c [withheld] Alarm.md: "
+                                     "a listed term in the name"])
+        taken = [line[len(TAKE_IN):] for line in lines[2:]]
+        self.assertEqual([line[:len(TAKE_IN)] for line in lines[2:]], [TAKE_IN] * len(taken))
+        self.assertIn("to-hl/gates/alpha/2026.11.25 a Merge Question.md", taken)
+        self.assertFalse([p for p in taken if "Alarm" in p], taken)
+        self.assertIn("exchange-pull-check: ", r.stderr)
+        self.assertNotIn("zorblax", (r.stdout + r.stderr).lower())
+
+
+class TestPullCheck(Base):
+    """`exchange-pull-check TREE`: the hl-side lint, rule 7 with terms, after each pull."""
+
+    def setUp(self):
+        super().setUp()
+        self.tree = self.tmp / "lmf"
+        self.build_clean()
+
+    CLEAN_TO_HL = ["to-hl/artifacts/alpha/2026.11.25 a Weekly Report.md",
+                   "to-hl/artifacts/alpha/show-me/2026.11.25 a Flow of the Run.html",
+                   "to-hl/data/beta/2026.11.25 b Results/MANIFEST.sha256",
+                   "to-hl/data/beta/2026.11.25 b Results/out.json",
+                   "to-hl/gates/alpha/2026.11.25 a Merge Question.md"]
+
+    def pull_check(self, *extra, cwd=None, env=None):
+        return subprocess.run([sys.executable, str(PULL_CHECK), str(self.tree), "--planes",
+                               str(self.planes), *extra],
+                              capture_output=True, text=True, cwd=cwd, env=env)
+
+    def defects(self, result) -> list[str]:
+        """The lint's lines; the `take in:` lines after them are the helper's own."""
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        lines = [line for line in result.stdout.splitlines() if not line.startswith(TAKE_IN)]
+        for line in lines:
+            self.assertRegex(line, DEFECT_LINE)
+        return lines
+
+    @staticmethod
+    def taken(r) -> list[str]:
+        return [line[len(TAKE_IN):] for line in r.stdout.splitlines() if line.startswith(TAKE_IN)]
+
+    def test_clean_pull_passes_and_takes_in_every_file(self):
+        r = self.pull_check("--terms", str(self.terms))
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertEqual(r.stdout, "".join(f"{TAKE_IN}{p}\n" for p in self.CLEAN_TO_HL))
+
+    def test_term_in_an_item_folder_name_holds_back_every_file_in_it(self):
+        # The lint names the folder only; its files have clean names of their own.
+        old = self.tree / "to-hl/data/beta/2026.11.25 b Results"
+        old.rename(old.with_name("2026.11.25 b Zorblax Results"))
+        r = self.pull_check("--terms", str(self.terms))
+        self.assertEqual(self.defects(r), [
+            "rule 7: to-hl/data/beta/2026.11.25 b [withheld] Results: a listed term in the name"])
+        self.assertEqual(self.taken(r), [p for p in self.CLEAN_TO_HL if "/data/" not in p])
+        self.assertNotIn("zorblax", (r.stdout + r.stderr).lower())
+
+    def test_peer_comes_from_the_folder_name(self):
+        self.write("to-hl/gates/alpha/2026.11.25 c Quux Corp Note.md")
+        r = self.pull_check("--terms", str(self.terms))
+        self.assertIn("rule 7: to-hl/gates/alpha/2026.11.25 c [withheld] Note.md: a listed term "
+                      "in the name", self.defects(r))
+
+    def test_named_peer_overrides_the_folder_name(self):
+        r = self.pull_check("--terms", str(self.terms), "--peer", "ol")
+        self.assertRule(r, 1, "to-lmf")  # a tree for lmf linted as ol's has a stray folder
+
+    def test_default_term_source_is_the_push_guard_beside_the_skill(self):
+        skills = self.tmp / "skills"
+        pull_check = copy_skill(skills) / "exchange-pull-check"
+        guard = skills / "push-guard" / "bin" / "pre-push"
+        guard.parent.mkdir(parents=True)
+        shutil.copy(FAKE_GUARD, guard)
+        guard.chmod(0o755)
+        log = self.tmp / "guard.log"
+        env = {**os.environ, "FAKE_PRE_PUSH_LOG": str(log), "FAKE_PRE_PUSH_MODE": ""}
+        self.write("to-hl/gates/alpha/2026.11.25 c Zorblax Note.md")
+        r = subprocess.run([sys.executable, str(pull_check), str(self.tree), "--planes",
+                            str(self.planes)], capture_output=True, text=True, env=env)
+        self.assertRule(r, 7, "to-hl/gates/alpha/2026.11.25 c [withheld] Note.md")
+        self.assertTrue(log.exists())
+
+    def test_missing_default_push_guard_cannot_run(self):
+        pull_check = copy_skill(self.tmp / "skills") / "exchange-pull-check"
+        r = subprocess.run([sys.executable, str(pull_check), str(self.tree), "--planes",
+                            str(self.planes)], capture_output=True, text=True)
+        self.assertCannotRun(r)
+        self.assertIn("does not name an executable file", r.stderr)
+
+    def test_terms_on_hub_is_refused(self):
+        self.assertCannotRun(self.pull_check("--terms-on-hub"), "exchange-pull-check")
+
+    # Review round 3: what the real lint prints, read back by the pull check.
+
+    ITEM = "to-hl/data/beta/2026.11.25 b Results"
+
+    def test_manifest_name_differing_by_case_holds_back_the_whole_item(self):
+        # On a file system where names differ by case, the manifest's `Out.json` is missing.
+        self.write(f"{self.ITEM}/keep.csv", "k\n")
+        manifest(self.tree / self.ITEM)
+        mf = self.tree / self.ITEM / "MANIFEST.sha256"
+        mf.write_text(mf.read_text().replace("  out.json", "  Out.json"))
+        for p in (mf, mf.parent / "keep.csv"):
+            os.utime(p, (OLD, OLD))
+        r = self.pull_check("--terms", str(self.terms))
+        self.assertEqual(self.defects(r), [
+            f"rule 5: {self.ITEM}/Out.json: in the manifest but missing",
+            f"rule 5: {self.ITEM}/out.json: not in the manifest"])
+        self.assertEqual(self.taken(r), [p for p in self.CLEAN_TO_HL if "/data/" not in p])
+
+    def test_term_that_matches_no_text_holds_back_its_file(self):
+        gates = "to-hl/gates/alpha/2026.11.25 c "
+        self.write(gates + "Tally.csv")
+        self.write(gates + "Tallyx.csv")
+        # An `x` before `.csv`, or nothing there when no `x` is: both names print as one line,
+        # and in `Tally.csv` the marker stands for no text.
+        self.terms.write_text("re:x(?=\\.csv)|(?<!x)(?=\\.csv)\n")
+        r = self.pull_check("--terms", str(self.terms))
+        lines = self.defects(r)
+        self.assertIn(f"rule 7: {gates}Tally[withheld].csv: a listed term in the name", lines)
+        self.assertEqual([line for line in lines if "Tally" in line],
+                         [f"rule 7: {gates}Tally[withheld].csv: a listed term in the name"])
+        self.assertEqual([p for p in self.taken(r) if "Tally" in p], [])
+
+    def test_term_inside_an_earlier_marker_holds_back_its_folder(self):
+        gates = "to-hl/gates/alpha/2026.11.25 c "
+        self.write(gates + "Zorblax.md")
+        self.write(gates + "[Note].md")
+        self.terms.write_text("zorblax\nwithheld\n")
+        r = self.pull_check("--terms", str(self.terms))
+        self.assertIn(f"rule 7: {gates}[[withheld]].md: a listed term in the name",
+                      self.defects(r))
+        self.assertEqual([p for p in self.taken(r) if "/gates/" in p], [])
+
+
+FAKE_LINT = '''\
+import os, sys
+from pathlib import Path
+tree = Path(sys.argv[1])
+touch = os.environ.get("FAKE_LINT_TOUCH")
+if touch:  # the tree changes while the scan runs
+    (tree / touch).parent.mkdir(parents=True, exist_ok=True)
+    (tree / touch).write_text("late\\n")
+sys.stdout.write(os.environ.get("FAKE_LINT_STDOUT", ""))
+sys.stderr.write(os.environ.get("FAKE_LINT_STDERR", ""))
+sys.exit(int(os.environ.get("FAKE_LINT_EXIT", "0")))
+'''
+
+
+class TestPullCheckIntake(Base):
+    """What `exchange-pull-check` lets in: a `take in:` line per eligible file under `to-hl/`.
+
+    Each test runs a copy of the skill whose exchange-lint is a fake that prints and exits as told,
+    so the helper's reading of a scan is tested apart from the real lint.
+    """
+
+    FILES = ("to-hl/a/b/c.txt", "to-hl/a/d.txt", "to-hl/e.txt")
+
+    def setUp(self):
+        super().setUp()
+        self.tree = self.tmp / "lmf"
+        self.pull_check_copy = copy_skill(self.tmp / "skills") / "exchange-pull-check"
+        (self.pull_check_copy.parent / "exchange-lint").write_text(FAKE_LINT)
+        for rel in self.FILES:
+            self.write(rel)
+
+    def check(self, stdout="", code=0, stderr="", touch=None):
+        env = {**os.environ, "FAKE_LINT_STDOUT": stdout, "FAKE_LINT_EXIT": str(code),
+               "FAKE_LINT_STDERR": stderr}
+        if touch:
+            env["FAKE_LINT_TOUCH"] = touch
+        return subprocess.run([sys.executable, str(self.pull_check_copy), str(self.tree),
+                               "--terms", str(self.terms)],
+                              capture_output=True, text=True, env=env, timeout=10)
+
+    @staticmethod
+    def taken(r) -> list[str]:
+        return [line[len(TAKE_IN):] for line in r.stdout.splitlines() if line.startswith(TAKE_IN)]
+
+    def assertRefused(self, r):
+        self.assertEqual(self.taken(r), [], r.stdout)
+        self.assertCannotRun(r, "exchange-pull-check")
+        self.assertIn("take in nothing from this pull", r.stderr)
+
+    def test_clean_scan_takes_in_every_file(self):
+        r = self.check()
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertEqual(self.taken(r), sorted(self.FILES))
+
+    # A scan that did not finish cleanly refuses the whole pull.
+
+    def test_exit_1_with_no_findings_is_refused(self):
+        self.assertRefused(self.check(code=1))
+
+    def test_exit_1_with_garbage_output_is_refused(self):
+        self.assertRefused(self.check("Traceback (most recent call last):\n  oops\n", code=1))
+
+    def test_exit_1_with_a_finding_and_a_garbage_line_is_refused(self):
+        self.assertRefused(self.check("rule 4: to-hl/e.txt: bad name\nsomething else\n", code=1))
+
+    def test_exit_1_with_findings_and_a_crash_on_stderr_is_refused(self):
+        # A crash while printing: some lines out, a traceback on stderr, Python's exit 1.
+        self.assertRefused(self.check("rule 4: to-hl/e.txt: bad name\n", code=1,
+                                      stderr="Traceback (most recent call last):\n"))
+
+    def test_exit_0_with_output_is_refused(self):
+        self.assertRefused(self.check("rule 4: to-hl/e.txt: bad name\n", code=0))
+
+    def test_exit_0_with_stderr_is_refused(self):
+        self.assertRefused(self.check(code=0, stderr="a warning\n"))
+
+    def test_other_exit_is_refused(self):
+        self.assertRefused(self.check(code=3))
+
+    def test_signal_is_refused(self):
+        (self.pull_check_copy.parent / "exchange-lint").write_text(
+            "import os, signal\nos.kill(os.getpid(), signal.SIGTERM)\n")
+        self.assertRefused(self.check())
+
+    def test_tree_changed_during_the_scan_is_refused(self):
+        self.assertRefused(self.check(touch="to-hl/late.txt"))
+
+    # A finding on a folder rejects all below it.
+
+    def test_flagged_folder_rejects_everything_below_it(self):
+        r = self.check("rule 1: to-hl/a: a folder where only file items go\n", code=1)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertEqual(self.taken(r), ["to-hl/e.txt"])
+
+    def test_flagged_folder_matches_with_trailing_slashes(self):
+        for path in ("to-hl/a/", "to-hl/a//"):
+            with self.subTest(path=path):
+                r = self.check(f"rule 1: {path}: a folder where only file items go\n", code=1)
+                self.assertEqual(self.taken(r), ["to-hl/e.txt"])
+
+    def test_flagged_folder_differing_by_case_also_rejects_its_holder(self):
+        # `to-hl/A` names no entry by its exact name, so `to-hl` is rejected as well.
+        for path in ("to-hl/A", "to-hl/A//"):
+            with self.subTest(path=path):
+                r = self.check(f"rule 1: {path}: a folder where only file items go\n", code=1)
+                self.assertEqual((r.returncode, self.taken(r)), (1, []), r.stderr)
+
+    def test_flagged_file_rejects_only_itself(self):
+        r = self.check("rule 4: to-hl/a/d.txt: bad name\n", code=1)
+        self.assertEqual(self.taken(r), ["to-hl/a/b/c.txt", "to-hl/e.txt"])
+
+    def test_name_sharing_a_prefix_is_not_below_the_folder(self):
+        self.write("to-hl/ab.txt")
+        r = self.check("rule 1: to-hl/a: a folder where only file items go\n", code=1)
+        self.assertEqual(self.taken(r), ["to-hl/ab.txt", "to-hl/e.txt"])
+
+    def test_withheld_part_stands_for_any_name(self):
+        r = self.check("rule 7: to-hl/[withheld]/d.txt: a listed term in the name\n", code=1)
+        self.assertEqual(self.taken(r), ["to-hl/a/b/c.txt", "to-hl/e.txt"])
+
+    def test_finding_on_a_missing_path_rejects_its_nearest_present_folder(self):
+        r = self.check("rule 5: to-hl/a/b/gone.txt: in the manifest but missing\n", code=1)
+        self.assertEqual(self.taken(r), ["to-hl/a/d.txt", "to-hl/e.txt"])
+
+    def test_finding_outside_to_hl_rejects_nothing_in_it(self):
+        self.write("to-lmf/x.txt")
+        r = self.check("rule 4: to-lmf/x.txt: bad name\n", code=1)
+        self.assertEqual((r.returncode, self.taken(r)), (1, sorted(self.FILES)))
+
+    def test_escaped_name_is_matched_and_printed_escaped(self):
+        self.write("to-hl/new\nline.txt")
+        self.write("to-hl/back\\slash.txt")
+        r = self.check("rule 4: to-hl/new\\nline.txt: bad name\n", code=1)
+        self.assertEqual(self.taken(r), ["to-hl/a/b/c.txt", "to-hl/a/d.txt",
+                                         "to-hl/back\\\\slash.txt", "to-hl/e.txt"])
+
+    def test_link_is_never_taken_in(self):
+        (self.tree / "to-hl/link.txt").symlink_to(self.tree / "to-hl/e.txt")
+        (self.tree / "to-hl/linked").symlink_to(self.tree / "to-hl/a", target_is_directory=True)
+        self.assertEqual(self.taken(self.check()), sorted(self.FILES))
+
+    # Review round 2, claim 1: no pattern built from a pulled name backtracks without bound.
+
+    def test_many_withheld_markers_in_a_long_name_finish_fast(self):
+        # A 5000-character defect path that alternates `a` with the marker and ends in `b`, and
+        # a 3000-character path of `a`s in the tree (a path on disk stays under PATH_MAX, 4096):
+        # a backtracking `a.+a.+...b` tries every split of the `a`s.
+        self.write("to-hl/" + "/".join(["a" * 199] * 15) + "/f.txt")
+        found = "to-hl/" + "a[withheld]" * 455 + "b"
+        self.assertGreater(len(found), 5000)
+        start = time.monotonic()
+        try:
+            r = self.check(f"rule 7: {found}: a listed term in the name\n", code=1)
+        except subprocess.TimeoutExpired:
+            self.fail("the pull check did not finish")
+        elapsed = time.monotonic() - start
+        self.assertLess(elapsed, 1.0)
+        # It names nothing; `to-hl` is the deepest folder before the first marker.
+        self.assertEqual((r.returncode, self.taken(r)), (1, []), r.stderr)
+
+    # Claim 2: a defect path that names nothing rejects the folder that surely holds it.
+
+    def test_missing_path_whose_parent_is_missing_rejects_the_nearest_present_folder(self):
+        r = self.check("rule 5: to-hl/a/x/y/gone.txt: in the manifest but missing\n", code=1)
+        self.assertEqual(self.taken(r), ["to-hl/e.txt"])
+
+    def test_missing_path_below_a_withheld_part_rejects_the_folder_before_it(self):
+        # `to-hl/data/[withheld]/q` must not settle on an unrelated `.../q` elsewhere, nor on a
+        # folder whose own name is `[withheld]`: the real holder is some folder under
+        # `to-hl/data`, which only the unmasked part names.
+        self.write("to-hl/data/p/f.txt")
+        self.write("to-hl/data/r/s/q/g.txt")
+        self.write("to-hl/data/[withheld]/q/h.txt")
+        r = self.check("rule 5: to-hl/data/[withheld]/q/gone.txt: in the manifest but missing\n",
+                       code=1)
+        self.assertEqual(self.taken(r), sorted(self.FILES))
+
+    def test_missing_withheld_path_that_looks_like_another_file_rejects_its_folder(self):
+        # The manifest lists a name with a term in it, and that file is missing. The masked path
+        # also fits `other.csv`, but a missing file's folder is what the defect rejects.
+        self.write("to-hl/data/p/item/other.csv")
+        self.write("to-hl/data/p/item/readme.md")
+        r = self.check("rule 5: to-hl/data/p/item/[withheld].csv: in the manifest but missing\n",
+                       code=1)
+        self.assertEqual(self.taken(r), sorted(self.FILES))
+
+    def test_withheld_path_outside_rule_7_also_rejects_the_folder_before_it(self):
+        # The marker fits `to-hl/a/b/c.txt` only; `to-hl/a` is the folder before it.
+        r = self.check("rule 4: to-hl/a/[withheld]/c.txt: bad name\n", code=1)
+        self.assertEqual(self.taken(r), ["to-hl/e.txt"])
+
+    def test_missing_path_does_not_settle_on_a_folder_differing_by_case(self):
+        # `to-hl/A/b` is not `to-hl/a/b`, so the nearest folder that exists is `to-hl`.
+        r = self.check("rule 5: to-hl/A/b/gone.txt: in the manifest but missing\n", code=1)
+        self.assertEqual((r.returncode, self.taken(r)), (1, []), r.stderr)
+
+    def test_missing_path_below_a_file_rejects_the_folder_above_the_file(self):
+        # A file holds nothing: `to-hl/e.txt/x` is held by `to-hl`, not by `to-hl/e.txt`.
+        r = self.check("rule 5: to-hl/e.txt/x: in the manifest but missing\n", code=1)
+        self.assertEqual((r.returncode, self.taken(r)), (1, []), r.stderr)
+
+    def test_dot_dot_in_a_missing_path_is_applied_before_the_walk(self):
+        # `to-hl/a/../x/gone.txt` is `to-hl/x/gone.txt`, held by `to-hl`, not by `to-hl/a`.
+        r = self.check("rule 5: to-hl/a/../x/gone.txt: in the manifest but missing\n", code=1)
+        self.assertEqual((r.returncode, self.taken(r)), (1, []), r.stderr)
+
+    def test_missing_path_with_no_folder_that_holds_it_refuses_the_pull(self):
+        for line in ("rule 1: AGENTS.md: missing; run exchange-init to write it",
+                     "rule 5: [withheld]/gone.txt: in the manifest but missing",
+                     "rule 5: gone/x.txt: in the manifest but missing",
+                     "rule 5: to-hl/../../x.txt: in the manifest but missing",
+                     "rule 5: to-hl/[withheld]/../a/gone.txt: in the manifest but missing"):
+            with self.subTest(line=line):
+                self.assertRefused(self.check(line + "\n", code=1))
+
+    # Claim 3: a defect line is split by character, only on the lint's own separators.
+
+    @staticmethod
+    def taken_exact(r) -> list[str]:
+        """`take in:` lines split on `\\n` only, so a name with U+2028 stays whole."""
+        return [line[len(TAKE_IN):] for line in r.stdout.split("\n") if line.startswith(TAKE_IN)]
+
+    def test_hebrew_folder_name_is_rejected_exactly(self):
+        self.write("to-hl/תיקייה/f.txt")
+        self.write("to-hl/תיקייה/g.txt")
+        r = self.check("rule 4: to-hl/תיקייה/f.txt: bad name\n", code=1)
+        self.assertEqual(self.taken(r), sorted([*self.FILES, "to-hl/תיקייה/g.txt"]))
+
+    def test_combining_mark_is_rejected_exactly(self):
+        # `e` and a combining acute accent, beside the one precomposed letter: two names.
+        decomposed, composed = "to-hl/cafe\u0301/f.txt", "to-hl/caf\u00e9/f.txt"
+        self.write(decomposed)
+        self.write(composed)
+        r = self.check(f"rule 4: {decomposed}: bad name\n", code=1)
+        self.assertEqual(self.taken(r), sorted([*self.FILES, composed]))
+
+    def test_folder_name_holding_colon_space_is_rejected_exactly(self):
+        self.write("to-hl/a: b/f.txt")
+        self.write("to-hl/a: b/g.txt")
+        r = self.check("rule 4: to-hl/a: b/f.txt: bad name\n", code=1)
+        self.assertEqual(self.taken(r), sorted([*self.FILES, "to-hl/a: b/g.txt"]))
+
+    def test_unicode_line_break_in_a_name_does_not_split_its_defect_line(self):
+        # The lint escapes only `\\`, `\n` and `\r`. Split on any Unicode line break, the line
+        # below reads as two defects, on `to-hl/k` and on `AGENTS.md`, and the file it names
+        # gets in.
+        for brk in ("\u2028", "\x85", "\x1c"):
+            with self.subTest(brk=repr(brk)):
+                bad = f"to-hl/k: v{brk}rule 4: AGENTS.md"
+                self.write(bad)
+                self.write("to-hl/k")
+                self.write("AGENTS.md")
+                r = self.check(f"rule 4: {bad}: bad name\n", code=1)
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertNotIn(bad, self.taken_exact(r))
+                self.assertIn("to-hl/k", self.taken_exact(r))
+                (self.tree / bad).unlink()
+
+    def test_output_not_ended_by_a_newline_is_refused(self):
+        self.assertRefused(self.check("rule 4: to-hl/e.txt: bad name", code=1))
+
+    # Review round 3, flaw 1: "names an entry" is decided on the exact name.
+
+    def test_missing_file_differing_by_case_from_a_present_one_rejects_its_folder(self):
+        # `to-hl/a/Report.txt` is not `to-hl/a/report.txt`: the manifest's file is missing, so
+        # `to-hl/a` is rejected, not only the file whose name folds to the same text.
+        self.write("to-hl/a/report.txt")
+        r = self.check("rule 5: to-hl/a/Report.txt: in the manifest but missing\n", code=1)
+        self.assertEqual((r.returncode, self.taken(r)), (1, ["to-hl/e.txt"]), r.stderr)
+
+    # Flaw 2: a `[withheld]` marker may stand for no text, or be left in pieces by a later term.
+
+    def test_withheld_marker_may_stand_for_no_text(self):
+        # Each line is what a term that can match nothing prints for `to-hl/a/d.txt`. Each also
+        # fits a second file with a character where the marker is; both are rejected.
+        for found, decoy in (("to-hl/a/d[withheld].txt", "to-hl/a/dx.txt"),
+                             ("to-hl/a/[withheld]d.txt", "to-hl/a/xd.txt"),
+                             ("to-hl/a/d.txt[withheld]", "to-hl/a/d.txtx"),
+                             ("to-hl/a/d[withheld][withheld].txt", "to-hl/a/dxy.txt")):
+            with self.subTest(found=found):
+                self.write(decoy)
+                try:
+                    r = self.check(f"rule 7: {found}: a listed term in the name\n", code=1)
+                    self.assertEqual((r.returncode, self.taken(r)),
+                                     (1, ["to-hl/a/b/c.txt", "to-hl/e.txt"]), r.stderr)
+                finally:
+                    (self.tree / decoy).unlink()
+
+    def test_term_inside_an_earlier_marker_rejects_the_folder(self):
+        # What `to-hl/a/foo.txt` prints as under term `foo` and then the terms named: none fits
+        # `foo.txt`, and each fits the second file. Its folder is rejected.
+        self.write("to-hl/a/foo.txt")
+        for found, decoy in (
+                ("to-hl/a/[[withheld]].txt", "to-hl/a/[x].txt"),  # withheld
+                ("to-hl/a/[with[withheld].txt", "to-hl/a/[withz.txt"),  # re:held\]
+                ("to-hl/a/[withheld]ithheld].txt", "to-hl/a/zithheld].txt"),  # re:\[w
+                ("to-hl/a/[withheld]ithhel[withheld].txt",  # re:\[w, re:d\](?=\.)
+                 "to-hl/a/zithhelz.txt")):
+            with self.subTest(found=found):
+                self.write(decoy)
+                try:
+                    r = self.check(f"rule 7: {found}: a listed term in the name\n", code=1)
+                    self.assertEqual((r.returncode, self.taken(r)), (1, ["to-hl/e.txt"]),
+                                     r.stderr)
+                finally:
+                    (self.tree / decoy).unlink()
 
 
 if __name__ == "__main__":
