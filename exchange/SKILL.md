@@ -165,18 +165,20 @@ stands for its regular files, walked in sorted order.
   `tarfile` reads its data blocks as the next header.
 - **Fail closed.** It refuses (exit 2) a truncated or corrupt layer (a tar cut inside a member, at a
   member boundary with no end-of-archive block, or inside a header; a stream that ends early or has
-  bytes after it other than NUL padding; a SQLite file that fails `PRAGMA quick_check`), a tar with
-  any byte but zero after its end-of-archive block (`tar -i` would read on), a zip with a byte that
-  no member (local header, data, data descriptor), central directory or end record holds (a
-  streaming reader would find a member the directory does not list), a zip member whose stream holds
-  more or fewer bytes than its header states (it is read to the stream's end, past the stated size),
-  an encrypted zip member, a format it cannot open (7z, RAR, LZ4, lzip, `.Z`, lzop, cabinet, gzip
-  with a method other than deflate), a layer that expands past `--max-ratio` (default 1000, once
-  past 1 MiB) or a file whose layers expand past `--max-expand` bytes (default 32 GiB), a nested zip
-  or SQLite file over `--max-spool` bytes (default 512 MiB; it is read into memory), nesting past
-  `--max-depth` (every limit refuses; none skips), a link or other non-regular file, a read error,
-  and a file that changed while it was read (same device, inode, size and times before the first
-  read and after the last).
+  bytes after it other than NUL padding; a SQLite file that fails `PRAGMA quick_check`), a SQLite
+  file, or one inside a layer, with free pages (`PRAGMA freelist_count` above 0: sqlite3 never reads
+  them, and a deleted record's overflow chain there can split a term across pages that are not
+  adjacent; `VACUUM` it before sending), a tar with any byte but zero after its end-of-archive block
+  (`tar -i` would read on), a zip with a byte that no member (local header, data, data descriptor),
+  central directory or end record holds (a streaming reader would find a member the directory does
+  not list), a zip member whose stream holds more or fewer bytes than its header states (it is read
+  to the stream's end, past the stated size), an encrypted zip member, a format it cannot open (7z,
+  RAR, LZ4, lzip, `.Z`, lzop, cabinet, gzip with a method other than deflate), a layer that expands
+  past `--max-ratio` (default 1000, once past 1 MiB) or a file whose layers expand past
+  `--max-expand` bytes (default 32 GiB), a nested zip or SQLite file over `--max-spool` bytes
+  (default 512 MiB; it is read into memory), nesting past `--max-depth` (every limit refuses; none
+  skips), a link or other non-regular file, a read error, and a file that changed while it was read
+  (same device, inode, size and times before the first read and after the last).
 - **Output.** A hit names the caller's own path, the term's index and numbers only. It never
   prints a term or matched text. The one name from inside an archive it prints is a refused
   member's, and only one that hits no term (§ Members); any other refusal names the path and
@@ -186,12 +188,10 @@ stands for its regular files, walked in sorted order.
   NUL-separated path list. The lint uses both.
 - **Limits.** Compression that does not start a layer is screened only as raw bytes: deflate streams
   inside a PDF, HDF5 chunks, git packs, a `.deb`'s members, LZMA-alone files, and a tar with no
-  `ustar` magic (old v7). A SQLite file's WAL file is screened raw, not as pages. A SQLite file's
-  free pages and deleted records are screened raw only, since sqlite3 does not read them: a term
-  that a deleted record's overflow chain splits across pages that are not adjacent is missed. A
-  locale other than the caller's, C and C.UTF-8 (Turkish dotless i, for example) is not modelled.
-  Every byte is screened, so in compressed or random bytes a short term can hit by chance; that is a
-  hit, never a skip.
+  `ustar` magic (old v7). A SQLite file's WAL file is screened raw, not as pages. A locale other
+  than the caller's, C and C.UTF-8 (Turkish dotless i, for example) is not modelled. Every byte is
+  screened, so in compressed or random bytes a short term can hit by chance; that is a hit, never a
+  skip.
 
 ## Rule 7 on a peer
 

@@ -589,6 +589,29 @@ class TestSkippedBytes(Base):
                     "m")])
         self.assertClean("odd-empty.tar", self.typed_tar(b"Z", b""))
 
+    def test_a_sqlite_file_with_free_pages_refuses(self):
+        # sqlite3 never reads a free page; a deleted record's overflow chain there can split a
+        # term across pages that are not adjacent. Red at 70dd2071: exit 0.
+        conn = sqlite3.connect(":memory:")
+        conn.execute("PRAGMA page_size=1024")
+        conn.execute("CREATE TABLE t(v)")
+        conn.execute("INSERT INTO t VALUES (?)", ("kept\n",))
+        conn.execute("INSERT INTO t VALUES (?)", ("." * 5000,))
+        conn.execute("DELETE FROM t WHERE length(v) > 100")
+        conn.commit()
+        self.assertGreater(conn.execute("PRAGMA freelist_count").fetchone()[0], 0)
+        data = conn.serialize()
+        conn.execute("VACUUM")
+        vacuumed = conn.serialize()
+        conn.close()
+        for name, blob in (("free.db", data), ("free.tar", tar_bytes({"x.db": data}))):
+            with self.subTest(name):
+                r = self.screen(self.put(name, blob))
+                self.assertEqual((r.returncode, r.stdout), (2, ""), r.stderr)
+                self.assertRegex(r.stderr, r"refused: .*: layer [0-9.]+: the SQLite file has "
+                                           r"free pages \([0-9]+\); VACUUM it before sending")
+        self.assertClean("vacuumed.db", vacuumed)
+
     def test_bytes_after_the_tar_end_refuse(self):
         # tarfile stops at the first zero block; `tar -i` reads on. Red at 3f215c46: exit 0.
         tar = tar_bytes({"a.txt": b"ok\n"})

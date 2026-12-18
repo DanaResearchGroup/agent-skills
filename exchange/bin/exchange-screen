@@ -994,6 +994,12 @@ class Screen:
         try:
             if conn.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
                 raise Refused(f"layer {dotted(layer)}: the SQLite file fails its quick check")
+            # sqlite3 never reads a free page, and a deleted record's overflow chain there can
+            # split a term across pages that are not adjacent, so the raw view misses it.
+            free = conn.execute("PRAGMA freelist_count").fetchone()[0]
+            if free:
+                raise Refused(f"layer {dotted(layer)}: the SQLite file has free pages ({free}); "
+                              "VACUUM it before sending")
             sink = self.sink(depth + 1)
             sink.begin((ctx.k, layer + (1,), 1))
             for statement in conn.iterdump():
