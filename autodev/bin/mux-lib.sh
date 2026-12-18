@@ -47,12 +47,15 @@ MUX_BUSY_RE='esc to interrupt|Crunching|Compacting|Waiting for [0-9]|Press up to
 #     in "Esc to cancel · Tab to amend"; MCP forms in "Enter to confirm".
 #   cursor (last 4 non-empty lines): a numbered row under the "❯" selector. The
 #     "Review your answers" screen draws no footer at all, only
-#     "❯ 1. Submit answers / 2. Cancel", so the footer alone misses it.
+#     "❯ 1. Submit answers / 2. Cancel", so the footer alone misses it. Claude
+#     Code may draw U+00A0 (no-break space) after "❯" (I-1046, I-1047). Neither
+#     grep nor mawk counts it as [[:space:]] in any locale, so the pattern names
+#     its two bytes: as bytes in C, as one character in a UTF-8 locale.
 #   yes/no (last 6 non-empty lines): numbered Yes/No rows of a permission prompt
 #     from builds that draw neither footer nor cursor on them.
 # Fixtures: autodev/test/fixtures/panes/.
 MUX_AWAIT_FOOTER_RE='esc to cancel|enter to select|enter to confirm|tab to amend|press enter to continue|\(y/n\)|\[y/n\]'
-MUX_AWAIT_CURSOR_RE='^[[:space:]]*❯[[:space:]]*[0-9]+\.'
+MUX_AWAIT_CURSOR_RE='^([[:space:]]|'$'\xc2\xa0'')*❯([[:space:]]|'$'\xc2\xa0'')*[0-9]+\.'
 MUX_AWAIT_YESNO_RE='^[[:space:]]*(❯[[:space:]]*)?[0-9]+\.[[:space:]]+(Yes|No)([^[:alnum:]]|$)'
 
 # The herdr executable. A seam for the tests and for pm-nudge-sweep.sh, which
@@ -922,7 +925,8 @@ _mux_pane_at_bottom(){
 # other than this hold itself (a dialog, a presence refusal, an unreadable
 # screen, a draft, the watcher's busy gate) start the clock again, for this
 # pane's record only: never the record of another server's pane of the same id
-# (I-1023 r7). A record that cannot be removed leaves a mark in
+# (I-1023 r7). A record that cannot be removed, or with no terminal known
+# cannot be read (I-1037), leaves a mark in
 # $STATE/scroll-still-reset/<pane>.<our session>, and this seat's pane is held
 # until a later reset succeeds. Until the rule holds the pane is
 # held: it refuses as composer-busy (scrolled-held), as a scrolled pane did
@@ -968,11 +972,13 @@ _mux_still_key(){
 # set by the pane get) the reset clears that one record, <pane>.<terminal>.
 # With none known yet (a refusal before any pane get) it clears this pane's
 # records that carry our session in their key: another seat on another server
-# has another session. A record that cannot be read is skipped: it is never
-# trusted either (_mux_scroll_still restarts on it). Non-zero when a record
-# may be left (a folder that cannot be written or listed, a folder at the
-# record's name): a mark, kept per pane and per our session, then holds this
-# seat's pane until a later reset succeeds.
+# has another session. A record that cannot be read, or whose read gives no
+# key, may be ours: it is kept, never removed unproven, and counts as left
+# (I-1037, I-1047 r3), since it may be read again later with its old start.
+# Non-zero when a record may be left (a folder that cannot be written or
+# listed, a folder at the record's name, a record that cannot be read or has no
+# key): a mark, kept per pane and per our session, then holds this seat's pane
+# until a later reset succeeds.
 _mux_still_sess(){ printf '%s' "${MUX_SESSION:-}" | tr -c 'A-Za-z0-9._-' '_'; }
 _mux_still_reset(){
   local p f d s left=0 mark skey
@@ -990,7 +996,20 @@ _mux_still_reset(){
     for f in "$d/$p".*; do   # a glob that matches nothing stays literal: skipped
       [ -e "$f" ] || [ -L "$f" ] || continue
       skey=""
-      [ -f "$f" ] && [ -r "$f" ] && read -r _ _ _ skey < "$f" 2>/dev/null
+      # Not a readable regular file (unreadable, a link that leads nowhere or
+      # to a folder, a folder): it may be ours, so it is kept and the reset
+      # fails (I-1037). An open that fails after the checks counts the same.
+      if [ ! -f "$f" ] || [ ! -r "$f" ]; then
+        left=1; continue
+      fi
+      # Not `! { ...; } < "$f"`: bash skips the `!` when the redirect of a
+      # compound command fails, so that form never refuses. 2>/dev/null goes
+      # first: redirects run left to right, and the open's error is quiet.
+      { read -r _ _ _ skey || :; } 2>/dev/null < "$f" || { left=1; continue; }
+      # A read that gives no key (a folder there since the checks, an empty or
+      # cut-short record, a read error) proves nothing: kept, and the reset
+      # fails (I-1047 r3). Only a key of another session is skipped.
+      [ -n "$skey" ] || { left=1; continue; }
       case "$skey" in "${s}_"*) ;; *) continue ;; esac
       rm -f "$f" 2>/dev/null
       if [ -e "$f" ] || [ -L "$f" ]; then left=1; fi

@@ -1374,6 +1374,219 @@ assert_eq "control: our pane, still 10 min on, the send goes" "$(pass_at 10600)"
 sandbox_rm
 unset MUX_CLOCK
 
+echo "== I-1037: a reset that cannot read a record of this pane keeps the pane held =="
+# A reset with no terminal known removes this pane's records that carry our
+# session. A record it cannot read may be ours: it is kept (never removed
+# unproven), and the reset fails and marks, so the pane stays held until a
+# later reset succeeds. Each case starts in a new sandbox, and asserts no mark
+# before its own failing reset.
+noterm_reset() { # $1 = the resetting seat's session (default ours); prints "rc=N"
+  ( . "$BIN/mux-lib.sh"; MUX=herdr PANE=w1:pX MUX_SESSION=${1:-$SID} MUX_VIEW_TERM=
+    _mux_still_reset 2>>"$SB/mux.err"; echo "rc=$?" )
+}
+unreadable() { # $1 = a file chmod 000 just made; 0 = this user cannot read it
+  [ ! -r "$1" ] && return 0
+  _pass "unreadable record (skipped: running as a user who reads mode-000 files)"
+  return 1
+}
+# 1. Our own record, unreadable: the reset fails, marks, keeps it; a send is held.
+r4_setup; pass_at 10000 >/dev/null
+rec=$(still_file); mark="$STATE/scroll-still-reset/w1_pX.sess-a"
+chmod 000 "$rec"
+if unreadable "$rec"; then
+  assert_no_file "unreadable own record: no mark before the reset" "$mark"
+  assert_eq "unreadable own record, no terminal: the reset fails" "$(noterm_reset)" "rc=1"
+  assert_file "unreadable own record: the failed reset is marked" "$mark"
+  assert_file "unreadable own record: the record is kept, not removed" "$rec"
+  assert_contains "unreadable own record: the failed reset is logged" "$(cat "$SB/mux.err")" \
+    "cannot reset the scroll record of pane w1:pX"
+  assert_eq "unreadable own record, 10 min on: held" "$(pass_at 10600)" \
+    "3 composer-busy (scrolled-held)"
+  assert_eq "unreadable own record: nothing typed" "$(typed)" ""
+fi
+chmod 644 "$rec" 2>/dev/null; sandbox_rm
+# 2. The record becomes readable again before the next send (the P2 of PR
+# #153): the mark makes that send reset it, so its old start never counts.
+r4_setup; pass_at 10000 >/dev/null
+rec=$(still_file); mark="$STATE/scroll-still-reset/w1_pX.sess-a"
+chmod 000 "$rec"
+if unreadable "$rec"; then
+  assert_no_file "readable again: no mark before the reset" "$mark"
+  assert_eq "readable again: the reset while unreadable fails" "$(noterm_reset)" "rc=1"
+  chmod 644 "$rec"
+  assert_eq "readable again, 10 min after the old sighting: held" "$(pass_at 10600)" \
+    "3 composer-busy (scrolled-held)"
+  assert_no_file "readable again: the mark is gone once a reset succeeds" "$mark"
+  assert_eq "readable again: the clock restarts from that reset" "$(cat "$rec")" "6 boot-a 10600 $KEY"
+  assert_eq "readable again: nothing typed" "$(typed)" ""
+  assert_eq "readable again, control: 10 min after the restart the send goes" \
+    "$(pass_at 11200)" "0  ()"
+fi
+chmod 644 "$rec" 2>/dev/null; sandbox_rm
+# 2b. The same, but the reset that succeeds is one with no terminal known.
+r4_setup; pass_at 10000 >/dev/null
+rec=$(still_file); mark="$STATE/scroll-still-reset/w1_pX.sess-a"
+chmod 000 "$rec"
+if unreadable "$rec"; then
+  assert_eq "readable again (no terminal): the reset while unreadable fails" "$(noterm_reset)" "rc=1"
+  chmod 644 "$rec"
+  assert_eq "readable again (no terminal): our next reset succeeds" "$(noterm_reset)" "rc=0"
+  assert_no_file "readable again (no terminal): the mark is gone" "$mark"
+  assert_no_file "readable again (no terminal): our record is removed" "$rec"
+  assert_eq "readable again (no terminal), 10 min on: held" "$(pass_at 10600)" \
+    "3 composer-busy (scrolled-held)"
+  assert_eq "readable again (no terminal): the clock restarts" "$(cat "$rec")" "6 boot-a 10600 $KEY"
+fi
+chmod 644 "$rec" 2>/dev/null; sandbox_rm
+# 2c. The record passes the -f and -r checks but its open fails (it changed
+# between the check and the open). A `[` function says -r of that one path is
+# true; every other test is the builtin. Only the failed open can refuse it.
+open_fails_reset() { # $1 = the record whose -r test lies; prints "rc=N"
+  ( . "$BIN/mux-lib.sh"; MUX=herdr PANE=w1:pX MUX_SESSION=$SID MUX_VIEW_TERM=
+    export LIE=$1
+    # Defined through eval: shellcheck cannot parse a function named `[`.
+    eval '[() {
+      if builtin [ "$#" = 4 ] && builtin [ "$1" = ! ] && builtin [ "$2" = -r ] &&
+         builtin [ "$3" = "$LIE" ]; then
+        : >> "$SB/lied"; return 1
+      fi
+      builtin [ "$@"
+    }'
+    _mux_still_reset 2>>"$SB/mux.err"; echo "rc=$?" )
+}
+r4_setup; pass_at 10000 >/dev/null
+rec=$(still_file); mark="$STATE/scroll-still-reset/w1_pX.sess-a"
+chmod 000 "$rec"
+if [ "$EUID" = 0 ]; then
+  _pass "open fails after the checks (skipped: root opens mode-000 files)"
+else
+  : > "$SB/mux.err"
+  assert_no_file "open fails after the checks: no mark before the reset" "$mark"
+  assert_eq "open fails after the checks: the reset fails" "$(open_fails_reset "$rec")" "rc=1"
+  assert_file "open fails after the checks: the -r test was told true" "$SB/lied"
+  assert_file "open fails after the checks: the failed reset is marked" "$mark"
+  assert_file "open fails after the checks: the record is kept" "$rec"
+  assert_eq "open fails after the checks: the failed open prints nothing" \
+    "$(grep -c 'Permission denied' "$SB/mux.err")" 0
+  chmod 644 "$rec"
+  assert_eq "open fails, readable again, 10 min after the old sighting: held" \
+    "$(pass_at 10600)" "3 composer-busy (scrolled-held)"
+  assert_no_file "open fails, readable again: the mark is gone once a reset succeeds" "$mark"
+  assert_eq "open fails, readable again: the clock restarts from that reset" "$(cat "$rec")" \
+    "6 boot-a 10600 $KEY"
+  assert_eq "open fails, readable again: nothing typed" "$(typed)" ""
+fi
+chmod 644 "$rec" 2>/dev/null; sandbox_rm
+# 2d. A record whose read gives no key may be ours: it is kept and the reset
+# fails (I-1047 r3). (a) The race: the record becomes a folder after the -f
+# and -r checks, so the open succeeds and the read fails; a `[` function says
+# -f and -r of that path are true. (b) An empty regular record file. Each time,
+# once the real record is back, a send 10 min after its old start is held.
+nokey_reset() { # $1 = the path whose -f and -r tests lie ("" for none); prints "rc=N"
+  ( . "$BIN/mux-lib.sh"; MUX=herdr PANE=w1:pX MUX_SESSION=$SID MUX_VIEW_TERM=
+    export NOKEY_LIE=$1
+    eval '[() {
+      if builtin [ "$#" = 4 ] && builtin [ "$1" = ! ] && builtin [ "$3" = "$NOKEY_LIE" ] &&
+         { builtin [ "$2" = -f ] || builtin [ "$2" = -r ]; }; then
+        : >> "$SB/lied"; return 1
+      fi
+      builtin [ "$@"
+    }'
+    _mux_still_reset 2>>"$SB/mux.err"; echo "rc=$?" )
+}
+for form in folder empty; do
+  r4_setup; pass_at 10000 >/dev/null
+  rec=$(still_file); mark="$STATE/scroll-still-reset/w1_pX.sess-a"; body=$(cat "$rec")
+  rm -f "$rec"; lie=""
+  case "$form" in
+    folder) mkdir "$rec"; lie=$rec ;;
+    empty)  : > "$rec" ;;
+  esac
+  : > "$SB/mux.err"
+  assert_no_file "no key ($form): no mark before the reset" "$mark"
+  assert_eq "no key ($form): the reset fails" "$(nokey_reset "$lie")" "rc=1"
+  [ -z "$lie" ] || assert_file "no key ($form): the -f and -r tests were told true" "$SB/lied"
+  assert_file "no key ($form): the failed reset is marked" "$mark"
+  if [ "$form" = folder ]; then kept=$([ -d "$rec" ] && echo yes)
+  else kept=$([ -f "$rec" ] && [ ! -s "$rec" ] && echo yes); fi
+  assert_eq "no key ($form): the record is kept" "$kept" yes
+  assert_eq "no key ($form): the failed read prints nothing" \
+    "$(grep -c 'Is a directory' "$SB/mux.err")" 0
+  rm -rf "$rec"; printf '%s\n' "$body" > "$rec"
+  assert_eq "no key ($form), real record back, 10 min after its old start: held" \
+    "$(pass_at 10600)" "3 composer-busy (scrolled-held)"
+  assert_no_file "no key ($form): the mark is gone once a reset succeeds" "$mark"
+  assert_eq "no key ($form): the clock restarts from that reset" "$(cat "$rec")" \
+    "6 boot-a 10600 $KEY"
+  assert_eq "no key ($form): nothing typed" "$(typed)" ""
+  sandbox_rm
+done
+# 3. Control: another seat's readable record is left as it is, with no mark.
+r4_setup; pass_at 10000 >/dev/null
+rec=$(still_file); mark="$STATE/scroll-still-reset/w1_pX.sess-a"
+printf 'term-b\n' > "$SB/herdr/terminal"; still_since 6 300 sess-other
+other=$(still_file); other_body=$(cat "$other")
+printf 'term-a\n' > "$SB/herdr/terminal"
+assert_contains "control: the other record carries the other seat's key" "$other_body" " sess-other_"
+assert_eq "control: our reset with no terminal succeeds" "$(noterm_reset)" "rc=0"
+assert_eq "control: the other seat's record is untouched" "$(cat "$other")" "$other_body"
+assert_no_file "control: our own record is removed" "$rec"
+assert_no_file "control: no mark" "$mark"
+sandbox_rm
+# Input forms at a record's name: each exists but is no readable regular file,
+# so it may be ours. The reset fails, marks and keeps it; once gone, the next
+# reset succeeds and clears the mark.
+for form in dangling loop dir-link; do
+  r4_setup; mark="$STATE/scroll-still-reset/w1_pX.sess-a"
+  d="$STATE/scroll-still"; mkdir -p "$d" "$SB/a dir"; at="$d/w1_pX.term-c"
+  case "$form" in
+    dangling) ln -s "$SB/no such record" "$at" ;;
+    loop)     ln -s "$at" "$at" ;;
+    dir-link) ln -s "$SB/a dir" "$at" ;;
+  esac
+  assert_no_file "$form at a record's name: no mark before the reset" "$mark"
+  assert_eq "$form at a record's name: the reset fails" "$(noterm_reset)" "rc=1"
+  assert_file "$form at a record's name: the failed reset is marked" "$mark"
+  assert_eq "$form at a record's name: kept" "$([ -L "$at" ] && echo link)" link
+  rm -f "$at"
+  assert_eq "$form gone: the next reset succeeds" "$(noterm_reset)" "rc=0"
+  assert_no_file "$form gone: the mark is cleared" "$mark"
+  sandbox_rm
+done
+# A record folder this user cannot list, with no terminal known: the reset fails.
+r4_setup; pass_at 10000 >/dev/null
+d=$(dirname "$(still_file)"); chmod 000 "$d"
+if [ -r "$d" ]; then
+  _pass "unlistable folder (skipped: running as a user who reads mode-000 folders)"
+else
+  assert_eq "unlistable record folder, no terminal: the reset fails" "$(noterm_reset)" "rc=1"
+  assert_file "unlistable record folder: marked" "$STATE/scroll-still-reset/w1_pX.sess-a"
+fi
+chmod 755 "$d"; sandbox_rm
+# A relative STATE whose first segment is a literal `~`, spaces and quotes in
+# its folders, and a pane id with a space and a quote.
+r4_setup
+odd_reset() { # shellcheck disable=SC2088  # the ~ is literal on purpose
+  ( cd "$SB" || exit 9; . "$BIN/mux-lib.sh"
+    STATE="~/st a\"te 'q" MUX=herdr PANE='w1:p "X' MUX_SESSION=$SID MUX_VIEW_TERM=
+    _mux_still_reset 2>>"$SB/mux.err"; echo "rc=$?" )
+}
+odd="$SB/~/st a\"te 'q"; mkdir -p "$odd/scroll-still"
+printf '6 boot-a 10000 %s\n' "$KEY" > "$odd/scroll-still/w1_p__X.term-a"
+chmod 000 "$odd/scroll-still/w1_p__X.term-a"
+if unreadable "$odd/scroll-still/w1_p__X.term-a"; then
+  assert_eq "odd paths, unreadable own record: the reset fails" "$(odd_reset)" "rc=1"
+  assert_file "odd paths: marked under the literal ~ folder" "$odd/scroll-still-reset/w1_p__X.sess-a"
+  chmod 644 "$odd/scroll-still/w1_p__X.term-a"
+  assert_eq "odd paths, readable again: the reset succeeds" "$(odd_reset)" "rc=0"
+  assert_no_file "odd paths: our record is removed" "$odd/scroll-still/w1_p__X.term-a"
+  assert_no_file "odd paths: the mark is cleared" "$odd/scroll-still-reset/w1_p__X.sess-a"
+  assert_eq "odd paths: the ~ stayed a literal folder under the working folder" \
+    "$([ -d "$SB/~" ] && echo dir)" dir
+fi
+chmod 644 "$odd/scroll-still/w1_p__X.term-a" 2>/dev/null; sandbox_rm
+unset MUX_CLOCK
+
 echo "== rework r7-4: a reload path holding a zero-width joiner still reaches both lanes =="
 # The lane refuses a line holding any Cc, Cf, Zl or Zp character (session-lane
 # lane.py, check_text). The fake lane here applies that rule whole.
