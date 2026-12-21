@@ -142,6 +142,49 @@ class HLTest(Base):
     def test_artifact_dir_unknown_plane_refused(self):
         self.refused("artifact-dir", "gamma", needles=("gamma", str(self.box.planes_file)))
 
+    def test_comm_dir_for_a_seat(self):
+        root = f"{self.box.home}/Dropbox/remote-work/comm"
+        self.assertEqual(self.ok("artifact-dir", "alpha", "comm", "alpha"), f"{root}/alpha\n")
+        # a Persona's name, and a seat name with a hyphen
+        self.assertEqual(self.ok("artifact-dir", "alpha", "comm", "Ada"),
+                         f"{root}/Ada\n")
+        self.assertEqual(self.ok("artifact-dir", "alpha", "comm", "alpha-pm"),
+                         f"{root}/alpha-pm\n")
+        # an hl-only plane stays on HL, so HL answers for it too
+        self.assertEqual(self.ok("artifact-dir", "beta", "comm", "beta"), f"{root}/beta\n")
+
+    def test_comm_dir_honours_comm_dir(self):
+        out = self.ok("artifact-dir", "alpha", "comm", "Ada",
+                      extra_env={"COMM_DIR": "/srv/comm"})
+        self.assertEqual(out, "/srv/comm/Ada\n")
+        # an empty COMM_DIR falls back, as ${COMM_DIR:-...} does
+        out = self.ok("artifact-dir", "alpha", "comm", "Ada", extra_env={"COMM_DIR": ""})
+        self.assertEqual(out, f"{self.box.home}/Dropbox/remote-work/comm/Ada\n")
+        # SHOW_ME_DIR does not move the comm folder
+        out = self.ok("artifact-dir", "alpha", "comm", "Ada",
+                      extra_env={"SHOW_ME_DIR": "/srv/show"})
+        self.assertEqual(out, f"{self.box.home}/Dropbox/remote-work/comm/Ada\n")
+
+    def test_comm_dir_unknown_plane_refused(self):
+        self.refused("artifact-dir", "gamma", "comm", "Ada",
+                     needles=("gamma", str(self.box.planes_file)))
+
+    def test_comm_dir_bad_seat_refused(self):
+        for bad in ("", ".", "..", "a/b", "/abs", ".hidden", "-x", "two words", "*", "a\nb"):
+            with self.subTest(seat=bad):
+                self.refused("artifact-dir", "alpha", "comm", bad, needles=("seat",))
+
+    def test_comm_needs_a_seat_and_only_comm_takes_one(self):
+        self.refused("artifact-dir", "alpha", "comm", needles=("SEAT",))
+        self.refused("artifact-dir", "alpha", "show-me", "Ada", needles=("SEAT",))
+        self.refused("artifact-dir", "alpha", "comm", "Ada", "extra")
+
+    def test_show_me_unchanged_beside_comm(self):
+        want = f"{self.box.home}/Dropbox/remote-work/show-me\n"
+        env = {"COMM_DIR": "/srv/comm"}
+        self.assertEqual(self.ok("artifact-dir", "alpha", extra_env=env), want)
+        self.assertEqual(self.ok("artifact-dir", "alpha", "show-me", extra_env=env), want)
+
     def test_exchange_dir(self):
         self.assertEqual(self.ok("exchange-dir", "LMF"), f"{self.box.exchange}/LMF\n")
         self.assertEqual(self.ok("exchange-dir", "OL"), f"{self.box.exchange}/OL\n")
@@ -222,6 +265,31 @@ class PeerMixin:
         self.refused("artifact-dir", "alpha", "../x")
         self.refused("artifact-dir", "alpha", "a/b")
         self.refused("artifact-dir", "alpha", "")
+
+    def test_comm_dir_is_exchange_path(self):
+        root = f"{self.box.exchange}/hl/to-hl/artifacts"
+        self.assertEqual(self.ok("artifact-dir", "alpha", "comm", "alpha"),
+                         f"{root}/alpha/comm/alpha\n")
+        self.assertEqual(self.ok("artifact-dir", "alpha", "comm", "alpha-pm"),
+                         f"{root}/alpha/comm/alpha-pm\n")
+        # COMM_DIR names a folder on HL; a peer ignores it
+        self.assertEqual(self.ok("artifact-dir", "alpha", "comm", "Ada",
+                                 extra_env={"COMM_DIR": "/srv/comm"}),
+                         f"{root}/alpha/comm/Ada\n")
+
+    def test_comm_dir_hl_only_plane_refused(self):
+        self.refused("artifact-dir", "beta", "comm", "beta", needles=("beta", "hl-only"))
+
+    def test_comm_dir_bad_seat_refused(self):
+        for bad in ("", "..", "a/b", ".hidden"):
+            with self.subTest(seat=bad):
+                self.refused("artifact-dir", "alpha", "comm", bad, needles=("seat",))
+
+    def test_comm_hl_path_round_trip(self):
+        art = self.ok("artifact-dir", "alpha", "comm", "Ada").strip()
+        self.assertEqual(self.ok("hl-path", f"{art}/2026.12.22 a Weekly Brief.md"),
+                         f"/srv/hl-home/exchange/{self.machine.lower()}"
+                         "/to-hl/artifacts/alpha/comm/Ada/2026.12.22 a Weekly Brief.md\n")
 
     def test_exchange_dir_refused_on_peer(self):
         self.refused("exchange-dir", "HL", needles=("exchange-dir",))
@@ -421,10 +489,79 @@ class NoWritesTest(Base):
     def test_no_writes(self):
         before = sorted(p for p in Path(self._tmp.name).rglob("*"))
         for args in (("show",), ("artifact-dir", "alpha"), ("hl-path", f"{self.box.exchange}/hl/x"),
-                     ("planes",), ("plane", "alpha"), ("may-open-browser",)):
+                     ("planes",), ("plane", "alpha"), ("may-open-browser",),
+                     ("artifact-dir", "alpha", "comm", "Ada")):
             self.box.run(*args)
         after = sorted(p for p in Path(self._tmp.name).rglob("*"))
         self.assertEqual(before, after)
+
+
+class CommDirFormsTest(Base):
+    """COMM_DIR in each path form: the helper prints the folder as given,
+    joined with the seat, and never creates, resolves or lists it."""
+
+    machine = "HL"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.tmp = Path(self._tmp.name)
+
+    def comm(self, comm_dir: str) -> str:
+        before = sorted(self.tmp.rglob("*"))
+        out = self.ok("artifact-dir", "alpha", "comm", "Ada",
+                      extra_env={"COMM_DIR": comm_dir})
+        self.assertEqual(sorted(self.tmp.rglob("*")), before, "the helper wrote")
+        return out
+
+    def test_dangling_symlink(self):
+        link = self.tmp / "dangling"
+        link.symlink_to(self.tmp / "nowhere")
+        self.assertEqual(self.comm(str(link)), f"{link}/Ada\n")
+        self.assertFalse(link.exists())
+
+    def test_symlink_loop(self):
+        a, b = self.tmp / "loop-a", self.tmp / "loop-b"
+        a.symlink_to(b)
+        b.symlink_to(a)
+        self.assertEqual(self.comm(str(a)), f"{a}/Ada\n")
+
+    def test_symlink_to_directory(self):
+        real = self.tmp / "real-comm"
+        real.mkdir()
+        link = self.tmp / "comm-link"
+        link.symlink_to(real)
+        # printed as given, not resolved to the target
+        self.assertEqual(self.comm(str(link)), f"{link}/Ada\n")
+        self.assertEqual(list(real.iterdir()), [])
+
+    def test_unexpanded_tilde_refused(self):
+        self.refused("artifact-dir", "alpha", "comm", "Ada",
+                     extra_env={"COMM_DIR": "~/Dropbox/remote-work/comm"},
+                     needles=("COMM_DIR", "absolute"))
+
+    def test_relative_path_refused(self):
+        self.refused("artifact-dir", "alpha", "comm", "Ada",
+                     extra_env={"COMM_DIR": "remote-work/comm"},
+                     needles=("COMM_DIR", "absolute"))
+
+    def test_spaces_and_quotes(self):
+        odd = self.tmp / "Remote Work" / "it's \"comm\""
+        self.assertEqual(self.comm(str(odd)), f"{odd}/Ada\n")
+
+    def test_unreadable_parent(self):
+        locked = self.tmp / "locked"
+        locked.mkdir()
+        locked.chmod(0)
+        try:
+            self.assertEqual(self.comm(str(locked / "comm")), f"{locked}/comm/Ada\n")
+        finally:
+            locked.chmod(0o700)
+
+    def test_glob_that_matches_nothing(self):
+        # a glob in COMM_DIR is a literal name; a glob as the seat is refused
+        pattern = str(self.tmp / "no-match-*")
+        self.assertEqual(self.comm(pattern), f"{pattern}/Ada\n")
+        self.refused("artifact-dir", "alpha", "comm", "no-match-*", needles=("seat",))
 
 
 if __name__ == "__main__":
