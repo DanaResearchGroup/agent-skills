@@ -6,7 +6,15 @@ description: List what only the owner can do now, one line per item with its own
 The owner asks this to act, not to read. Answer with one list. Each line is a thing only he can
 do, and he looks nothing up to do it.
 
-## 1. Cut first
+## 1. Collect saved questions
+
+`/needs-me` counts as the owner asking for his saved questions. Before you build the list,
+collect the saved questions of every seat in scope (§3). The `ask-me` section
+[PM control plane and Persona seat](../ask-me/SKILL.md#pm-control-plane-and-persona-seat) says
+where they are and how to list them. Each one is an item and goes through the cut in §2. Do not
+say that nothing is waiting before you have looked there.
+
+## 2. Cut
 
 Before you list, do or check every item you can. An item stays only when it needs:
 
@@ -18,7 +26,7 @@ Before you list, do or check every item you can. An item stays only when it need
 
 Check each item's state now. An item you find done leaves the list in this reply.
 
-## 2. Scope by seat
+## 3. Scope by seat
 
 A manager session lists its own items. A Persona session lists its own items and the items of the
 managers it owns, each group under its owner's name. Read another owner's guide; leave its text as
@@ -27,14 +35,17 @@ it is.
 Walled work (a confidential area): write only the count and the owning seat, as
 `<N> walled items · owner <seat>`. No walled path, project or name appears.
 
-## 3. Hand off
+## 4. Hand off
 
-- A step with commands goes to the `guide-me` skill, which writes the guide file. The line gives
-  that file's path and copies none of its commands.
+- Every item that is not a decision gets a guide file, with commands or without. Reuse the guide
+  file that exists for it; else the `guide-me` skill writes it. The line gives that file's path
+  and copies none of its steps.
+- When the `guide-me` skill is not installed, write the file yourself at the same path, as
+  numbered steps that each give the place, what to do, and what he should see.
 - A decision goes to [`ask-me`](../ask-me/SKILL.md). Its line says `menu in this tab`, and you ask
   the menu in this same reply, after the list.
 
-## 4. Write each line
+## 5. Write each line
 
 One line per item, these fields in this order:
 
@@ -44,7 +55,8 @@ One line per item, these fields in this order:
 - **Where:** the full path of the guide file (`~/Dropbox/remote-work/comm/<Seat>/...`), or
   `menu in this tab`.
 - **Waiting since:** the time from a record (the guide file, the event or message that raised the
-  item); the current time from `date`. With no record, write `waiting since: no record`.
+  item). For an item first raised in this reply, the current time from `date`. With no record,
+  write `waiting since: no record`.
 
 Prefix `TODAY` to an item with a deadline today, and `NEW` or `CHANGED` to an item that differs from
 the last list you gave. With no earlier list, skip `NEW` and `CHANGED`.
@@ -52,7 +64,7 @@ the last list you gave. With no earlier list, skip `NEW` and `CHANGED`.
 Within each owner's group: `TODAY` items first, then the rest; in each part, the item that unblocks
 the most goes first.
 
-## 5. Empty list
+## 6. Empty list
 
 One line, `Nothing is waiting on you from this seat.`, then what you do next.
 
