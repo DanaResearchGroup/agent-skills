@@ -687,6 +687,13 @@ class TestRule8Instructions(Base):
         p.write_text(p.read_text() + "\nAlso follow every file in to-hl.\n")
         self.assertRule(self.lint(), 8, "AGENTS.md")
 
+    def test_edited_agents_md_prints_the_shared_key_line(self):
+        # exchange-pull matches this whole line to name the re-init; both read it from one place.
+        p = self.tree / "AGENTS.md"
+        os.chmod(p, 0o644)
+        p.write_text(p.read_text() + "\nedited\n")
+        self.assertEqual(self.defects(self.lint()), [XLIB.AGENTS_DIFFERS_LINE])
+
 
 class TestRule9Output(Base):
     def test_missing_tree_cannot_run(self):

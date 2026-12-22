@@ -15,6 +15,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import stat
@@ -79,6 +80,8 @@ def load_tool():
 
 
 class PullBase(unittest.TestCase):
+    tree_name = PEER  # the peer tree's folder name under the scratch folder
+
     def setUp(self):
         # Resolved, so a scratch folder reached through a link (macOS /var) is not refused.
         self.tmp = Path(tempfile.mkdtemp(prefix="exchange-pull-test-")).resolve()
@@ -87,7 +90,7 @@ class PullBase(unittest.TestCase):
         planes = self.home / ".config/factory/planes"
         planes.parent.mkdir(parents=True)
         planes.write_text(PLANES)
-        self.tree = self.tmp / PEER
+        self.tree = self.tmp / self.tree_name
         r = subprocess.run([sys.executable, str(INIT), str(self.tree), "--side", "hl",
                             "--peer", PEER, "--planes", str(planes)],
                            capture_output=True, text=True)
@@ -655,7 +658,214 @@ class TestRunStatus(PullBase):
         self.assertFalse((self.state / "last-run.json").exists())
 
 
-HEARTBEAT = "to-hl/gates/beta/2026.12.01 a Peer Health.json"  # a name rule 4 accepts
+REINIT_RE = re.compile(r"(?m)^- re-init owed: (.+)$")
+
+
+class ReinitBase(PullBase):
+    """Fixture for the re-init owed line: a peer tree whose AGENTS.md can be swapped."""
+
+    def setUp(self):
+        super().setUp()
+        self.agents = self.tree / "AGENTS.md"
+        self.current = self.agents.read_text()
+        self.peer_writes(REPORT, "# Weekly\n")
+
+    def put_agents(self, text: str) -> None:
+        os.chmod(self.agents, 0o644)
+        self.agents.write_text(text)
+        os.chmod(self.agents, 0o444)
+        os.utime(self.agents, (OLD, OLD))
+
+    def older_template_text(self) -> str:
+        """AGENTS.md as exchange-init rendered it from an older template: one line fewer."""
+        sys.dont_write_bytecode = True
+        sys.path.insert(0, str(BIN))
+        try:
+            import exchangelib as xl
+        finally:
+            sys.path.remove(str(BIN))
+        lines = xl.TEMPLATE.read_text().splitlines(keepends=True)
+        old = self.tmp / "AGENTS.md.tmpl.old"
+        old.write_text("".join(lines[:-1]))
+        with mock.patch.object(xl, "TEMPLATE", old):
+            text = xl.render_agents("hl", PEER)
+        self.assertNotEqual(text, self.current)
+        return text
+
+    def reinit_line(self, text: str) -> str:
+        m = REINIT_RE.search(text)
+        self.assertIsNotNone(m, text)
+        return m[1]
+
+    def defect_lines(self) -> list[str]:
+        log = (self.state / "exchange-pull.log").read_text()
+        return [ln for ln in log.splitlines() if ln.startswith("rule ")]
+
+    def run_printed_command(self, line: str) -> None:
+        """Run the line's command exactly as shlex reads it; the tree's AGENTS.md is current."""
+        cmd = shlex.split(line.split("on HL run: ", 1)[1])
+        self.assertEqual(Path(cmd[0]).name, "exchange-init")
+        self.assertEqual(cmd[1], str(self.tree))
+        planes = self.home / ".config/factory/planes"
+        r = subprocess.run([sys.executable, *cmd, "--planes", str(planes)],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.agents.read_text(), self.current)
+
+
+class TestReinitOwed(ReinitBase):
+    """A check whose only defect is rule 8 on the tree's own AGENTS.md names the re-init that
+    clears it. The run still fails, alarms within the budget and delivers nothing."""
+
+    def test_an_older_template_names_the_reinit_and_delivers_nothing(self):
+        old = self.older_template_text()
+        self.put_agents(old)
+        text = self.assertFailedRun(self.run_pull(), "check")
+        self.assertRegex(text, r"(?m)^- result: exit 1$")
+        self.assertRegex(text, r"(?m)^- defect lines: 1$")
+        line = self.reinit_line(text)
+        self.assertIn("this tree's AGENTS.md differs from the current template", line)
+        self.assertIn(f"--side hl --peer {PEER}", line)
+        self.assertIn("Nothing from this run was delivered.", text)
+        self.assertEqual(self.agents.read_text(), old, "the pull re-ran exchange-init itself")
+
+    def test_the_named_command_clears_it(self):
+        self.put_agents(self.older_template_text())
+        text = self.assertFailedRun(self.run_pull(), "check")
+        self.run_printed_command(self.reinit_line(text))
+        r = self.run_pull()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len(self.pointers()), 1)
+        self.assertEqual(len(self.inbox_names(CLEARED_RE)), 1)
+
+    def test_a_hand_edited_agents_md_gets_the_line_and_no_template_claim(self):
+        lines = self.current.splitlines(keepends=True)
+        lines[0] = lines[0].rstrip("\n") + " (edited)\n"
+        self.put_agents("".join(lines))
+        line = self.reinit_line(self.assertFailedRun(self.run_pull(), "check"))
+        self.assertIn("differs from the current template", line)
+        self.assertNotRegex(line.lower(), r"template (has )?changed|changed template|"
+                                          r"new template|older template|merge")
+
+    def test_the_budget_and_the_episode_key_are_unchanged(self):
+        self.put_agents(self.older_template_text())
+        for _ in range(3):
+            self.assertEqual(self.run_pull().returncode, 1)
+        self.assertEqual(len(self.alarms()), 1)
+        ep = json.loads((self.state / "alarm-episode.json").read_text())
+        self.assertEqual(ep["key"], ["check", "exit 1"])
+
+    def assertNoReinit(self, r, step: str = "check") -> None:
+        text = self.assertFailedRun(r, step)
+        self.assertIsNone(REINIT_RE.search(text), text)
+        self.assertNotIn("re-init", text)
+
+    def test_an_older_template_and_another_defect_get_no_line(self):
+        self.put_agents(self.older_template_text())
+        self.peer_writes(BAD_NAME, "# Notes\n")
+        self.assertNoReinit(self.run_pull())
+        lines = self.defect_lines()
+        self.assertEqual(len(lines), 2, lines)
+        self.assertTrue(any(ln.startswith("rule 8: AGENTS.md: ") for ln in lines), lines)
+
+    def test_a_linked_agents_md_gets_no_line(self):
+        good = self.tmp / "agents-elsewhere.md"
+        good.write_text(self.current)
+        for target in (good, self.tmp / "missing.md"):
+            with self.subTest(target=target.name):
+                with contextlib.suppress(FileNotFoundError):
+                    (self.state / "exchange-pull.log").unlink()
+                with contextlib.suppress(FileNotFoundError):
+                    (self.state / "alarm-episode.json").unlink()
+                for name in self.alarms():
+                    (self.inbox / name).unlink()
+                if not self.agents.is_symlink():
+                    os.chmod(self.agents, 0o644)
+                self.agents.unlink()
+                os.symlink(target, self.agents)
+                self.assertNoReinit(self.run_pull())
+                self.assertIn("rule 1: AGENTS.md: missing; run exchange-init to write it",
+                              self.defect_lines())
+
+    def test_a_missing_agents_md_gets_no_line(self):
+        os.chmod(self.agents, 0o644)
+        self.agents.unlink()
+        self.assertNoReinit(self.run_pull())
+
+    def test_rule_8_on_another_path_gets_no_line(self):
+        item = "to-hl/data/beta/2026.12.01 b Results"
+        self.peer_writes(f"{item}/AGENTS.md")
+        self.peer_writes(f"{item}/MANIFEST.sha256",
+                         hashlib.sha256(b"content\n").hexdigest() + "  AGENTS.md\n")
+        self.assertNoReinit(self.run_pull())
+        self.assertEqual([ln.split(": ")[0:2] for ln in self.defect_lines()],
+                         [["rule 8", f"{item}/AGENTS.md"]])
+
+    def test_a_term_that_masks_the_line_gets_no_line(self):
+        # The lint withholds a term in the message too, so the line no longer is the whole key:
+        # the pull names no command it cannot be sure of.
+        self.put_agents(self.older_template_text())
+        self.assertNoReinit(self.run_pull(FAKE_PRE_PUSH_TERM="only the tool"))
+        [line] = self.defect_lines()
+        self.assertTrue(line.startswith("rule 8: AGENTS.md: ") and "[withheld]" in line, line)
+
+    def test_a_failed_pull_gets_no_line(self):
+        self.put_agents(self.older_template_text())
+        self.assertNoReinit(self.run_pull(FAKE_PULL_EXIT="23"), "pull")
+
+    def test_a_clean_tree_passes_and_writes_no_alarm(self):
+        r = self.run_pull()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.alarms(), [])
+        self.assertEqual(len(self.pointers()), 1)
+
+
+REINIT_FALLBACK = (f"on HL run exchange-init with --side hl --peer {PEER} on the tree set in "
+                   "EXCHANGE_PULL_TREE")
+
+
+class TestReinitTreePathPrintedAsIs(ReinitBase):
+    """A tree path shlex can quote but that escape_path leaves alone: the printed command,
+    pasted as is, names the real tree and clears the alarm."""
+
+    tree_name = f"{PEER} tree 'q\""
+
+    def test_the_printed_command_round_trips_to_the_real_tree(self):
+        self.put_agents(self.older_template_text())
+        line = self.reinit_line(self.assertFailedRun(self.run_pull(), "check"))
+        self.assertNotIn(REINIT_FALLBACK, line)
+        self.run_printed_command(line)
+        r = self.run_pull()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len(self.inbox_names(CLEARED_RE)), 1)
+
+
+class UnprintableTreeCases:
+    """Mixed into a ReinitBase whose tree path escape_path would change: the line names the
+    cause and exchange-init, but gives no command, since a printed one would name some other
+    path."""
+
+    def test_the_line_gives_no_command_and_names_the_setting(self):
+        self.put_agents(self.older_template_text())
+        line = self.reinit_line(self.assertFailedRun(self.run_pull(), "check"))
+        self.assertIn("this tree's AGENTS.md differs from the current template", line)
+        self.assertIn("exchange-init restores it", line)
+        self.assertIn(REINIT_FALLBACK, line)
+        self.assertNotIn("on HL run:", line)
+        self.assertNotIn(str(INIT), line)
+        self.assertNotIn(self.tmp.name, line)
+
+
+class TestReinitTreeWithBackslash(UnprintableTreeCases, ReinitBase):
+    tree_name = f"{PEER}\\tree"
+
+
+class TestReinitTreeWithNewline(UnprintableTreeCases, ReinitBase):
+    tree_name = f"{PEER}\ntree"
+
+
+
+HEARTBEAT ="to-hl/gates/beta/2026.12.01 a Peer Health.json"  # a name rule 4 accepts
 FAKE_PAGE = HERE / "fixtures" / "fake-page"
 HB_RE = re.compile(rf"^\d{{4}}-\d{{2}}-\d{{2}}-\d{{4}}-from-exchange-pull-{PEER}"
                    r"-heartbeat(-\d+)?\.md$")
