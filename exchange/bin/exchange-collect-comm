@@ -83,9 +83,22 @@ def seen_in(entry: tuple) -> tuple:
     return ino, size, mtime_ns, ctime_ns
 
 
-def read_chunk(fd: int) -> bytes:
-    """One chunk of a source being copied: the seam the copy tests replace."""
-    return os.read(fd, CHUNK)
+def read_chunk(fd: int, n: int = CHUNK) -> bytes:
+    """At most n bytes of a file being copied or compared: the seam the copy tests replace."""
+    return os.read(fd, n)
+
+
+def read_upto(fd: int, size: int):
+    """The file's bytes in chunks, stopping after size + 1 bytes: one byte past the checked
+    size shows the file is longer than that, without reading (or writing) the rest of it."""
+    left = size + 1
+    while left > 0:
+        want = min(CHUNK, left)
+        chunk = read_chunk(fd, want)[:want]  # a reader that hands out more is cut to the ask
+        if not chunk:
+            return
+        left -= len(chunk)
+        yield chunk
 
 
 # ---------------------------------------------------------------- the wall list
@@ -288,17 +301,21 @@ def open_source(tree_fd: int, rel: str) -> int:
             os.close(fd)
 
 
-def digest_of(fd: int) -> str:
-    h = hashlib.sha256()
-    while chunk := read_chunk(fd):
+def digest_upto(fd: int, size: int) -> tuple[str, int]:
+    """The digest and count of the file's first size + 1 bytes (read_upto): a count above size
+    means the file is longer than the checked size, and the rest is never read."""
+    h, count = hashlib.sha256(), 0
+    for chunk in read_upto(fd, size):
         h.update(chunk)
-    return h.hexdigest()
+        count += len(chunk)
+    return h.hexdigest(), count
 
 
 def same_as_existing(src: int, before: os.stat_result, seen: tuple, seat_fd: int,
                      name: str) -> None:
     """A target of that name exists: returns when it is a regular file with the source's bytes,
-    else Skip. It is never written."""
+    else Skip. It is never written. Each side is read to at most the checked size plus one
+    byte: a longer target holds other bytes, a longer source has changed."""
     try:
         fd = os.open(name, SRC_FLAGS, dir_fd=seat_fd)
     except OSError:
@@ -307,14 +324,14 @@ def same_as_existing(src: int, before: os.stat_result, seen: tuple, seat_fd: int
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise Skip("an entry of that name in the comm folder is not a file; not overwritten")
-        theirs = digest_of(fd)
+        theirs, their_count = digest_upto(fd, before.st_size)
     finally:
         os.close(fd)
     os.lseek(src, 0, os.SEEK_SET)
-    ours = digest_of(src)
-    if not pulllib.steady(before, os.fstat(src), seen):
+    ours, our_count = digest_upto(src, before.st_size)
+    if our_count != before.st_size or not pulllib.steady(before, os.fstat(src), seen):
         raise Skip("it changed while it was read")
-    if ours != theirs:
+    if their_count != before.st_size or ours != theirs:
         raise Skip("a file of that name with other bytes is in the comm folder; not overwritten")
 
 
@@ -333,7 +350,8 @@ def copy_one(tree_fd: int, rel: str, seen: tuple, seat_fd: int, name: str) -> st
     """Copy one source into the seat folder: "copied", or "same" when a target of that name
     already holds its bytes. Skip when the open source is not a regular file, is not the file
     the snapshot `seen` recorded before the lint (another size first, then inode or times),
-    changes during the copy, or when the target name holds anything else."""
+    changes during the copy, or when the target name holds anything else. It reads at most the
+    checked size plus one byte of the source, and never writes more than the checked size."""
     src = open_source(tree_fd, rel)
     try:
         before = os.fstat(src)
@@ -353,8 +371,10 @@ def copy_one(tree_fd: int, rel: str, seen: tuple, seat_fd: int, name: str) -> st
         done = False
         try:
             copied = 0
-            while chunk := read_chunk(src):
+            for chunk in read_upto(src, before.st_size):
                 copied += len(chunk)
+                if copied > before.st_size:  # longer than checked: stop before writing more
+                    raise Skip("it changed while it was copied; the partial copy is removed")
                 view = memoryview(chunk)
                 while view:
                     view = view[os.write(dst, view):]

@@ -1013,8 +1013,8 @@ class TestCopyOne(CollectBase):
         real_read = self.cc.read_chunk
         grown = []
 
-        def read_and_grow(fd):
-            chunk = real_read(fd)
+        def read_and_grow(fd, n=None):
+            chunk = real_read(fd) if n is None else real_read(fd, n)
             if chunk and not grown:  # once: the file grows after its first chunk is read
                 grown.append(True)
                 with open(self.src, "a") as fh:
@@ -1044,6 +1044,73 @@ class TestCopyOne(CollectBase):
         with self.assertRaises(self.cc.Skip):
             self.copy()
         self.assertEqual(self.target().read_text(), "other\n")
+
+    # A source that yields more bytes than its checked size (a writer still appending in the
+    # pulled tree), through the read_chunk seam: no race, and the extra is finite so the code
+    # before the bound still ends.
+
+    def bounded_reads(self, extra=3 << 20):
+        """Replace read_chunk: the source yields its real bytes, then `extra` more. Returns the
+        bytes handed out per inode and the target's size seen at each read."""
+        real_read, src_ino = self.cc.read_chunk, os.lstat(self.src).st_ino
+        log = {"read": {}, "target_sizes": [], "extra": extra}
+
+        def fake(fd, n=None):
+            want = self.cc.CHUNK if n is None else n
+            t = self.target()
+            log["target_sizes"].append(t.stat().st_size if t.exists() else 0)
+            ino = os.fstat(fd).st_ino
+            chunk = os.read(fd, want)
+            if ino == src_ino and not chunk and log["extra"]:
+                chunk = b"x" * min(want, log["extra"])
+                log["extra"] -= len(chunk)
+            log["read"][ino] = log["read"].get(ino, 0) + len(chunk)
+            return chunk
+
+        self.cc.read_chunk = fake
+        self.addCleanup(setattr, self.cc, "read_chunk", real_read)
+        return log
+
+    def test_growing_source_writes_no_more_than_its_checked_size(self):
+        log = self.bounded_reads()
+        with self.assertRaises(self.cc.Skip) as cm:
+            self.copy()
+        self.assertIn("changed while it was copied", str(cm.exception))
+        self.assertLessEqual(max(log["target_sizes"]), self.seen[1])
+        self.assertLessEqual(log["read"][os.lstat(self.src).st_ino], self.seen[1] + 1)
+        self.assertFalse(self.target().exists())
+        self.assertEqual(self.src.read_text(), GOOD_TEXT)
+
+    def test_growing_source_is_skipped_with_exit_1(self):
+        log = self.bounded_reads()
+        out = io.StringIO()
+        env = self.env()
+        with mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stdout(out):
+            code = self.cc.main([str(self.tree), "--planes", str(self.planes),
+                                 "--terms", str(self.terms)])
+        self.assertEqual(code, 1, out.getvalue())
+        self.assertIn(f"skipped: {GOOD}: it changed while it was copied", out.getvalue())
+        self.assertLessEqual(max(log["target_sizes"]), self.seen[1])
+        self.assertFalse(self.target().exists())
+
+    def test_existing_longer_target_is_not_read_past_the_bound(self):
+        self.target().write_bytes(GOOD_TEXT.encode() + b"y" * (3 << 20))
+        log = self.bounded_reads(extra=0)
+        with self.assertRaises(self.cc.Skip) as cm:
+            self.copy()
+        self.assertIn("other bytes", str(cm.exception))
+        self.assertLessEqual(log["read"].get(os.lstat(self.target()).st_ino, 0),
+                             self.seen[1] + 1)
+        self.assertEqual(os.lstat(self.target()).st_size, self.seen[1] + (3 << 20))
+
+    def test_growing_source_against_a_same_bytes_target_is_changed(self):
+        self.target().write_text(GOOD_TEXT)
+        log = self.bounded_reads()
+        with self.assertRaises(self.cc.Skip) as cm:
+            self.copy()
+        self.assertIn("changed", str(cm.exception))
+        self.assertLessEqual(log["read"][os.lstat(self.src).st_ino], self.seen[1] + 1)
+        self.assertEqual(self.target().read_text(), GOOD_TEXT)
 
 
 if __name__ == "__main__":
