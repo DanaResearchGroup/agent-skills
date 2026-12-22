@@ -117,18 +117,22 @@ contract with another tool:
 <the reload line, exactly as reload-pending holds it>
 ```
 
-It is valid for 3600 s from line 1, or from the file's mtime when line 1 is not a whole number or
-lies in the future. The watcher judges it only under the cycle lock (`reload_owed_status` in
+It is valid for 3600 s from the smallest of line 1 (when it is a whole number of at most 12
+digits), the file's mtime and its ctime. When that time lies in the future, the marker is not valid
+and counts as expired. So no stamp in the future keeps it alive, and a marker past its limit does
+not come back. The watcher judges it only under the cycle lock (`reload_owed_status` in
 `request-lib.sh`); the sweep only reads it.
 
-- `<sid>.compacted` holds a time after line 1, inside the window: the watcher writes
+- `<sid>.compacted` holds a time after line 1 (after the smallest time, when line 1 is not a number
+  or is later than the ctime), inside the window: the watcher writes
   `reload-pending` (with the owed marker's mtime), then removes `reload-owed`, so there is never a
   moment with neither, and serves the reload with every check the pending path has. If both are
   present, a watcher died between the two steps: the owed marker is dropped and the pending one
   served once.
 - No compaction yet: the seat gets no `/handoff` and no `/compact`, from the watcher or the sweep.
-- Past its limit with no compaction: it is removed, logged and counted as an abort. That run sends
-  nothing more; the requests go through the sweep's gates next time, the abort limit among them.
+- Past its limit with no compaction, or not valid: it is removed, logged and counted as an abort.
+  That run sends nothing more; the requests go through the sweep's gates next time, the abort limit
+  among them.
 - Retired like `reload-pending`: by a newer handoff request or handoff, or a pane that another
   session now owns. The dead-session reaper archives it with the other markers.
 
