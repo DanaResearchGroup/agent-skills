@@ -414,6 +414,17 @@ class TestRule4Names(Base):
         self.write("to-hl/data/alpha/2026.11.25 a Loose.json")
         self.assertRule(self.lint(), 4, "to-hl/data/alpha/2026.11.25 a Loose.json")
 
+    def test_file_name_ending_in_a_newline(self):
+        # I-1187: `$` also matches before a final newline; the name rule ends at `\Z`.
+        self.write("to-hl/gates/alpha/2026.11.25 a Merge Question.md\n")
+        self.assertRule(self.lint(), 4, "to-hl/gates/alpha/2026.11.25 a Merge Question.md\\n")
+
+    def test_data_item_name_ending_in_a_newline(self):
+        item = self.tree / "to-hl/data/alpha/2026.11.25 a Input Set\n"
+        self.write("to-hl/data/alpha/2026.11.25 a Input Set\n/out.json", "{}\n")
+        manifest(item)
+        self.assertRule(self.lint(), 4, "to-hl/data/alpha/2026.11.25 a Input Set\\n")
+
 
 class TestRule5Manifest(Base):
     def setUp(self):

@@ -50,9 +50,9 @@ WITHHELD = "[withheld]"  # what a listed term or a secret value prints as
 _DATE = r"(?P<y>\d{4})\.(?P<m>\d{2})\.(?P<d>\d{2})"
 _WORD = r"[A-Za-z0-9][A-Za-z0-9&'()+,_-]*"
 _TITLE = rf"(?P<title>{_WORD}(?: {_WORD})*)"
-FILE_NAME_RE = re.compile(rf"^{_DATE} [a-z] {_TITLE}\.[A-Za-z0-9]+$")
-ITEM_NAME_RE = re.compile(rf"^{_DATE} [a-z] {_TITLE}$")
-# `\Z`, not `$`: a name that ends in a newline is not a comm name.
+# `\Z`, not `$`: `$` also matches before a final newline, so a name that ends in one would pass.
+FILE_NAME_RE = re.compile(rf"^{_DATE} [a-z] {_TITLE}\.[A-Za-z0-9]+\Z")
+ITEM_NAME_RE = re.compile(rf"^{_DATE} [a-z] {_TITLE}\Z")
 COMM_NAME_RE = re.compile(rf"^{_DATE} [a-z] {_TITLE}\.md\Z")
 MINOR_WORDS = frozenset(
     "a an the and but or nor for of in on at to by vs with from per via as".split())
