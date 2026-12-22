@@ -269,10 +269,12 @@ _BG_ROW = (
     r"(?:" + _PR_SEG + r" · )?"
     r"(?:" + _BG_LABEL + r"|" + _ULTRAPLAN + r"(?: · ↓ to view)?)"
     r" · ↓ to (?:manage|resume subagent)")
+_PLAIN_ROW = r"(?:[⏵⏸]{1,2} )?(?:auto mode|accept edits|plan mode|bypass permissions) on" + _PLAIN_TAIL
+MODE_ROW = re.compile(_PLAIN_ROW + r"|" + _BG_ROW)
 CLAUDE_STATUS = tuple(re.compile(p) for p in (
     _STATUS_LINE,
     _CONTEXT_BAR,
-    r"(?:[⏵⏸]{1,2} )?(?:auto mode|accept edits|plan mode|bypass permissions) on" + _PLAIN_TAIL,
+    _PLAIN_ROW,
     _BG_ROW,
     r"\? for shortcuts",
     r"✔ Update installed · Restart to apply",
@@ -322,10 +324,22 @@ WEEKDAYS = {"mon": 0, "tues": 1, "wednes": 2, "thurs": 3, "fri": 4, "satur": 5, 
 
 
 # The multiplexer's unwrapped read glues a full-width row to the row after it:
-# a rule runs straight into the prompt ("────❯ "), and a padded row into the
-# next one's text. Split those back apart before reading the structure.
+# a rule runs straight into the prompt ("────❯ ") or into the indented status or
+# mode row under the box ("────   <status row>"), and a padded row into the next
+# one's text. Split those back apart before reading the structure.
+# INDENT_RULE reads only the head of a raw row, from column 0: the box's rules
+# start there and a draft's rows are indented, so a rule inside a draft does not
+# become the box's lower edge (I-1208).
 GLUE_SPACES = re.compile(r"(\s{24,})")
 LEAD_RULE = re.compile(r"^(\s*─{20,})(?=[^─\s])")
+# A rule, plain spaces (they stay with the row after it), then that row. Not a
+# titled rule, which ends in "─".
+INDENT_RULE = re.compile(r"^(─{20,})(?= +[^─\s])(?!.*─\s*$)")
+# A titled upper rule run into the prompt row ("──── my-seat ─❯ "), split at the
+# first prompt glyph, so that a glyph in a draft after it stays in the draft.
+TITLE_PROMPT = re.compile(r"^(\s*─{20,} .*?─)(?=❯(?:\s|$))")
+# A row of the conversation: its bullet at column 0, or a tool result's mark.
+TALK = re.compile(r"[●·✢✳✶✻✽]\s|\s*⎿")
 TAIL_RULE = re.compile(r"(?<=[^─\s])(─{20,}\s*)$")
 # Whitespace other than a plain space (a tab, U+3000, a no-break space): the
 # harness draws none inside its composer box, so it is typed (I-1023 r5).
@@ -346,8 +360,10 @@ def segments(text):
         body = raw.rstrip()
         pieces = GLUE_SPACES.split(body)
         seps = pieces[1::2] + [raw[len(body):]]
-        for part in (p + s for p, s in zip(pieces[0::2], seps)):
+        for i, part in enumerate(p + s for p, s in zip(pieces[0::2], seps)):
             m = LEAD_RULE.match(part)
+            if not m and i == 0:
+                m = TITLE_PROMPT.match(part) or INDENT_RULE.match(part)
             if m:
                 out += [m.group(1), part[m.end():]]
                 continue
@@ -397,17 +413,35 @@ def typed_length(rows_, glyph):
     return len(text[len(glyph):].strip() if text.startswith(glyph) else text)
 
 
+def outer_edge(lines, hi, top):
+    """The upper rule of the live box, given the rule `hi` just over a prompt
+    row. A draft may hold a rule row and a "❯" row of its own, which read as an
+    empty box inside the real one (I-1208), so a rule with a prompt row under it
+    higher up, down to index `top`, wins. The search ends at the conversation
+    and at the lower rule of an older box (a status row stands under it)."""
+    for k in range(hi - 1, top, -1):
+        if TALK.match(lines[k]):
+            break
+        if TITLED_RULE.match(lines[k]):
+            if lines[k][0] == "─" and claude_status_row(lines[k + 1]):
+                break
+            if PROMPT.match(lines[k + 1]) and not OPTION.match(lines[k + 1]):
+                hi = k
+    return hi
+
+
 def composer_box(lines):
     """(upper rule, lower rule) indexes of the live composer box, or None."""
     n = len(lines)
     for lo in range(n - 1, max(-1, n - 2 - MAX_STATUS), -1):
-        if not RULE.match(lines[lo]):
+        # The lower rule starts at column 0; an indented one is a draft's.
+        if not RULE.match(lines[lo]) or lines[lo][0] != "─":
             continue
         for hi in range(lo - 1, max(-1, lo - 2 - MAX_COMPOSER), -1):
             if TITLED_RULE.match(lines[hi]):
                 first = lines[hi + 1] if hi + 1 < lo else ""
                 if PROMPT.match(first) and not OPTION.match(first):
-                    return hi, lo
+                    return outer_edge(lines, hi, max(-1, lo - 2 - MAX_COMPOSER)), lo
                 return None
         return None
     return None
@@ -439,9 +473,18 @@ def codex_composer(lines):
 
 
 def claude_status_row(row):
-    """True when `row`, a row under Claude's composer box, is one of its status rows."""
+    """True when `row`, a row under Claude's composer box, is one of its status rows,
+    or one of them glued to the mode row after it: a status or notice row, the
+    mode row's indent (two plain spaces or more), then the mode row, each whole
+    (I-1208)."""
     s = row.strip()
-    return not PROMPT.match(s) and any(r.fullmatch(s) for r in CLAUDE_STATUS)
+    if PROMPT.match(s):
+        return False
+    if any(r.fullmatch(s) for r in CLAUDE_STATUS):
+        return True
+    return any(MODE_ROW.fullmatch(s, m.end()) and not MODE_ROW.fullmatch(s, 0, m.start())
+               and any(r.fullmatch(s, 0, m.start()) for r in CLAUDE_STATUS)
+               for m in re.finditer(r" {2,}", s))
 
 
 # What each refusal class saw, in words, for every line that reports one (the
