@@ -38,10 +38,15 @@ Walled work (a confidential area): write only the count and the owning seat, as
 ## 4. Hand off
 
 - Every item that is not a decision gets a guide file, with commands or without. Reuse the guide
-  file that exists for it; else the `guide-me` skill writes it. The line gives that file's path
-  and copies none of its steps.
-- When the `guide-me` skill is not installed, write the file yourself at the same path, as
-  numbered steps that each give the place, what to do, and what he should see.
+  file that exists for it. The line gives that file's path and copies none of its steps.
+- A new guide goes in the folder that `factory-machine artifact-dir PLANE comm SEAT` prints. Name
+  and deliver it as the `factory-machine` section
+  [Markdown for the owner: the comm folder](../factory-machine/SKILL.md#markdown-for-the-owner-the-comm-folder)
+  says. The `guide-me` skill writes it there. When `guide-me` is not installed, write it yourself,
+  as numbered steps that each give the place, what to do, and what he should see.
+- When the command refuses because `machine.env` is missing, use the folder that section names
+  for the hub. On any other refusal (for example, a plane whose files never leave the hub), write
+  no file anywhere else; the line's **Where** is `guide not placed: <the refusal line>`.
 - A decision goes to [`ask-me`](../ask-me/SKILL.md). Its line says `menu in this tab`, and you ask
   the menu in this same reply, after the list.
 
@@ -52,7 +57,7 @@ One line per item, these fields in this order:
 `<owner seat> · <what he does> · <where> · remote|PHYSICAL · blocks <what> · waiting since <time>`
 
 - **Owner seat:** one seat per step.
-- **Where:** the full path of the guide file (`~/Dropbox/remote-work/comm/<Seat>/...`), or
+- **Where:** the full path of the guide file in the folder from §4, `guide not placed: ...`, or
   `menu in this tab`.
 - **Waiting since:** the time from a record (the guide file, the event or message that raised the
   item). For an item first raised in this reply, the current time from `date`. With no record,
