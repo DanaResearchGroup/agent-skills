@@ -430,8 +430,8 @@ seen = []
 for p in sorted(pathlib.Path(sys.argv[2]).glob("*.txt")):
     if p.name == "post-compact-visible-idle-arbitrary-row.txt":
         continue
-    lines = m.rows(p.read_text())
-    box = m.composer_box(lines)
+    lines, cols = m.raw_rows(p.read_text())[:2]
+    box = m.composer_box(lines, cols)
     for r in (lines[box[1] + 1:] if box else []):
         if r.strip() not in seen:
             seen.append(r.strip())

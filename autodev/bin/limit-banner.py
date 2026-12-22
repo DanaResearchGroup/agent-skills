@@ -83,6 +83,7 @@ import re
 import shlex
 import sys
 import time
+import unicodedata
 
 MAX_STATUS = 6        # non-empty status rows allowed under the composer box
 MAX_COMPOSER = 12     # prompt rows allowed inside the composer box
@@ -327,9 +328,8 @@ WEEKDAYS = {"mon": 0, "tues": 1, "wednes": 2, "thurs": 3, "fri": 4, "satur": 5, 
 # a rule runs straight into the prompt ("────❯ ") or into the indented status or
 # mode row under the box ("────   <status row>"), and a padded row into the next
 # one's text. Split those back apart before reading the structure.
-# INDENT_RULE reads only the head of a raw row, from column 0: the box's rules
-# start there and a draft's rows are indented, so a rule inside a draft does not
-# become the box's lower edge (I-1208).
+# INDENT_RULE reads only the head of a raw row, from column 0, where the box's
+# rules start (composer_box, I-1208).
 GLUE_SPACES = re.compile(r"(\s{24,})")
 LEAD_RULE = re.compile(r"^(\s*─{20,})(?=[^─\s])")
 # A rule, plain spaces (they stay with the row after it), then that row. Not a
@@ -338,8 +338,12 @@ INDENT_RULE = re.compile(r"^(─{20,})(?= +[^─\s])(?!.*─\s*$)")
 # A titled upper rule run into the prompt row ("──── my-seat ─❯ "), split at the
 # first prompt glyph, so that a glyph in a draft after it stays in the draft.
 TITLE_PROMPT = re.compile(r"^(\s*─{20,} .*?─)(?=❯(?:\s|$))")
-# A row of the conversation: its bullet at column 0, or a tool result's mark.
-TALK = re.compile(r"[●·✢✳✶✻✽]\s|\s*⎿")
+# A row of the conversation: its bullet at column 0. A tool result's mark is no
+# sign of one: it is indented, as a draft's rows are (I-1208).
+TALK = re.compile(r"[●·✢✳✶✻✽]\s")
+# An earlier slash command, and the first row of its result right under it.
+COMMAND = re.compile(r"❯\s/\S")
+RESULT = re.compile(r"\s*⎿")
 TAIL_RULE = re.compile(r"(?<=[^─\s])(─{20,}\s*)$")
 # Whitespace other than a plain space (a tab, U+3000, a no-break space): the
 # harness draws none inside its composer box, so it is typed (I-1023 r5).
@@ -352,38 +356,46 @@ ODD_SPACE = re.compile(r"[^\S ]")
 PROMPT_SEP = re.compile(r"^( *❯)\u00a0")
 
 
+def columns(text):
+    """The number of terminal columns `text` takes."""
+    return sum(0 if unicodedata.category(c) in ("Mn", "Me", "Cf")
+               else 2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text)
+
+
 def segments(text):
-    """Every row as rows() splits it, raw: the whitespace rows() trims is kept
-    (each glue run stays on the row before it) and blank rows are kept too."""
+    """(piece, column it starts at in its raw row) for every row split into the
+    screen's rows, raw: trailing whitespace is kept (each glue run stays on the row
+    before it) and blank rows are kept too."""
     out = []
     for raw in text.splitlines():
         body = raw.rstrip()
         pieces = GLUE_SPACES.split(body)
         seps = pieces[1::2] + [raw[len(body):]]
+        col = 0
         for i, part in enumerate(p + s for p, s in zip(pieces[0::2], seps)):
             m = LEAD_RULE.match(part)
             if not m and i == 0:
                 m = TITLE_PROMPT.match(part) or INDENT_RULE.match(part)
             if m:
-                out += [m.group(1), part[m.end():]]
-                continue
-            m = TAIL_RULE.search(part)
-            if m:
-                out += [part[:m.start()], m.group(1)]
-                continue
-            out.append(part)
+                cut = m.end()
+            else:
+                m = TAIL_RULE.search(part)
+                cut = m.start() if m else 0
+            if cut:
+                out.append((part[:cut], col))
+                col += columns(part[:cut])
+            out.append((part[cut:], col))
+            col += columns(part[cut:])
     return out
 
 
-def rows(text):
-    return [r.rstrip() for r in segments(text) if r.strip()]
-
-
 def raw_rows(text):
-    """(rows(text), raw segments, index of each row in the segments)."""
+    """(rows, their columns, raw segments, index of each row in the segments).
+    The rows are the segments that are not blank, without trailing whitespace."""
     segs = segments(text)
-    idx = [i for i, r in enumerate(segs) if r.strip()]
-    return [segs[i].rstrip() for i in idx], segs, idx
+    idx = [i for i, (r, _) in enumerate(segs) if r.strip()]
+    return ([segs[i][0].rstrip() for i in idx], [segs[i][1] for i in idx],
+            [r for r, _ in segs], idx)
 
 
 def box_space_draft(raw, expect, exact):
@@ -413,37 +425,43 @@ def typed_length(rows_, glyph):
     return len(text[len(glyph):].strip() if text.startswith(glyph) else text)
 
 
-def outer_edge(lines, hi, top):
-    """The upper rule of the live box, given the rule `hi` just over a prompt
-    row. A draft may hold a rule row and a "❯" row of its own, which read as an
-    empty box inside the real one (I-1208), so a rule with a prompt row under it
-    higher up, down to index `top`, wins. The search ends at the conversation
-    and at the lower rule of an older box (a status row stands under it)."""
-    for k in range(hi - 1, top, -1):
-        if TALK.match(lines[k]):
-            break
-        if TITLED_RULE.match(lines[k]):
-            if lines[k][0] == "─" and claude_status_row(lines[k + 1]):
-                break
-            if PROMPT.match(lines[k + 1]) and not OPTION.match(lines[k + 1]):
-                hi = k
-    return hi
+def composer_box(lines, cols):
+    """(upper rule, lower rule) indexes of the live composer box, or None. `cols`
+    holds the column each row starts at in its raw row (raw_rows).
 
+    An edge is a rule at column 0 of the pane. The harness indents every row of a
+    draft, so an indented rule is a draft's or the conversation's, never an edge
+    (I-1208). A row glued to the one before it starts at column 0 when a whole
+    number of pane widths stands before it; the lower rule is one pane wide.
 
-def composer_box(lines):
-    """(upper rule, lower rule) indexes of the live composer box, or None."""
+    Should a draft hold a rule at column 0 with a prompt row under it, that pair
+    reads as an empty box inside the real one. So of the edges in range with a
+    prompt row under them the farthest wins, and the draft refuses. The search
+    ends at the conversation: a bullet, an earlier command with its result, or an
+    older box, whose lower rule has a status row under it."""
     n = len(lines)
     for lo in range(n - 1, max(-1, n - 2 - MAX_STATUS), -1):
-        # The lower rule starts at column 0; an indented one is a draft's.
-        if not RULE.match(lines[lo]) or lines[lo][0] != "─":
+        width = len(lines[lo])
+        if lines[lo][0] != "─" or not RULE.match(lines[lo]) or cols[lo] % width:
             continue
-        for hi in range(lo - 1, max(-1, lo - 2 - MAX_COMPOSER), -1):
-            if TITLED_RULE.match(lines[hi]):
-                first = lines[hi + 1] if hi + 1 < lo else ""
-                if PROMPT.match(first) and not OPTION.match(first):
-                    return outer_edge(lines, hi, max(-1, lo - 2 - MAX_COMPOSER)), lo
+        hi = None
+        for k in range(lo - 1, max(-1, lo - 2 - MAX_COMPOSER), -1):
+            if cols[k] % width:
+                continue
+            if hi is not None and TALK.match(lines[k]):
+                break
+            if lines[k][0] != "─" or not TITLED_RULE.match(lines[k]):
+                continue
+            first = lines[k + 1]
+            if PROMPT.match(first) and not OPTION.match(first):
+                if hi is not None and COMMAND.match(first) and RESULT.match(lines[k + 2]):
+                    break
+                hi = k
+            elif hi is None:
                 return None
-        return None
+            elif claude_status_row(first):
+                break
+        return None if hi is None else (hi, lo)
     return None
 
 
@@ -504,7 +522,7 @@ def squeeze(text):
     return re.sub(r"\s+", "", text)
 
 
-def composer(lines, harness, expect=None, segs=None, idx=None, exact=False):
+def composer(lines, cols, harness, expect=None, segs=None, idx=None, exact=False):
     """(region, None): the composer region rows when the composer is empty (or
     holds exactly `expect`). Else (None, (class, length)), naming what was read
     as text, for the log, which never gets the text itself:
@@ -515,7 +533,7 @@ def composer(lines, harness, expect=None, segs=None, idx=None, exact=False):
     with the length of that row, or of the text (0 for no-box). `segs` and
     `idx` (raw_rows) add the whitespace-only draft checks."""
     if harness in ("claude", "any"):
-        box = composer_box(lines)
+        box = composer_box(lines, cols)
         if box:
             bad = next((r for r in lines[box[1] + 1:] if not claude_status_row(r)), None)
             if bad is not None:
@@ -558,9 +576,9 @@ def composer(lines, harness, expect=None, segs=None, idx=None, exact=False):
     return lines[found[0]:], None
 
 
-def live_banner(lines, extra=()):
+def live_banner(lines, cols, extra=()):
     """(banner match, trailer rows) when the newest content is a banner, else (None, reason)."""
-    box = composer_box(lines)
+    box = composer_box(lines, cols)
     if box is None:
         return None, "no-composer"
     trailer = []
@@ -686,14 +704,13 @@ def main(argv=None):
     a = ap.parse_args(argv)
     now = a.now if a.now is not None else time.time()
     text = sys.stdin.read()
-    lines = rows(text)
+    lines, cols, segs, idx = raw_rows(text)
 
     if a.describe:
         print(describe(lines))
         return 0
     if a.composer_clear:
-        lines, segs, idx = raw_rows(text)
-        region, why = composer(lines, a.harness, a.expect, segs, idx, a.exact_spaces)
+        region, why = composer(lines, cols, a.harness, a.expect, segs, idx, a.exact_spaces)
         if region is None:
             print("composer-clear: refused class=%s len=%d: %s"
                   % (why + (CLASS_WORDS[why[0]] % why[1],)), file=sys.stderr)
@@ -705,7 +722,7 @@ def main(argv=None):
             print("\n".join(r.rstrip() for r in segs[start:]).rstrip("\n"))
         return 0
 
-    m, rest = live_banner(lines)
+    m, rest = live_banner(lines, cols)
     if m is None:
         reason = rest if any(ANY_BANNER.search(s) for s in lines) else "no-banner"
         print("none reason=%s" % reason)

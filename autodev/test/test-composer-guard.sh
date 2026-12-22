@@ -962,6 +962,63 @@ assert_eq "no lower rule at all" "$(gv "$RL" "$PR" "$SL" "$MR")" no-box
 assert_eq "text, spaces, then the upper rule on one row" "$(gv "text  $RL" "$PR" "$RL" "$SL" "$MR")" no-box
 assert_eq "the prompt, a space, then the lower rule on one row" "$(gv "$RL" "❯ $RL" "$SL" "$MR")" no-box
 
+echo "== G20: an edge of the box is a rule at column 0 (I-1208) =="
+# The harness (2.1.332, drawn on a private terminal 24, 80 and 200 columns wide)
+# puts every row of a draft at column 2 or more: a typed or pasted newline, a
+# wrapped line, a tab, wide characters. It wraps a line 2 columns before the
+# pane's edge, so no row of a draft fills the pane and glues to the next.
+xr() { local i; for i in $(seq "$1"); do printf '  x%s\n' "$i"; done; }   # $1 draft rows
+mapfile -t X11 < <(xr 11); mapfile -t X12 < <(xr 12); mapfile -t X13 < <(xr 13); mapfile -t X30 < <(xr 30)
+# The six forms of a draft with a rule and a lone "❯" of its own.
+assert_eq "draft: a result mark, a rule, a glyph" \
+  "$(gv "$RL" "${PR}hello" "  ⎿  out" "  $DR" "  ❯" "$RL" "$SL" "$MR")" box-text
+assert_eq "the same, the rows under the box glued" \
+  "$(gv "$RL" "${PR}hello" "  ⎿" "  $DR" "  ❯" "$RL$SN  $MR")" box-text
+assert_eq "draft: a pasted bullet and result, a rule, a glyph" \
+  "$(gv "$RL" "${PR}look:" "  ● Bash(ls)" "    ⎿  a" "  $DR" "  ❯" "$RL" "$SL" "$MR")" box-text
+assert_eq "draft: 11 rows, a rule, a glyph" \
+  "$(gv "$RL" "${PR}a" "${X11[@]}" "  $DR" "  ❯" "$RL" "$SL" "$MR")" no-box
+assert_eq "draft: 13 rows, a rule, a glyph" \
+  "$(gv "$RL" "${PR}a" "${X13[@]}" "  $DR" "  ❯" "$RL" "$SL" "$MR")" no-box
+assert_eq "draft: a rule at column 0, a status row's copy, an indented rule, a glyph" \
+  "$(gv "$RL" "${PR}hello" "$RL" "$SL" "  $DR" "  ❯" "$RL" "$SL" "$MR")" no-box
+# More forms of a draft.
+for n in 12 13 30; do
+  declare -n X="X$n"
+  assert_eq "draft: $n rows, no rule" "$(gv "$RL" "${PR}a" "${X[@]}" "$RL" "$SL" "$MR")" no-box
+done
+assert_eq "draft: 12 rows, a titled indented rule, a glyph" \
+  "$(gv "$RL" "${PR}a" "${X12[@]}" "  $DR my-seat ─" "  ❯" "$RL$SL" "$MR")" no-box
+assert_eq "draft: 12 rows, an indented rule and a glyph on one row" \
+  "$(gv "$RL" "${PR}a" "${X12[@]}" "  $DR❯" "$RL$SL" "$MR")" no-box
+assert_eq "draft: 12 rows, a titled indented rule and a glyph on one row" \
+  "$(gv "$RL" "${PR}a" "${X12[@]}" "  $DR my-seat ─❯" "$RL$SL" "$MR")" no-box
+assert_eq "draft: 12 rows, text, a pad and a rule on one row, a glyph" \
+  "$(gv "$RL" "${PR}a" "${X12[@]}" "${PADDED% x ─❯}" "  ❯" "$RL$SL" "$MR")" no-box
+assert_eq "a long draft scrolled in its box, a rule, a glyph" \
+  "$(gv "─── ↑ 32 more $DR" "  q1" "  $DR" "  ❯" "$RL" "$SL" "$MR")" no-box
+assert_eq "shell mode: a rule, a glyph" "$(gv "$RL" "! echo hi" "  $DR" "  ❯" "$RL" "$SL" "$MR")" no-box
+assert_eq "an indented rule is no upper edge" "$(gv "  $RL" "$PR" "$RL" "$SL" "$MR")" no-box
+assert_eq "a padded prompt row, a rule that is not at column 0" \
+  "$(gv "$RL" "$PR$(printf '%*s' 30 '')$DR" "$SL" "$MR")" no-box
+# A draft's own rule at column 0, which the harness does not draw: refused.
+assert_eq "draft: a rule at column 0, a glyph" \
+  "$(gv "$RL" "${PR}draft" "$RL" "❯" "$RL" "$SL" "$MR")" box-text
+assert_eq "the same under a result mark" \
+  "$(gv "$RL" "${PR}draft" "  ⎿  out" "$RL" "❯" "$RL" "$SL" "$MR")" box-text
+# Empty boxes: a row of the conversation, or the padded prompt row, that fills
+# the pane and is glued to the rule after it; a box quoted in a reply.
+FULL="  $(printf 'w%.0s' $(seq 218))"
+assert_eq "a full row glued to the upper rule" "$(gv "$FULL$RL" "$PR" "$RL$SL" "$MR")" clear
+assert_eq "a full row of wide characters glued to the upper rule" \
+  "$(gv "  $(printf '漢%.0s' $(seq 109))$RL" "$PR" "$RL$SL" "$MR")" clear
+assert_eq "the padded prompt row glued to the lower rule (a read that keeps padding)" \
+  "$(gs "$RL" "$PR$(printf '%*s' 218 '')$RL" "$SL" "$MR" | lb)" 0
+assert_eq "a box quoted in a reply, then the empty box" \
+  "$(gv "  $DR" "  ❯ quoted" "  $DR" "$RL" "$PR" "$RL$SL" "$MR")" clear
+assert_eq "an earlier command and its result, no rule above" \
+  "$(gv "❯ /demo" "  ⎿  Result." "$RL" "$PR" "$RL$SL" "$MR")" clear
+
 echo "== G15: a refusal says what it saw in words, with its length, never the text =="
 MK=zebracorn   # a marker word placed in the text; it must reach no output
 row="auto mode on $MK draft"
@@ -1184,21 +1241,35 @@ v6 "$NO_INDENT" no-box "$RL" "$PR" "$RL$MR"
 v6 's/TITLE_PROMPT.match(part) or //' no-box "$TL$PR" "$RL" "$SL" "$MR"
 v6 's/ \.\*?─)(?=❯/ .*─)(?=❯/' clear "$TL${PR}draft ─❯ " "$RL$SL" "$MR"
 v6 's/(?!\.\*─\\s\*\$)//' no-box "$TL" "$PR" "$RL" "$SL" "$MR"
-v6 's/if not m and i == 0:/if not m:/' box-text "$RL" "$PR" "${PADDED% x ─❯}$SL" "$SL" "$MR"
-v6 's/return outer_edge(.*), lo$/return hi, lo/' clear "$RL" "${PR}draft" "  $DR❯" "$RL$SL" "$MR"
-v6 's/        if TALK.match(lines\[k\]):/        if False:/' box-text \
+v6 's/if not m and i == 0:/if not m:/' box-text \
+  "$RL" "$PR" "  x$(printf '%*s' 37 '')$DR$SL" "$SL" "$MR"
+v6 's/^                hi = k$/                return k, lo/' clear \
+  "$RL" "${PR}draft" "$RL" "❯" "$RL" "$SL" "$MR"
+v6 's/if hi is not None and TALK.match(lines\[k\]):/if False:/' box-text \
   "$RL" "❯ earlier" "● Reply." "$RL" "$PR" "$RL$SL" "$MR"
-v6 's/if lines\[k\]\[0\] == "─" and claude_status_row(.*/if False:/' box-text \
+v6 's/^TALK = .*/TALK = re.compile(r"[●·✢✳✶✻✽]\\s|\\s*⎿")/' clear \
+  "$RL" "${PR}draft" "  ⎿  out" "$RL" "❯" "$RL" "$SL" "$MR"
+v6 's/if hi is not None and COMMAND.*/if False:/' box-text \
+  "$RL" "❯ /demo" "  ⎿  Result." "$RL" "$PR" "$RL$SL" "$MR"
+v6 's/if hi is not None and COMMAND.match(first) and /if hi is not None and /' clear \
+  "$RL" "${PR}draft" "  ⎿  out" "$RL" "❯" "$RL" "$SL" "$MR"
+v6 's/elif claude_status_row(first):/elif False:/' box-text \
   "$RL" "${PR}old" "$RL$SL" "$MR" "$RL" "$PR" "$RL$SL" "$MR"
-v6 's/if lines\[k\]\[0\] == "─" and /if /' clear \
-  "$RL" "${PR}draft" "  $DR" "$SL" "  $DR❯" "$RL$SL" "$MR"
+v6 's/if lines\[k\]\[0\] != "─" or not TITLED/if not TITLED/' clear \
+  "$RL" "${PR}a" "${X11[@]}" "  $DR" "  ❯" "$RL" "$SL" "$MR"
+v6 's/if cols\[k\] % width:/if False:/' clear \
+  "$RL" "${PR}a" "${X12[@]}" "${PADDED% x ─❯}" "  ❯" "$RL$SL" "$MR"
+v6 's/if cols\[k\] % width:/if cols[k]:/' no-box "$FULL$RL" "$PR" "$RL$SL" "$MR"
+v6 's/2 if unicodedata.east_asian_width(c) in "WF" else 1/1/' no-box \
+  "  $(printf '漢%.0s' $(seq 109))$RL" "$PR" "$RL$SL" "$MR"
+v6 's/ or cols\[lo\] % width//' box-space "$RL" "$PR$(printf '%*s' 30 '')$DR" "$SL" "$MR"
 v6 's/MODE_ROW.fullmatch(s, m.end()) and/False and/' status-row "$RL" "$PR" "$RL" "$SN  $MR"
 v6 's/MODE_ROW.fullmatch(s, m.end()) and/True and/' clear "$RL" "$PR" "$RL" "$SL" "  $GOALM  word"
 v6 's/ and not MODE_ROW.fullmatch(s, 0, m.start())$//' clear "$RL" "$PR" "$RL" "$SL" "$MR  $MR"
 v6 's/and any(r.fullmatch(s, 0, m.start()) for r in CLAUDE_STATUS)//' clear \
   "$RL" "$PR" "$RL" "$SL" "  unknown  $MR"
 v6 's/" {2,}", s/" +", s/' clear "$RL" "$PR" "$RL" "$SL" "  $GOALM ${MR#  }"
-v6 's/ or lines\[lo\]\[0\] != "─"//' clear "$RL" "$PR" "  $DR" "$SL" "$MR"
+v6 's/if lines\[lo\]\[0\] != "─" or /if /' clear "$RL" "$PR" "  $DR" "$SL" "$MR"
 sandbox_rm
 
 finish
