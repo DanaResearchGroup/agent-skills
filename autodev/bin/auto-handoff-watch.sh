@@ -92,7 +92,10 @@ SETTLE=${AUTODEV_SETTLE:-2}              # settle before the first idle check
 POLL=${AUTODEV_POLL:-3}                  # poll interval while waiting
 PRECHECK=${AUTODEV_PRECHECK:-45}         # max seconds to wait for an idle window before deferring
 WAIT_IDLE=${AUTODEV_WAIT_IDLE:-420}      # max seconds to wait for the /handoff turn to finish
-WAIT_COMPACT=${AUTODEV_WAIT_COMPACT:-300} # max seconds to wait for compaction to complete
+# Max seconds to wait for the compaction to complete. A large context can take
+# longer than 5 minutes to compact; a wait that ends first leaves <sid>.reload-owed
+# (I-1201), so the reload still goes in first once the compaction ends.
+WAIT_COMPACT=${AUTODEV_WAIT_COMPACT:-900}
 COMPACT_IDLE_WAIT=${AUTODEV_COMPACT_IDLE_WAIT:-60} # max seconds to wait for idle before /compact
 # The compaction stamp is polled this fast, so the reload line follows /compact
 # with no gap another sender's line could fill first (I-1009).
@@ -156,14 +159,17 @@ note_last_abort(){ # $1 = why
 # counter that auto-handoff-sweep.sh reads to tell "retry it" from "this session
 # is wedged — stop typing at it and flag it". Cleared on a completed cycle.
 # Only real failures call this; a withdrawn request is not an abort.
+bump_abort_count(){ # sets abort_n to the new count
+  abort_n=0
+  [ -f "$STATE/$sid.abort-count" ] && abort_n=$(cat "$STATE/$sid.abort-count" 2>/dev/null || echo 0)
+  case "$abort_n" in ''|*[!0-9]*) abort_n=0 ;; esac
+  abort_n=$(( abort_n + 1 ))
+  printf '%s\n' "$abort_n" > "$STATE/$sid.abort-count" 2>/dev/null
+}
 abort_cycle(){ # $1 = what failed
-  local n=0
   note_last_abort "$1"
-  [ -f "$STATE/$sid.abort-count" ] && n=$(cat "$STATE/$sid.abort-count" 2>/dev/null || echo 0)
-  case "$n" in ''|*[!0-9]*) n=0 ;; esac
-  n=$(( n + 1 ))
-  printf '%s\n' "$n" > "$STATE/$sid.abort-count" 2>/dev/null
-  log "ABORT $1 (consecutive aborts: $n)"
+  bump_abort_count
+  log "ABORT $1 (consecutive aborts: $abort_n)"
   date +%s > "$cdf"
   exit 0
 }
@@ -185,6 +191,10 @@ DRY=1
 
 reload_marker="$STATE/$sid.reload-pending"
 reload_attempt="$STATE/$sid.reload-attempt"
+# An owed reload (request-lib.sh, reload_owed_status) is judged and acted on
+# only under the cycle lock, after the pane-owner gate; until then it only
+# makes this run reach that lock.
+reload_owed="$STATE/$sid.reload-owed"
 reload_retry=0
 reload_superseded=0
 if [ -f "$reload_marker" ]; then
@@ -226,7 +236,7 @@ fi
 
 # --- read context % written by the statusline ---
 ctxf="$STATE/$sid.ctx"
-if [ "$reload_retry" = 1 ]; then
+if [ "$reload_retry" = 1 ] || [ -f "$reload_owed" ]; then
   pct="unknown"
   [ -f "$ctxf" ] && pct=$(sed -n 's/^pct=\([0-9.]*\).*/\1/p' "$ctxf")
   [ -n "$pct" ] || pct="unknown"
@@ -308,16 +318,28 @@ if [ -z "$reason" ]; then
     idle_age=$(( $(date +%s) - $(cat "$STATE/$sid.idle" 2>/dev/null || echo "$(date +%s)") ))
     [ "$idle_age" -ge "$CACHE_TTL" ] && reason=cold-cache
   fi
+  [ -n "$reason" ] || [ ! -f "$reload_owed" ] || reason="reload owed"
   [ -n "$reason" ] || exit 0
 fi
 
 # --- cooldown gate ---
 cdf="$STATE/$sid.cooldown"
-if [ "$reload_retry" != 1 ] && [ -f "$cdf" ]; then
+cooldown_active(){
+  local last now
+  [ -f "$cdf" ] || return 1
   last=$(cat "$cdf" 2>/dev/null || echo 0); now=$(date +%s)
-  if [ $(( now - last )) -lt "$COOLDOWN" ]; then
-    log "SKIP cooldown active (pct=$pct)"; exit 0
-  fi
+  case "$last" in ''|*[!0-9]*) last=0 ;; esac
+  [ $(( now - last )) -lt "$COOLDOWN" ]
+}
+# The timeout that writes an owed reload stamps the cooldown; serving it must
+# not wait that out. A run let past here only by the marker checks the cooldown
+# again under the lock unless it serves the reload, whatever became of the file.
+owed_seen=0
+[ -f "$reload_owed" ] && owed_seen=1
+owed_passed_cooldown=0
+if [ "$reload_retry" != 1 ] && cooldown_active; then
+  [ "$owed_seen" = 1 ] || { log "SKIP cooldown active (pct=$pct)"; exit 0; }
+  owed_passed_cooldown=1
 fi
 
 # --- pane registration gate (herdr preferred, tmux fallback) ---
@@ -356,6 +378,10 @@ if [ -n "$owner" ] && [ "$owner" != "$sid" ]; then
           rm -f "$reload_marker" "$reload_attempt" 2>/dev/null
           log "DROP reload-pending: pane is now owned by session $owner_now"
         fi
+        if [ -f "$reload_owed" ]; then
+          rm -f "$reload_owed" 2>/dev/null
+          log "DROP reload-owed: pane is now owned by session $owner_now"
+        fi
       fi
       autodev_lock_release_owned "$reused_lock" "$$" || true
     else
@@ -367,6 +393,10 @@ if [ -n "$owner" ] && [ "$owner" != "$sid" ]; then
   if [ -f "$reload_marker" ] || [ -f "$reload_attempt" ]; then
     rm -f "$reload_marker" "$reload_attempt" 2>/dev/null
     log "DROP reload-pending: pane is now owned by session $owner"
+  fi
+  if [ -f "$reload_owed" ]; then
+    rm -f "$reload_owed" 2>/dev/null
+    log "DROP reload-owed: pane is now owned by session $owner"
   fi
   rm -f "$STATE/$sid.$MUX-pane" 2>/dev/null
   exit 0
@@ -605,6 +635,93 @@ if [ "$MUX" = herdr ]; then
   pane="$PANE"
 fi
 
+# --- owed reload (I-1201), judged under the cycle lock ----------------------
+# Everything above was read before this lock, and a watcher whose compaction
+# wait ended may have written <sid>.reload-owed since. Here no other watcher can
+# write, promote or serve it, so it is read again here, before anything is sent.
+compaction_since(){ # $1 = epoch; 0 when <sid>.compacted holds a later time
+  local cv
+  cv=$(cat "$STATE/$sid.compacted" 2>/dev/null || echo 0)
+  [ "${cv:-0}" -gt "$1" ] 2>/dev/null
+}
+# reload-owed -> reload-pending. The pending marker is in place before the owed
+# one goes, so no moment has neither; a watcher that dies between the two
+# leaves both, and the next one finds the pending marker and drops the owed
+# one. The pending marker keeps the owed marker's mtime: a handoff filed or
+# written since the timeout then retires it as it would the owed one.
+promote_reload_owed(){
+  local line tmp="$reload_marker.tmp.$$"
+  if [ -f "$reload_marker" ]; then
+    rm -f "$reload_owed" 2>/dev/null
+    log "DROP reload-owed: reload-pending already holds the reload"
+    return 0
+  fi
+  line=$(sed -n 2p "$reload_owed" 2>/dev/null) || line=""
+  if [ -z "$line" ] || ! reload_line_handoff "$line" >/dev/null; then
+    prepare_reload_line
+    line=$pending_reload_line
+    log "WARN reload-owed line 2 is not a reload line; promoting this session's own reload line"
+  fi
+  { printf '%s\n' "$line" > "$tmp" && touch -r "$reload_owed" "$tmp" &&
+    mv -f "$tmp" "$reload_marker"; } 2>/dev/null || { rm -f "$tmp" 2>/dev/null; return 1; }
+  rm -f "$reload_owed" 2>/dev/null
+}
+settle_reload_owed(){ # sets owed_outcome: none | waiting | promoted | dropped | expired
+  local st
+  owed_outcome=none
+  st=$(reload_owed_status "$STATE" "$AUTODEV_HOME/handoffs" "$sid") || return 0
+  _reload_owed_read "$reload_owed" || return 0
+  case "$st" in
+    compacted)
+      if promote_reload_owed; then
+        owed_outcome=promoted
+        log "RELOAD-OWED promoted to reload-pending: the compaction ended after the /compact sent at ${owed_since:-?}"
+      else
+        owed_outcome=waiting
+        log "ERROR could not promote reload-owed to reload-pending; marker kept"
+      fi ;;
+    new-handoff-request|new-handoff)
+      rm -f "$reload_owed" 2>/dev/null
+      owed_outcome=dropped
+      log "DROP reload-owed: superseded by $st" ;;
+    expired)
+      # The compaction never ended: this, not the timeout, is the failed cycle.
+      rm -f "$reload_owed" 2>/dev/null
+      owed_outcome=expired
+      note_last_abort "/compact sent at ${owed_since:-?} never completed within ${RELOAD_OWED_TTL}s"
+      bump_abort_count
+      log "DROP reload-owed: no compaction within ${RELOAD_OWED_TTL}s of the /compact sent at ${owed_since:-?} (consecutive aborts: $abort_n)" ;;
+    *) owed_outcome=waiting ;;
+  esac
+}
+if [ -f "$reload_owed" ]; then
+  settle_reload_owed
+  case "$owed_outcome" in
+    waiting)
+      log "SKIP reload-owed: the /compact sent at ${owed_since:-?} has not completed; no /handoff or /compact until it does (pct=$pct)"
+      exit 0 ;;
+    promoted) reload_retry=1 ;;
+    expired)
+      # The run that counts the abort sends nothing more: the requests go
+      # through the sweep's gates next time, its abort limit among them.
+      exit 0 ;;
+  esac
+elif [ "$owed_seen" = 1 ] && [ "$reload_retry" != 1 ] && [ -f "$reload_marker" ]; then
+  # Another watcher promoted the marker since this run saw it, and its reload
+  # is still pending: it goes in before any request, at the next run.
+  log "SKIP reload-owed became reload-pending under another watcher; it goes in first (pct=$pct)"
+  exit 0
+fi
+# The marker let this run past the cooldown gate and gave it no reload to send
+# (it was served, superseded or unreadable meanwhile): the cooldown the
+# timeout stamped holds for the requests.
+if [ "$owed_passed_cooldown" = 1 ] && [ "$reload_retry" != 1 ] && cooldown_active; then
+  log "SKIP cooldown active (pct=$pct)"; exit 0
+fi
+# Woken only for the owed reload, and it is gone or settled with nothing to
+# send: any request runs at the next Stop or sweep, through every gate above.
+[ "$reason" = "reload owed" ] && [ "$reload_retry" != 1 ] && exit 0
+
 # A staged tmux literal locks every send for this session, even if a newer
 # request superseded the reload marker. Only a completed turn that is strictly
 # newer than the attempt proves the input was consumed and releases the lock.
@@ -704,6 +821,12 @@ save_reload_pending(){
   [ -n "$pending_reload_line" ] || return 1
   printf '%s\n' "$pending_reload_line" > "$tmp" 2>/dev/null &&
     mv -f "$tmp" "$reload_marker" 2>/dev/null || { rm -f "$tmp" 2>/dev/null; return 1; }
+}
+save_reload_owed(){ # $1 = epoch the /compact was sent; format in request-lib.sh
+  local tmp="$reload_owed.tmp.$$"
+  [ -n "$pending_reload_line" ] || return 1
+  printf '%s\n%s\n' "$1" "$pending_reload_line" > "$tmp" 2>/dev/null &&
+    mv -f "$tmp" "$reload_owed" 2>/dev/null || { rm -f "$tmp" 2>/dev/null; return 1; }
 }
 save_reload_attempt(){ # $1 = attempting|staged; atomically persist ambiguous send state
   local value=$1 tmp="$reload_attempt.tmp.$$"
@@ -1154,14 +1277,37 @@ if [ "$DRY" = 0 ]; then
   # Look once even then (see wait_turn_done).
   deadline=$(( t1 + WAIT_COMPACT )); ok=0
   while :; do
-    if [ -f "$STATE/$sid.compacted" ]; then
-      cv=$(cat "$STATE/$sid.compacted" 2>/dev/null || echo 0)
-      [ "${cv:-0}" -gt "$t1" ] 2>/dev/null && { ok=1; break; }
-    fi
+    compaction_since "$t1" && { ok=1; break; }
     [ "$(date +%s)" -lt "$deadline" ] || break
     sleep "$COMPACT_POLL"
   done
-  if [ "$ok" != 1 ]; then abort_cycle "/compact did not complete within ${WAIT_COMPACT}s"; fi
+  # The wait ended before the compaction did. The compaction may still end, and
+  # then the reload must be the first line in (I-1201): leave <sid>.reload-owed,
+  # which the next watcher promotes to reload-pending once <sid>.compacted is
+  # newer than t1. This timeout is not counted as an abort: the seat is slow,
+  # not wedged, and a count that reached MAX_ABORTS would stop the sweep
+  # driving the very seat that owes the reload. The abort is counted when the
+  # marker expires with no compaction (settle_reload_owed); that run sends
+  # nothing more, so the sweep's abort limit stops a seat that never compacts.
+  if [ "$ok" != 1 ]; then
+    owed_why="/compact did not complete within ${WAIT_COMPACT}s"
+    prepare_reload_line
+    save_reload_owed "$t1" || {
+      log "ERROR could not save reload-owed after the compaction wait"
+      abort_cycle "$owed_why"
+    }
+    # One more look, after the write: a compaction that ended between the last
+    # look and the write is served now, in this cycle.
+    if compaction_since "$t1" && promote_reload_owed; then
+      ok=1
+      log "compaction completed just after the wait; reload-owed promoted in-cycle"
+    else
+      note_last_abort "$owed_why; reload owed"
+      date +%s > "$cdf"
+      log "ABORT $owed_why — reload-owed saved; the reload goes in first once the compaction ends (not counted as an abort)"
+      exit 0
+    fi
+  fi
   compacted_at=$(date +%s)
   log "compaction completed"
   # A compact-request filed before this compaction landed asked for exactly what

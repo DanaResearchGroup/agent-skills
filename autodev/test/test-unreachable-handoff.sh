@@ -239,6 +239,19 @@ sweep
 assert_contains "set and cleared are counted between runs" "$(cat "$SB/sweep.out")" "SWEEP-SUMMARY flags_set=1 flags_cleared=2 flags_present=1"
 sandbox_rm
 
+echo "== an owed reload is reaped with the other markers (I-1201) =="
+setup
+OWED=abcdabcd-abcd-abcd-abcd-abcdabcdabcd
+printf 'registered pane w8:p8 is not live; no unique session match\n' > "$STATE/$OWED.unreachable"
+printf 'w8:p8\n' > "$STATE/$OWED.herdr-pane"; printf 'pct=50 ts=1\n' > "$STATE/$OWED.ctx"
+printf '1\nRead the handoff at "x" and continue execution from where it leaves off.\n' > "$STATE/$OWED.reload-owed"
+touch -d '25 hours ago' "$STATE/$OWED.unreachable" "$STATE/$OWED.herdr-pane" "$STATE/$OWED.ctx" \
+  "$STATE/$OWED.reload-owed"
+sweep
+assert_no_file "dead 25 h, no pane: its owed reload is moved" "$STATE/$OWED.reload-owed"
+assert_file "into the archive" "$AUTODEV_HOME/state-archive/$(date +%Y-%m-%d)/$OWED.reload-owed"
+sandbox_rm
+
 # --- review round 2 --------------------------------------------------------------
 # The gate held a request under a standing presence flag until a compaction that
 # might never come. It is bounded now: (a) the compaction, (b) the flag clearing,

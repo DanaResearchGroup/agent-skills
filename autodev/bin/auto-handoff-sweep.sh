@@ -247,7 +247,7 @@ pane_absence_proven(){
 
 has_pending_marker(){
   local sid=$1 kind
-  for kind in handoff-request compact-request reload-pending reload-attempt; do
+  for kind in handoff-request compact-request reload-pending reload-attempt reload-owed; do
     [ -f "$STATE/$sid.$kind" ] && return 0
   done
   return 1
@@ -983,7 +983,7 @@ _limit_wait_screen_check_locked(){ # $1 sid; caller holds the resume lock
 # sweep stops re-checking (and re-flagging) a pane that is gone. Its context
 # reading stays; a session that comes back registers its pane again from its
 # status line.
-REAP_KINDS="compact-request handoff-request reload-pending reload-attempt unreachable unreachable-screen covered covered-alert limit-wait stuck deferred spared busy-since paged busy-deferrals fallback-request herdr-pane herdr-socket tmux-pane herdr-tab last-abort overshoot-alert compact-wait-alert"
+REAP_KINDS="compact-request handoff-request reload-pending reload-attempt reload-owed unreachable unreachable-screen covered covered-alert limit-wait stuck deferred spared busy-since paged busy-deferrals fallback-request herdr-pane herdr-socket tmux-pane herdr-tab last-abort overshoot-alert compact-wait-alert"
 # Per-session files the sweep itself (re)writes: never evidence of the session.
 SWEEP_WRITES="covered covered-alert busy-since stuck overshoot-alert compact-wait-alert"
 PANES_JSON=""
@@ -1051,7 +1051,8 @@ reap_dead_sessions(){
   local f sid k n day dir newest t seen_r=" "
   day=$(date +%Y-%m-%d); dir="$AUTODEV_HOME/state-archive/$day"
   for f in "$STATE"/*.unreachable "$STATE"/*.compact-request "$STATE"/*.handoff-request \
-           "$STATE"/*.reload-pending "$STATE"/*.reload-attempt "$STATE"/*.limit-wait "$STATE"/*.covered; do
+           "$STATE"/*.reload-pending "$STATE"/*.reload-attempt "$STATE"/*.reload-owed \
+           "$STATE"/*.limit-wait "$STATE"/*.covered; do
     sid=${f##*/}; sid=${sid%.*}
     case "$sid" in ""|*[!A-Za-z0-9._-]*) continue ;; esac
     case "$seen_r" in *" $sid "*) continue ;; esac
@@ -1302,6 +1303,21 @@ for pf in "$STATE"/*.herdr-pane "$STATE"/*.tmux-pane; do
     fi
   fi
 
+  # An owed reload (I-1201): a /compact whose wait ended before the compaction
+  # did. Read only here; the watcher promotes, retires or expires it under the
+  # cycle lock. While it waits, the seat gets no /handoff and no /compact. A
+  # marker that still owes the reload (waiting, compacted) passes the cooldown
+  # and the abort limit; an expired or superseded one passes neither, so the
+  # watcher that counts an expiry is woken only when those gates allow it.
+  reload_owed=0; owed_status=""; owed_exempt=0
+  if [ -f "$STATE/$sid.reload-owed" ]; then
+    reload_owed=1
+    owed_status=waiting
+    command -v reload_owed_status >/dev/null 2>&1 &&
+      owed_status=$(reload_owed_status "$STATE" "$AUTODEV_HOME/handoffs" "$sid" "$now" || echo waiting)
+    case "$owed_status" in waiting|compacted) owed_exempt=1 ;; esac
+  fi
+
   # A cycle genuinely in flight must not be piled onto. Reload cleanup above
   # took and released its own lock before this check.
   if autodev_lock_path_present "$lock"; then
@@ -1322,7 +1338,7 @@ for pf in "$STATE"/*.herdr-pane "$STATE"/*.tmux-pane; do
     fi
   fi
   if fresh "$STATE/$sid.cooldown" "$COOLDOWN" && [ "$dry_preview" = 0 ] &&
-     [ "$reload_pending" = 0 ] && [ ! -f "$reload_attempt" ]; then
+     [ "$reload_pending" = 0 ] && [ ! -f "$reload_attempt" ] && [ "$owed_exempt" = 0 ]; then
     continue
   fi
 
@@ -1333,7 +1349,7 @@ for pf in "$STATE"/*.herdr-pane "$STATE"/*.tmux-pane; do
   [ -f "$STATE/$sid.abort-count" ] && aborts=$(cat "$STATE/$sid.abort-count" 2>/dev/null || echo 0)
   case "$aborts" in ''|*[!0-9]*) aborts=0 ;; esac
   if [ "$aborts" -ge "$MAX_ABORTS" ] && [ "$reload_pending" = 0 ] &&
-     [ ! -f "$reload_attempt" ]; then
+     [ ! -f "$reload_attempt" ] && [ "$owed_exempt" = 0 ]; then
     if [ ! -f "$STATE/$sid.stuck" ]; then
       printf 'aborted %s consecutive auto-handoff cycles\n' "$aborts" > "$STATE/$sid.stuck"
       log "$sid" "STUCK after $aborts consecutive aborted cycles — no longer auto-retrying (status line flags it)"
@@ -1347,6 +1363,8 @@ for pf in "$STATE"/*.herdr-pane "$STATE"/*.tmux-pane; do
     reason="staged tmux input"
   elif [ "$reload_pending" = 1 ]; then
     reason="pending reload"
+  elif [ "$reload_owed" = 1 ]; then
+    reason="reload owed ($owed_status)"
   elif [ -f "$STATE/$sid.handoff-request" ]; then
     reason="pending handoff-request"
     rm -f "$STATE/$sid.busy-since" 2>/dev/null
@@ -1402,6 +1420,7 @@ for pf in "$STATE"/*.herdr-pane "$STATE"/*.tmux-pane; do
     # Reload has priority. Alternating two identities in the shared .paged
     # record would page both markers again on every sweep.
     [ "$reload_pending" = 1 ] && continue
+    [ "$reload_owed" = 1 ] && continue
     rf="$STATE/$sid.$kind"
     [ -f "$rf" ] && [ "$STATE/$sid.deferred" -nt "$rf" ] || continue
     [ "$(( now - $(mtime "$rf") ))" -ge "$PAGE_AFTER" ] || continue
@@ -1434,13 +1453,18 @@ for pf in "$STATE"/*.herdr-pane "$STATE"/*.tmux-pane; do
     continue
   fi
   if [ -n "$owner" ] && [ "$owner" != "$sid" ]; then
-    if [ "$reload_pending" = 1 ] || [ -f "$reload_attempt" ]; then
+    if [ "$reload_pending" = 1 ] || [ -f "$reload_attempt" ] || [ "$reload_owed" = 1 ]; then
       if cycle_lock_take "$lock"; then
         owner_now=$(mux_pane_owner) || owner_now=""
         if [ -n "$owner_now" ] && [ "$owner_now" != "$sid" ] &&
            { [ "$reload_pending" = 1 ] || [ -f "$reload_attempt" ]; }; then
           rm -f "$reload_marker" "$reload_attempt" 2>/dev/null
           log "$sid" "DROP reload-pending: pane is now owned by session $owner_now"
+        fi
+        if [ -n "$owner_now" ] && [ "$owner_now" != "$sid" ] &&
+           [ -f "$STATE/$sid.reload-owed" ]; then
+          rm -f "$STATE/$sid.reload-owed" 2>/dev/null
+          log "$sid" "DROP reload-owed: pane is now owned by session $owner_now"
         fi
         cycle_lock_release "$lock" || log "$sid" "ERROR could not release cycle lock after reload cleanup"
       else
@@ -1460,6 +1484,8 @@ for pf in "$STATE"/*.herdr-pane "$STATE"/*.tmux-pane; do
     continue
   fi
   [ "$reload_retired_exit" = 1 ] && continue
+  # Nothing to serve yet: the compaction the owed reload waits for is running.
+  [ "$owed_status" = waiting ] && continue
 
   # --- over threshold and working: raise the request the session never filed --
   # Only on the plain threshold path: a pending request (either kind) never gets
