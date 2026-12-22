@@ -576,6 +576,97 @@ class TestCollectComm(CollectBase):
         self.assertCannotRun(r, "exchange-collect-comm")
         self.assertNothingCopied()
 
+    def test_linked_comm_root_with_trailing_slashes_is_refused(self):
+        # Input class 3 (rework r4): `link/` makes the kernel resolve the link before O_NOFOLLOW
+        # sees the last part, so the slash-free form is what must be judged.
+        real = self.tmp / "real-comm"
+        real.mkdir()
+        self.comm.rmdir()
+        os.symlink(real, self.comm)
+        for slashes in ("/", "//"):
+            with self.subTest(slashes=slashes):
+                r = self.collect(COMM_DIR=str(self.comm) + slashes)
+                self.assertCannotRun(r, "exchange-collect-comm")
+                self.assertIn("a link", r.stderr)
+                self.assertEqual(listing(real), [])
+
+    def test_linked_tree_with_a_trailing_slash_is_refused(self):
+        # Input class 3 (rework r4), at the tree, as the SKILL writes it: `~/exchange/lmf/`.
+        link = self.tmp / "link-tree"
+        os.symlink(self.tree, link)
+        r = self.collect("--peer", "lmf", tree=str(link) + "/")
+        self.assertCannotRun(r, "exchange-collect-comm")
+        self.assertIn("a link", r.stderr)
+        self.assertNothingCopied()
+
+    def test_linked_comm_root_with_a_trailing_dot_is_refused(self):
+        # Ruling 1146: `link/.` resolves the link as a middle part, as a trailing slash does.
+        real = self.tmp / "real-comm"
+        real.mkdir()
+        self.comm.rmdir()
+        os.symlink(real, self.comm)
+        for tail in ("/.", "/./"):
+            with self.subTest(tail=tail):
+                r = self.collect(COMM_DIR=str(self.comm) + tail)
+                self.assertCannotRun(r, "exchange-collect-comm")
+                self.assertIn("not in normal form", r.stderr)
+                self.assertEqual(listing(real), [])
+
+    def test_linked_tree_with_a_trailing_dot_is_refused(self):
+        link = self.tmp / "link-tree"
+        os.symlink(self.tree, link)
+        for tail in ("/.", "/./"):
+            with self.subTest(tail=tail):
+                r = self.collect("--peer", "lmf", tree=str(link) + tail)
+                self.assertCannotRun(r, "exchange-collect-comm")
+                # The collector's own guard, before the tree is opened or linted: the lint's
+                # later refusal of a linked tree is not what this test relies on.
+                self.assertIn("not in normal form", r.stderr)
+                self.assertNotIn("pull check", r.stderr)
+                self.assertNothingCopied()
+
+    def test_paths_not_in_normal_form_are_refused(self):
+        # Ruling 1146: a `.`, `..` or `//` part is refused, even where it names a real folder.
+        (self.tmp / "sub").mkdir()
+        for comm in (f"{self.tmp}/./comm", f"{self.tmp}/sub/../comm", f"{self.tmp}//comm"):
+            with self.subTest(comm=comm):
+                r = self.collect(COMM_DIR=comm)
+                self.assertCannotRun(r, "exchange-collect-comm")
+                self.assertIn("not in normal form", r.stderr)
+                self.assertNothingCopied()
+        for tree in (f"{self.tmp}/./lmf", f"{self.tmp}/sub/../lmf", f"{self.tmp}//lmf"):
+            with self.subTest(tree=tree):
+                r = self.collect("--peer", "lmf", tree=tree)
+                self.assertCannotRun(r, "exchange-collect-comm")
+                self.assertIn("not in normal form", r.stderr)
+                self.assertNothingCopied()
+
+    def test_tree_given_as_the_working_folder(self):
+        # Input class 5: `.` inside the tree is the tree itself, not a link.
+        r = self.collect("--peer", "lmf", tree=".", cwd=self.tree)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(self.target().is_file())
+
+    def test_comm_root_link_loop_with_a_trailing_slash_is_refused(self):
+        # Input class 2 (rework r4): a loop given as `loop/`.
+        self.comm.rmdir()
+        os.symlink("comm", self.comm)
+        r = self.collect(COMM_DIR=str(self.comm) + "/")
+        self.assertCannotRun(r, "exchange-collect-comm")
+        self.assertIn("a link", r.stderr)
+
+    def test_relative_tree_with_a_trailing_slash(self):
+        # Input class 5 (rework r4): `lmf/` relative to the working folder still works.
+        r = self.collect(tree="lmf/", cwd=self.tmp)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(self.target().is_file())
+
+    def test_real_comm_root_and_tree_with_trailing_slashes_still_work(self):
+        r = self.collect(tree=str(self.tree) + "/", COMM_DIR=str(self.comm) + "//")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.target().read_text(), GOOD_TEXT)
+        self.assertIn(f"copied: {GOOD} -> {self.target()}\n", r.stdout)
+
     def test_two_seats_and_a_walled_one(self):
         other = "to-hl/artifacts/beta/comm/Ada/2026.12.22 a Decision Sheet.md"
         self.add_comm(other, "# Decide\n")
@@ -757,6 +848,21 @@ class TestHeldCommRoot(CollectBase):
         self.assertEqual(opened, ["alpha-pm"])
         self.assertEqual(listing(self.real1 / "comm"), ["alpha-pm/", f"alpha-pm/{Path(GOOD).name}"])
         self.assertEqual(listing(self.real2 / "comm"), [])
+
+    def test_linked_comm_root_with_a_trailing_slash_under_a_linked_parent_is_refused(self):
+        # Rework r4: the link above the comm folder stays allowed, the comm folder as a link
+        # stays refused when given as `via/` (the link itself, with a trailing slash).
+        os.unlink(self.tmp / "via")
+        os.symlink(self.real1 / "comm", self.tmp / "via")
+        code, out, err = self.main(COMM_DIR=str(self.tmp / "via") + "/")
+        self.assertEqual(code, 2, out + err)
+        self.assertEqual(listing(self.real1 / "comm"), [])
+
+    def test_control_with_a_trailing_slash_copies_through_a_linked_parent(self):
+        code, out, err = self.main(COMM_DIR=str(self.comm) + "/")
+        self.assertEqual(code, 0, out + err)
+        self.assertTrue((self.real1 / "comm" / "alpha-pm" / Path(GOOD).name).is_file())
+        self.assertIn(f"-> {self.comm / 'alpha-pm' / Path(GOOD).name}\n", out)
 
     def test_linked_comm_root_is_still_refused(self):
         os.unlink(self.tmp / "via")
