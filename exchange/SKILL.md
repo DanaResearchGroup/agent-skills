@@ -309,6 +309,12 @@ where the owner reads it on HL, run by hand (no timer runs it):
   open (`/proc/self/fd`) must equal the path's resolved form and name the same folder; otherwise
   nothing more is copied (exit 2; files copied before stay). The wall check is judged on that
   real path, so the folder checked is the folder written to.
+- Known limit: each seat folder is opened once, and every later file of that seat is copied
+  through that open folder; the held comm folder is checked again only before a new seat folder.
+  So when a seat folder is renamed or moved between two files of one seat, the later files go to
+  where that folder now is, and their `copied:` line still names the old path. This needs write
+  access to the comm folder during the run. Until a check before each copy lands, run the
+  collector by hand only: no timer, no unattended wrapper.
 - A seat walled on the hub is refused. The wall list is session-lane's,
   `${SESSION_LANE_WALLS:-~/.config/session-lane/walled-paths}` (`~` expanded, `#` comments,
   `workspace:` entries ignored). A seat is walled when its name equals the last part of a listed

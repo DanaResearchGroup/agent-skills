@@ -29,6 +29,10 @@ comm folder or tree path not in normal form (`link/.`, `a/..`, `a//b`) is refuse
 check is judged on the real path of the folder held open (/proc/self/fd), which must equal the
 path's resolved form, so the folder checked is the folder written to. That is checked again
 before each seat folder is opened, so a rename above the comm folder during the run stops it.
+Known limit: a seat folder renamed or moved between two files of that seat (which needs write
+access to the comm folder during the run) gets the later files where it now is, while their
+`copied:` line names the old path; so run this by hand only, no timer or unattended wrapper,
+until a check before each copy lands.
 
 `--peer`, `--planes`, `--terms`, `--terms-via-push-guard` and `--push-guard-timeout` pass to the
 pull check. See ../SKILL.md § The hub check after a pull.
