@@ -19,12 +19,14 @@ Exit codes:
      does not parse, wrote stderr text other than its exit-1 summary, or the tree changed while it
      ran; the wall list is missing, unreadable or holds a relative path; COMM_DIR is not
      absolute; the comm folder is missing, a link or unreadable, or its path no longer names the
-     folder this run holds open; the tree is a link.
+     folder this run holds open; the tree is a link. Also exit 2 when that last check fails again
+     before a later seat folder is opened: files copied before it stay, nothing more is copied.
 
 Links on the way to the comm folder: a link ABOVE it is allowed, on purpose (the owner's COMM_DIR
 may sit under a linked folder); the comm folder itself being a link is refused. The wall check is
 judged on the real path of the folder held open (/proc/self/fd), which must equal the path's
-resolved form, so the folder checked is the folder written to.
+resolved form, so the folder checked is the folder written to. That is checked again before each
+seat folder is opened, so a rename above the comm folder during the run stops it.
 
 `--peer`, `--planes`, `--terms`, `--terms-via-push-guard` and `--push-guard-timeout` pass to the
 pull check. See ../SKILL.md § The hub check after a pull.
@@ -39,6 +41,7 @@ import os
 import stat
 import subprocess
 import sys
+import unicodedata
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -139,6 +142,17 @@ def last_part(path: str) -> str:
     return os.path.basename(path.rstrip("/"))
 
 
+def nfc(text: str) -> str:
+    """One Unicode form for every name and path the wall check compares: a wall written in NFD
+    and a path in NFC name the same thing to the owner, though not to the file system."""
+    return unicodedata.normalize("NFC", text)
+
+
+def fold(text: str) -> str:
+    """A name for a caseless compare: NFC, casefolded, NFC again (casefold can undo NFC)."""
+    return nfc(nfc(text).casefold())
+
+
 def self_and_parents(path: str):
     while True:
         yield path
@@ -151,31 +165,31 @@ def self_and_parents(path: str):
 def walled(seat: str, targets: list[str], walls: list[tuple[str, str]]) -> str | None:
     """Why a seat is walled on the hub, None when it is not. Walled: its name is the last part of
     a listed path in any of its forms (as written, `~` expanded, normalised, links resolved; any
-    case), or matched by a glob in the normalised last part; or a target folder lies at or under
-    a listed path (normalised or with links resolved, or matched by a glob at it or a parent).
+    case), or matched by a glob in any of those last parts; or a target folder lies at or under
+    a listed path in any of its forms (normalised or with links resolved), or a glob in one of
+    those forms matches the folder or a parent. Every name and path is compared in NFC (`nfc`),
+    names also casefolded (`fold`); a glob on a path is case-sensitive, as the file system is.
     `targets` are the seat folder's paths: on the held comm folder's real path, and on the
     path as given. Doubt walls: a listed path whose links cannot be resolved walls every seat."""
-    folded = seat.casefold()
-    seat_paths = set()
-    for t in targets:
-        seat_paths |= variants(t)
+    folded = fold(seat)
+    seat_paths = {nfc(p) for t in targets for p in variants(t)}
     for written, entry in walls:
         wall = os.path.normpath(entry)
         real = resolved(entry)
         if real is None:
             return "the seat is walled on the hub (a wall entry cannot be resolved)"
-        last = os.path.basename(wall)
-        names = {last_part(written), last_part(entry), last, last_part(real)}
-        if folded in {n.casefold() for n in names} or (
-                GLOB_CHARS & set(last) and fnmatch.fnmatchcase(folded, last.casefold())):
+        forms = {nfc(w) for w in variants(wall) | {real}}
+        names = {fold(last_part(n)) for n in (written, entry, *forms)}
+        if folded in names or any(GLOB_CHARS & set(n) and fnmatch.fnmatchcase(folded, n)
+                                  for n in names):
             return "the seat is walled on the hub"
-        for w in variants(wall) | {real}:
+        for w in forms:
             stem = w.rstrip("/")
             if any(t == w or t.startswith(stem + "/") for t in seat_paths):
                 return "the seat is walled on the hub"
-        if GLOB_CHARS & set(wall) and any(fnmatch.fnmatchcase(p, wall)
-                                          for t in seat_paths for p in self_and_parents(t)):
-            return "the seat is walled on the hub"
+            if GLOB_CHARS & set(w) and any(fnmatch.fnmatchcase(p, w)
+                                           for t in seat_paths for p in self_and_parents(t)):
+                return "the seat is walled on the hub"
     return None
 
 
@@ -403,8 +417,9 @@ def under_comm(rel: str) -> bool:
 
 def collect(take: list[str], before: dict[str, tuple], tree_fd: int, root: str, held: str,
             root_fd: int, walls: list[tuple[str, str]], out) -> int:
-    """Copy each comm file the check let in; the exit code (0 or 1). `root` is the comm folder's
-    path as given, `held` the real path of the folder `root_fd` holds (held_root)."""
+    """Copy each comm file the check let in; the exit code (0, 1, or 2 when the comm folder's
+    path stops naming the folder held open). `root` is the comm folder's path as given, `held`
+    the real path of the folder `root_fd` holds (held_root), judged again before each new seat."""
     code = 0
     seats: dict[str, int] = {}
     taken = set(take)
@@ -421,6 +436,14 @@ def collect(take: list[str], before: dict[str, tuple], tree_fd: int, root: str, 
                 entry = before.get(rel)
                 if entry is None or entry[0] != stat.S_IFREG:
                     raise Skip("not a regular file in the tree the pull check saw")
+                if seat not in seats:
+                    # A folder above the comm folder may be renamed while the run copies: judge
+                    # the held folder again before the walls are read on it for a new seat.
+                    try:
+                        held = held_root(root, root_fd)
+                    except CannotRun as e:
+                        print(f"{PROG}: {e}; nothing more copied", file=sys.stderr)
+                        return 2
                 target = os.path.join(root, seat)
                 why = walled(seat, [os.path.join(held, seat), target], walls)
                 if why:

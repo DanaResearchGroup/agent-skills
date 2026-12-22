@@ -15,6 +15,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import unicodedata
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -230,6 +231,29 @@ if grow:
         fh.write("more\\n")
 sys.exit(int(os.environ.get("FAKE_PC_EXIT", "0")))
 '''
+
+
+class TestPeerRulesNameComm(Base):
+    """The AGENTS.md exchange-init writes into each tree names `comm/<seat>/` beside `show-me/`
+    (rework r2): a peer that follows its rules may write the shape the lint accepts."""
+
+    def rule_1(self, side):
+        self.tree = self.tmp / f"tree-{side}"
+        r = self.init(side=side)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        text = (self.tree / "AGENTS.md").read_text()
+        start = text.index("1. **Depth is fixed.**")
+        return text, text[start:text.index("\n2. **", start)]
+
+    def test_rule_1_allows_comm_and_show_me_on_both_sides(self):
+        for side in ("hl", "peer"):
+            with self.subTest(side=side):
+                text, rule = self.rule_1(side)
+                self.assertIn("`comm/<seat>/`", rule)
+                self.assertIn("`show-me/`", rule)
+                self.assertIn("`.md`", rule)
+                self.assertNotIn("except `show-me/`", rule)
+                self.assertRegex(text, r"(?m)^│   │   └── comm/<seat>/ +# ")
 
 
 class CollectBase(Base):
@@ -713,6 +737,27 @@ class TestHeldCommRoot(CollectBase):
         self.assertIn("walled", out)
         self.assertEqual(listing(self.real1 / "comm"), [])
 
+    def test_held_root_is_judged_again_before_each_new_seat(self):
+        # The held path changes after the first seat folder opens: the second is not opened.
+        self.add_comm(ADA, "# Decide\n")
+        opened, real_held, real_open = [], self.cc.held_path, self.cc.open_seat
+
+        def held_path(fd):
+            return str(self.real2 / "comm") if opened else real_held(fd)
+
+        def open_seat(root_fd, seat):
+            opened.append(seat)
+            return real_open(root_fd, seat)
+
+        with mock.patch.object(self.cc, "held_path", held_path), \
+                mock.patch.object(self.cc, "open_seat", open_seat):
+            code, out, err = self.main()
+        self.assertEqual(code, 2, out + err)
+        self.assertIn("nothing more copied", err)
+        self.assertEqual(opened, ["alpha-pm"])
+        self.assertEqual(listing(self.real1 / "comm"), ["alpha-pm/", f"alpha-pm/{Path(GOOD).name}"])
+        self.assertEqual(listing(self.real2 / "comm"), [])
+
     def test_linked_comm_root_is_still_refused(self):
         os.unlink(self.tmp / "via")
         os.symlink(self.real1 / "comm", self.tmp / "via")
@@ -720,6 +765,77 @@ class TestHeldCommRoot(CollectBase):
         code, out, err = self.main()
         self.assertEqual(code, 2, out + err)
         self.assertEqual(listing(self.real1 / "comm"), [])
+
+
+def nfd(text):
+    return unicodedata.normalize("NFD", text)
+
+
+class TestWallUnicodeForms(CollectBase):
+    """Walls and seat paths are compared in NFC (rework r2): a wall written in NFD walls a
+    folder whose path is in NFC, and the other way round."""
+
+    def test_nfd_wall_name_walls_an_nfc_seat_name(self):
+        # Seats are ASCII by factory-machine's rule, so the name rule is driven in process.
+        cc = collector_module()
+        seat = "Ad\u00e9"
+        for wall in (f"/x/{nfd(seat)}", f"/x/{nfd(seat).upper()}", f"/x/{nfd('Ad')}*"):
+            with self.subTest(wall=ascii(wall)):
+                self.assertIsNotNone(cc.walled(seat, [f"/c/{seat}"], [(wall, wall)]))
+        self.assertIsNone(cc.walled(seat, [f"/c/{seat}"], [("/x/Ade", "/x/Ade")]))
+
+    def test_nfd_wall_path_walls_an_nfc_comm_folder(self):
+        # Input class 6 too: a quote and a space in the folder above the comm folder.
+        self.comm.rmdir()
+        for spelled, listed in (("caf\u00e9 'n' co", nfd("caf\u00e9 'n' co")),
+                                (nfd("Caf\u00e9"), "Caf\u00e9")):
+            with self.subTest(spelled=ascii(spelled)):
+                self.comm = self.tmp / spelled / "comm"
+                self.comm.mkdir(parents=True)
+                self.walls.write_text(f"{self.tmp}/{listed}/comm\n")
+                r = self.collect()
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("walled", r.stdout)
+                self.assertNothingCopied()
+
+
+class TestWallGlobs(CollectBase):
+    """A glob in a wall entry cannot be stepped past (rework r2): in a middle part, in the last
+    part in another case, and listed through a linked parent."""
+
+    def assertWalled(self, entry):
+        self.walls.write_text(f"{entry}\n")
+        r = self.collect()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn(f"skipped: {GOOD}: ", r.stdout)
+        self.assertIn("walled", r.stdout)
+        self.assertNothingCopied()
+
+    def test_glob_in_a_middle_part(self):
+        for entry in (f"{self.tmp.parent}/{self.tmp.name[:9]}*/comm",  # the path rule
+                      f"{self.tmp}/c?mm/alpha-pm", "/x/*/alpha-pm",    # the name rule
+                      f"{self.tmp.parent}/*/comm/alpha-pm"):
+            with self.subTest(entry=entry):
+                self.assertWalled(entry)
+
+    def test_glob_in_the_last_part_in_another_case(self):
+        for entry in ("/x/ALPHA-*", "/x/Alpha-P?", "/x/alpha-[P]M", "/x/*-PM"):
+            with self.subTest(entry=entry):
+                self.assertWalled(entry)
+
+    def test_glob_listed_through_a_linked_parent(self):
+        # Input class 3: `via` is a link to the folder that holds the comm folder.
+        os.symlink(self.tmp, self.tmp / "via")
+        for entry in (f"{self.tmp}/via/c*", f"{self.tmp}/via/c?mm/", f"{self.tmp}/via/*/alpha-pm",
+                      f"{self.tmp}/via/[c]omm/alpha-pm/sub/.."):
+            with self.subTest(entry=entry):
+                self.assertWalled(entry)
+
+    def test_glob_on_the_real_path_through_a_linked_comm_dir(self):
+        # COMM_DIR is named through a linked parent; the glob names the real folder.
+        os.symlink(self.tmp, self.tmp / "via")
+        self.comm = self.tmp / "via" / "comm"
+        self.assertWalled(f"{self.tmp}/co*")
 
 
 class TestCollectReadsThePullCheck(CollectBase):

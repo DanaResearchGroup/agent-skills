@@ -305,17 +305,20 @@ where the owner reads it on HL, run by hand (no timer runs it):
   overwritten: it reports `exists:` when it holds the same bytes, and skips with exit 1
   otherwise. A copy that fails partway is removed. No source is ever deleted, moved or edited.
 - The comm folder is opened once and every copy is written through that open folder. Before
-  the copies, the real path of the folder held open (`/proc/self/fd`) must equal the path's
-  resolved form and name the same folder; otherwise nothing is copied (exit 2). The wall check
-  is judged on that real path, so the folder checked is the folder written to.
+  the copies, and again before each new seat folder is opened, the real path of the folder held
+  open (`/proc/self/fd`) must equal the path's resolved form and name the same folder; otherwise
+  nothing more is copied (exit 2; files copied before stay). The wall check is judged on that
+  real path, so the folder checked is the folder written to.
 - A seat walled on the hub is refused. The wall list is session-lane's,
   `${SESSION_LANE_WALLS:-~/.config/session-lane/walled-paths}` (`~` expanded, `#` comments,
   `workspace:` entries ignored). A seat is walled when its name equals the last part of a listed
   path in any of its forms (as written, `~` expanded, normalised, links resolved; any case; a
-  glob in the normalised last part matches too), so a listed link to `<dir>/Ada` walls the seat
+  glob in any of those last parts matches too), so a listed link to `<dir>/Ada` walls the seat
   `Ada`. It is also walled when its target folder lies at or under a listed path, normalised or
-  with links resolved. A listed path whose links cannot be resolved (a link loop, a folder on the
-  way that cannot be searched) walls every seat. A missing or unreadable list, or a relative
+  with links resolved, or a glob in one of those forms matches the folder or a parent (case as
+  the file system has it). Names and paths are compared in Unicode NFC, so a wall written in NFD
+  walls the same folder. A listed path whose links cannot be resolved (a link loop, a folder on
+  the way that cannot be searched) walls every seat. A missing or unreadable list, or a relative
   entry, refuses every seat.
 - It prints `copied: <source> -> <target>`, `exists: <source> -> <target>` or
   `skipped: <source>: <why>` per comm file, paths escaped as the lint escapes them.
@@ -324,7 +327,7 @@ where the owner reads it on HL, run by hand (no timer runs it):
 |---|---|
 | 0 | every comm file the check let in is in the comm folder (copied, or already there with the same bytes), and none was held back |
 | 1 | at least one comm file is not copied (walled seat, changed or linked source, other bytes at the target name, a linked seat folder, an I/O error), or the check held one back; the rest were copied |
-| 2 | nothing copied: bad arguments, the check refused or its output did not read cleanly, the tree changed or is a link, the wall list is missing or bad, `COMM_DIR` not absolute, or the comm folder missing, a link, unreadable, or no longer the folder held open |
+| 2 | nothing copied: bad arguments, the check refused or its output did not read cleanly, the tree changed or is a link, the wall list is missing or bad, `COMM_DIR` not absolute, or the comm folder missing, a link, unreadable, or no longer the folder held open (found before a later seat: nothing more copied) |
 
 ## The timed pull: exchange-pull
 
