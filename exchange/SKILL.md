@@ -65,6 +65,14 @@ Exit 0 written, 2 could not run.
 - `--max-item-bytes N` sets the rule 6 limit (default 1 GB, 10^9 bytes). A data item counts as
   the sum of its files.
 - `--side` picks which direction is inbound: `to-hl/` on HL, `to-<peer>/` on the peer.
+- Under `artifacts/<plane>/`, besides file items and `show-me/`, the lint accepts one more
+  shape: `comm/<seat>/<YYYY.MM.DD x Title Case Name>.md`, where a seat's Markdown for the owner
+  goes (`factory-machine artifact-dir PLANE comm SEAT`). `<seat>` is one path segment by
+  factory-machine's own seat rule, loaded from `factory-machine/bin/factory-machine` beside this
+  skill (missing, the lint cannot run on a tree with `comm/`: exit 2). Inside `<seat>/` only
+  regular files with an A5 name ending in exactly `.md` pass, each checked as a file item (size,
+  and on `to-hl/` rule 8). A file directly in `comm/`, a bad seat name or a folder in `<seat>/`
+  is rule 1; another name or extension is rule 4; a link, pipe or device is rule 1 as anywhere.
 
 ## Rule 7 through the push guard
 
@@ -267,6 +275,65 @@ rejects that folder too, since it may name nothing; rule 7's lines always name w
 When no folder surely holds the path, the whole pull is refused with exit 2. A link is never
 taken in. `exchange-pull` (next section) runs this check after each pull, and delivers nothing
 unless it exits 0.
+
+### Collect a peer's comm files: exchange-collect-comm
+
+A peer's Markdown for the owner arrives in `to-hl/artifacts/<plane>/comm/<seat>/`. To copy it to
+where the owner reads it on HL, run by hand (no timer runs it):
+
+```bash
+~/.claude/skills/exchange/bin/exchange-collect-comm ~/exchange/lmf
+```
+
+- It runs `exchange-pull-check` on the tree itself (`--peer`, `--planes`, `--terms`,
+  `--terms-via-push-guard` and `--push-guard-timeout` pass through) and reads it by the rules
+  above, more strictly: an exit other than 0 or 1, a line that is neither a defect line nor a
+  `take in:` line that decodes, a defect line after a `take in:` line, stderr text other than
+  the exit-1 summary alone, or a tree that changed while the check ran copies nothing.
+- It copies only files a `take in:` line names that lie at
+  `to-hl/artifacts/<plane>/comm/<seat>/` in the lint's comm shape (§ Check a tree), to
+  `${COMM_DIR:-~/Dropbox/remote-work/comm}/<seat>/<same name>`, the folder
+  `factory-machine artifact-dir PLANE comm SEAT` names on HL (its own `comm_root`; `COMM_DIR`
+  must be absolute). Other `take in:` files are left alone.
+- Each file's kind, size, inode and times are recorded before the check runs. The source is
+  opened part by part with `O_NOFOLLOW`, and `fstat` on the open file must show a regular file
+  with that size, inode and times, before and after the copy, which reads from that descriptor.
+- The target is made with `O_CREAT | O_EXCL`, mode 0600. It may make the `<seat>` folder (mode
+  0777 less the umask); a link at the seat folder or at the comm folder is never followed. A
+  link *above* the comm folder is allowed on purpose (`COMM_DIR` may sit under a linked folder);
+  the comm folder itself being a link is refused. A target name already there is never
+  overwritten: it reports `exists:` when it holds the same bytes, and skips with exit 1
+  otherwise. A copy that fails partway is removed. No source is ever deleted, moved or edited.
+- The comm folder is opened once and every copy is written through that open folder. Before
+  the copies, and again before each new seat folder is opened, the real path of the folder held
+  open (`/proc/self/fd`) must equal the path's resolved form and name the same folder; otherwise
+  nothing more is copied (exit 2; files copied before stay). The wall check is judged on that
+  real path, so the folder checked is the folder written to.
+- Known limit: each seat folder is opened once, and every later file of that seat is copied
+  through that open folder; the held comm folder is checked again only before a new seat folder.
+  So when a seat folder is renamed or moved between two files of one seat, the later files go to
+  where that folder now is, and their `copied:` line still names the old path. This needs write
+  access to the comm folder during the run. Until a check before each copy lands, run the
+  collector by hand only: no timer, no unattended wrapper.
+- A seat walled on the hub is refused. The wall list is session-lane's,
+  `${SESSION_LANE_WALLS:-~/.config/session-lane/walled-paths}` (`~` expanded, `#` comments,
+  `workspace:` entries ignored). A seat is walled when its name equals the last part of a listed
+  path in any of its forms (as written, `~` expanded, normalised, links resolved; any case; a
+  glob in any of those last parts matches too), so a listed link to `<dir>/Ada` walls the seat
+  `Ada`. It is also walled when its target folder lies at or under a listed path, normalised or
+  with links resolved, or a glob in one of those forms matches the folder or a parent (case as
+  the file system has it). Names and paths are compared in Unicode NFC, so a wall written in NFD
+  walls the same folder. A listed path whose links cannot be resolved (a link loop, a folder on
+  the way that cannot be searched) walls every seat. A missing or unreadable list, or a relative
+  entry, refuses every seat.
+- It prints `copied: <source> -> <target>`, `exists: <source> -> <target>` or
+  `skipped: <source>: <why>` per comm file, paths escaped as the lint escapes them.
+
+| Exit | Meaning |
+|---|---|
+| 0 | every comm file the check let in is in the comm folder (copied, or already there with the same bytes), and none was held back |
+| 1 | at least one comm file is not copied (walled seat, changed or linked source, other bytes at the target name, a linked seat folder, an I/O error), or the check held one back; the rest were copied |
+| 2 | nothing copied: bad arguments, the check refused or its output did not read cleanly, the tree changed or is a link, the wall list is missing or bad, `COMM_DIR` not absolute, or the comm folder missing, a link, unreadable, or no longer the folder held open (found before a later seat: nothing more copied) |
 
 ## The timed pull: exchange-pull
 

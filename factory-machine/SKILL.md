@@ -61,6 +61,9 @@ dir=$("$FM" artifact-dir alpha comm alpha-pm) || exit
   at `a` each date.
 - **The message names the full path** of the file in the comm folder, never a path inside a
   repository.
+- **A peer's file reaches HL** by the pull, then by hand: `exchange-collect-comm ~/exchange/<peer>`
+  copies each file the hub check lets in to the HL comm folder (exchange SKILL § Collect a peer's
+  comm files).
 
 ## The files
 
