@@ -63,9 +63,10 @@ Other modes:
                      Under Codex's prompt row, a blank row beyond its one gap
                      row above the footer is a typed newline (I-1023 r6).
                      A refusal writes one stderr line, "composer-clear: refused
-                     class=<no-box|status-row|box-text|box-space> len=<n>": the
-                     kind of row read as text and its length, never the text
-                     (I-1046). The send guard logs it.
+                     class=<no-box|status-row|box-text|box-space> len=<n>:
+                     <words>": the kind of row read as text, its length, and
+                     the same in words (CLASS_WORDS), never the text (I-1046).
+                     The send guard logs it.
   --describe         print "key=<Escape|Ctrl-C> screen=<one line>": what the
                      bottom of the screen shows and the key that would clear it
   --evidence         after the one line above, a second line for the log-only
@@ -151,7 +152,10 @@ _CREDITS = r"Now using usage credits(?: · " + _GOAL + r")?"
 # cc-statusline.sh: badge, session tag, AUTODEV, model and tokens, (pct%),
 # cache⌛hh:mm:ss, cc_location's "repo@branch[*] [wt:name]|[primary]|[!primary]",
 # spar:N%, the PM questions badge. A model name is capitalised words with an
-# optional version ("Opus 4.8", "Claude").
+# optional version ("Opus 4.8", "Claude"), or the raw model id the harness
+# shows for a model it has no display name for: "claude-" and lower-case
+# letters, digits, "-" and ".", with an optional bracketed suffix ("[1m]").
+_MODEL_ID = r"claude-[a-z0-9.-]+(?:\[[0-9]+[a-z]+\])?"
 _STATUS_LINE = (
     r"[^\w\s❯]{1,3}\s+"
     r"(?:AUTO-HANDOFF: (?:ARMED|DRY-RUN|OFF|NO PANE|UNREACHABLE)"
@@ -159,7 +163,7 @@ _STATUS_LINE = (
     r"|AUTO-RESUME @ (?:reset|(?:[A-Z][a-z]{2}\d{1,2} )?\d{1,2}(?::\d{2})?[ap]m))"
     r"(?:\s+⟨cc:[A-Za-z0-9._-]+⟩)?"
     r"(?:\s+AUTODEV)?"
-    r"\s+[A-Z][A-Za-z]*(?: [A-Z][A-Za-z]*)?(?: \d+(?:\.\d+)*)? " + _TOK +
+    r"\s+(?:[A-Z][A-Za-z]*(?: [A-Z][A-Za-z]*)?(?: \d+(?:\.\d+)*)?|" + _MODEL_ID + r") " + _TOK +
     r"(?: \(\d+(?:\.\d+)?%\))?"
     r"(?:\s+cache⌛\d{2}:\d{2}:\d{2})?"
     r"(?:\s+" + _NAME + r"@" + _BRANCH + r"\*? \[(?:wt:" + _NAME + r"|primary|!primary)\])?"
@@ -351,6 +355,19 @@ def claude_status_row(row):
     """True when `row`, a row under Claude's composer box, is one of its status rows."""
     s = row.strip()
     return not PROMPT.match(s) and any(r.fullmatch(s) for r in CLAUDE_STATUS)
+
+
+# What each refusal class saw, in words, for every line that reports one (the
+# send guard's log and stderr, the lane notices). Never the text itself: it may
+# be a person's draft. Lower-case ASCII words and ",:;()" only, so a reader can
+# take the words by their shape (mux-lib.sh's _mux_composer_read).
+CLASS_WORDS = {
+    "no-box": "no composer found (length %d)",
+    "status-row": "a row under the composer that is not a known status row (length %d);"
+                  " the composer itself may be empty: an unknown status row is the likely cause",
+    "box-text": "text in the composer (length %d)",
+    "box-space": "blank text in the composer (length %d)",
+}
 
 
 def squeeze(text):
@@ -548,7 +565,8 @@ def main(argv=None):
         lines, segs, idx = raw_rows(text)
         region, why = composer(lines, a.harness, a.expect, segs, idx, a.exact_spaces)
         if region is None:
-            print("composer-clear: refused class=%s len=%d" % why, file=sys.stderr)
+            print("composer-clear: refused class=%s len=%d: %s"
+                  % (why + (CLASS_WORDS[why[0]] % why[1],)), file=sys.stderr)
             return 1
         if a.region:
             # Blank rows stay in: the guard compares two reads by this text,
