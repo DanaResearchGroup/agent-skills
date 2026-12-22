@@ -636,6 +636,138 @@ for id in 'Claude-Opus-5-6' 'claude-Opus-5-6' 'CLAUDE-OPUS-5-6' 'claude opus 5 6
     "$(with_id "$lg" "$id" | lb_err --region --exact-spaces | sed 's/ len=.*//')" \
     "composer-clear: refused class=status-row"
 done
+# The id is bounded (I-1198): a letter after "claude-", and at most 64
+# characters without its bracket suffix.
+id64="claude-$(printf 'a%.0s' $(seq 57))"; id65="${id64}a"
+assert_eq "the 64-character id is 64 characters" "${#id64}" 64
+for id in "$id64" "${id64}[1m]"; do
+  assert_eq "an id of 64 characters reads empty: ${id:60}" \
+    "$(with_id "$lg" "$id" | lb --region --exact-spaces)" 0
+done
+for id in "$id65" "${id65}[1m]" 'claude-5-6' 'claude-.opus-5-6' 'claude--opus-5-6'; do
+  assert_contains "$id: the bad id is placed" "$(with_id "$lg" "$id")" "⟩  $id 420.6k"
+  assert_eq "a bad id refuses: $id" \
+    "$(with_id "$lg" "$id" | lb_err --region --exact-spaces | sed 's/ len=.*//')" \
+    "composer-clear: refused class=status-row"
+done
+
+echo "== G16: every background-work label of the harness is a status row (I-1198) =="
+# Claude Code 2.1.332 draws "⏵⏵ auto mode on · 2 background tasks · ↓ to manage"
+# under an empty composer; the guard knew only "N shells" there, so an idle seat
+# with background work was never handed off. bg_row puts a row in the place of
+# composer-clear-goal-shell's own background-work row.
+BG_FROM='⏵⏵ auto mode on · 1 shell · ↓ to manage$'
+bg_row() { sed "s|$BG_FROM|$1|" "$FX/composer-clear-goal-shell.txt"; }
+A='⏵⏵ auto mode on · '
+M=' · ↓ to manage'
+BG_OK=("${A}1 shell$M" "${A}2 shells$M" "${A}10 shells$M" "${A}1 monitor$M" "${A}3 monitors$M"
+       "${A}1 shell, 1 monitor$M" "${A}2 shells, 12 monitors$M"
+       "${A}1 background agent$M" "${A}2 background agents$M"
+       "${A}1 background task$M" "${A}2 background tasks$M"
+       "${A}1 scheduled task$M" "${A}3 scheduled tasks$M" "${A}1 team$M" "${A}2 teams$M"
+       "${A}1 background dynamic workflow$M" "${A}2 background dynamic workflows$M"
+       "${A}1 Artifact comment monitor$M" "${A}2 Artifact comment monitors$M"
+       "${A}1 MCP task$M" "${A}2 MCP tasks$M" "${A}1 MCP task · needs your input$M"
+       "${A}◇ 1 cloud session$M" "${A}◇ 2 cloud sessions$M"
+       "${A}◇ 1 cloud dynamic workflow$M" "${A}◇ 2 cloud dynamic workflows$M"
+       "${A}◆ ultraplan ready$M" "${A}◆ ultraplan ready · ↓ to view$M"
+       "${A}◇ ultraplan needs your input · ↓ to view$M" "${A}◇ ultraplan$M"
+       "${A}dreaming$M" "${A}auto-mode scan$M" "${A}saving memories$M"
+       "${A}1 background agent · ↓ to resume subagent"
+       "⏸ manual mode on · 2 background tasks$M" "⏸ plan mode on · 2 background tasks$M"
+       "⏵⏵ accept edits on · 2 background tasks$M" "⏵⏵ bypass permissions on · 2 background tasks$M"
+       "⏵⏵ don't ask on · 2 background tasks$M")
+for row in "${BG_OK[@]}"; do
+  assert_contains "the row is placed: $row" "$(bg_row "$row")" "  $row"
+  assert_eq "an empty composer over it reads empty: $row" "$(bg_row "$row" | lb --exact-spaces)" 0
+  assert_eq "a draft over it refuses: $row" \
+    "$(bg_row "$row" | sed 's/^❯$/❯ half a sentence/' | lb --exact-spaces)" 1
+done
+# Through the send guard, as the watcher sends: the incident's row takes /handoff.
+setup claude; bg_row "${A}2 background tasks$M" > "$SB/herdr/screen.txt"
+out=$(send herdr mux_send_line /handoff)
+assert_eq "the incident's row: the empty composer takes /handoff" "${out%% *}" 0
+assert_eq "the incident's row: exactly the line is typed" "$(typed)" "RUN /handoff"
+sandbox_rm
+# Still refused: the row typed in the composer, a word more, words the harness
+# never draws, a count and a noun that disagree, a slash command beside it, a
+# working session's hint, and a hint that belongs to another label.
+row="${A}2 background tasks$M"
+assert_eq "the row typed in the composer refuses" \
+  "$(bg_row "${A}1 shell$M" | sed "s|^❯\$|❯ $row|" | lb_err --exact-spaces | sed 's/ len=.*//')" \
+  "composer-clear: refused class=box-text"
+for row in "${A}2 background tasks$M please" "${A}2 background tasks please$M" \
+           "${A}2 background widgets$M" "${A}3 things to do$M" "${A}2 shell$M" "${A}1 shells$M" \
+           "${A}1 background tasks$M" "${A}2 background task$M" "${A}0 shells$M" \
+           "${A}01 shells$M" "${A}1 shell, 2 monitor$M" "${A}1 monitor, 1 shell$M" \
+           "/compact ${A}2 background tasks$M" "${A}2 background tasks$M /compact" \
+           "${A}2 background tasks · esc to interrupt$M" "${A}2 background tasks · esc to interrupt" \
+           "${A}2 background tasks" "${A}2 background tasks · ↓ to view$M" \
+           "${A}2 background tasks · needs your input · needs your input$M" \
+           "${A}ultraplan ready$M" "${A}◇ ultraplan ready$M" "${A}1 cloud session$M" \
+           "${A}◆ 1 cloud session$M" "⏵⏵ some mode on · 2 background tasks$M" \
+           "${A}2 background tasks · ↓ to stop"; do
+  assert_contains "the row is placed: $row" "$(bg_row "$row")" "  $row"
+  assert_eq "an unknown row refuses as a status row: $row" \
+    "$(bg_row "$row" | lb_err --exact-spaces | sed 's/ len=.*//')" \
+    "composer-clear: refused class=status-row"
+done
+
+echo "== G17: Claude's context notices at the right end of the status row (I-1198) =="
+# "58% context used" was read live at the right end of the status row of an idle
+# seat and refused as a row of typed text. cn_row puts a notice where
+# composer-live-credits has its credits notice, after $2 pad spaces: under 24
+# glue it to the status line, 24 or more split it off (GLUE_SPACES).
+cn_row() { sed "s|\[!primary\] *$NOTICE\$|[!primary]$2$1|" "$cr"; }
+GOALM="◎ /goal active (5d)"
+CN_OK=("58% context used" "0% context used" "100% context used"
+       "58% context used · /model opus[1m]" "58% context used · /model sonnet[1m]"
+       "12% until auto-compact" "100% until auto-compact" "12% until auto-compact · /model opus[1m]"
+       "auto-compact next" "auto-compact next · /model sonnet[1m]"
+       "Context low (8% remaining)" "Context low (8% remaining) · /compact to free up space"
+       "Context low (8% remaining) · /model opus[1m]" "58% context used · $GOALM"
+       "Context low (8% remaining) · /compact to free up space · $GOALM"
+       "~50k uncached · /clear to start fresh" "~526k uncached · /clear to start fresh"
+       "~1052k uncached · /clear to start fresh")
+for n in "${CN_OK[@]}"; do
+  for pad in 1 23 30; do
+    sp=$(printf '%*s' "$pad" '')
+    assert_contains "pad $pad: the notice is placed: $n" "$(cn_row "$n" "$sp")" "[!primary]$sp$n"
+    assert_eq "pad $pad: an empty composer reads empty: $n" \
+      "$(cn_row "$n" "$sp" | lb --region --harness claude --exact-spaces)" 0
+    assert_eq "pad $pad: a draft over it refuses: $n" \
+      "$(cn_row "$n" "$sp" | sed $'s/^❯ $/❯ half a sentence/' |
+         lb_err --region --harness claude --exact-spaces | sed 's/ len=.*//')" \
+      "composer-clear: refused class=box-text"
+  done
+done
+n="58% context used"
+assert_eq "the notice typed in the composer refuses as box text" \
+  "$(twin composer-live-credits "$n" | lb_err --region --harness claude --exact-spaces |
+     sed 's/ len=.*//')" "composer-clear: refused class=box-text"
+# Still refused, glued and split off: a percent over 100 or without "%", a
+# decimal, other words after the " · ", prose beside the notice, and the
+# uncached notice in a form the harness does not draw (the inferred
+# "526.4k uncached" has no "~" and a decimal; under 50k it is not drawn).
+for n in "101% context used" "58 context used" "58.5% context used" "058% context used" \
+         "58% context used · /model haiku[1m]" "58% context used · please" \
+         "58% context used · /compact to free up space" "58% context used and prose" \
+         "some prose 58% context used" "0% until auto-compact" "101% until auto-compact" \
+         "auto-compact next · /compact to free up space" "auto-compact now" \
+         "Context low (101% remaining)" "Context low (8%) remaining" "Context low (8 remaining)" \
+         "Context low (8% remaining) · /clear" "Context low (8% remaining) · prose" \
+         "526.4k uncached · /clear to start fresh" "~526.4k uncached · /clear to start fresh" \
+         "~49k uncached · /clear to start fresh" "~526k uncached" \
+         "~526k uncached · /compact to free up space" "~526k uncached · /clear to start fresh · $GOALM" \
+         "58% context used · prose · $GOALM" "/compact 58% context used"; do
+  for pad in 1 30; do
+    sp=$(printf '%*s' "$pad" '')
+    assert_contains "pad $pad: the row is placed: $n" "$(cn_row "$n" "$sp")" "[!primary]$sp$n"
+    assert_eq "pad $pad: an unknown notice refuses as a status row: $n" \
+      "$(cn_row "$n" "$sp" | lb_err --region --harness claude --exact-spaces | sed 's/ len=.*//')" \
+      "composer-clear: refused class=status-row"
+  done
+done
 
 echo "== G15: a refusal says what it saw in words, with its length, never the text =="
 MK=zebracorn   # a marker word placed in the text; it must reach no output
@@ -745,6 +877,78 @@ with_id "$lg" claude-opus-5-6 > "$SB/herdr/screen.txt"
 out=$(send herdr mux_send_line /handoff)
 assert_eq "V4: the send to the empty composer refuses" "${out%% *}" 3
 assert_eq "V4: nothing typed" "$(typed)" ""
+sandbox_rm
+
+echo "== V5: without each new alternative, a G16 or G14 case fails =="
+# Take one alternative out of a sandbox copy of limit-banner.py at a time: the
+# row G16 reads as empty refuses again, or the id G14 refuses reads as empty.
+setup claude
+V5_SED=('s/ + r"(?:, " + _count("monitor") + r")?",/,/'
+        '/^    _count("monitor"),$/d' '/^    _count("background agent"),$/d'
+        '/^    _count("background task"),$/d' '/^    _count("scheduled task"),$/d'
+        '/^    _count("team"),$/d' '/^    _count("background dynamic workflow"),$/d'
+        '/^    _count("Artifact comment monitor"),$/d' '/^    _count("MCP task"),$/d'
+        '/^    r"◇ " + _count("cloud session"),$/d'
+        '/^    r"◇ " + _count("cloud dynamic workflow"),$/d'
+        '/^    r"dreaming",$/d' '/^    r"auto-mode scan",$/d' '/^    r"saving memories",$/d'
+        's/◆ ultraplan ready|//' 's/◇ ultraplan needs your input|//' 's/|◇ ultraplan)/)/'
+        's/(?: · ↓ to view)?//' 's/^_NEEDS_INPUT = .*/_NEEDS_INPUT = r""/'
+        's/|resume subagent//' "s/|don't ask//" 's/|manual mode//')
+V5_ROW=("${A}1 shell, 1 monitor$M" "${A}3 monitors$M" "${A}1 background agent$M"
+        "${A}2 background tasks$M" "${A}1 scheduled task$M" "${A}2 teams$M"
+        "${A}1 background dynamic workflow$M" "${A}2 Artifact comment monitors$M"
+        "${A}1 MCP task$M" "${A}◇ 2 cloud sessions$M" "${A}◇ 1 cloud dynamic workflow$M"
+        "${A}dreaming$M" "${A}auto-mode scan$M" "${A}saving memories$M"
+        "${A}◆ ultraplan ready$M" "${A}◇ ultraplan needs your input · ↓ to view$M"
+        "${A}◇ ultraplan$M" "${A}◆ ultraplan ready · ↓ to view$M"
+        "${A}1 MCP task · needs your input$M" "${A}1 background agent · ↓ to resume subagent"
+        "⏵⏵ don't ask on · 2 background tasks$M" "⏸ manual mode on · 2 background tasks$M")
+assert_eq "V5: one row per patch" "${#V5_ROW[@]}" "${#V5_SED[@]}"
+for i in "${!V5_SED[@]}"; do
+  cp "$SKILL_DIR/bin/limit-banner.py" "$BIN/limit-banner.py"
+  sed -i "${V5_SED[$i]}" "$BIN/limit-banner.py"
+  cmp -s "$SKILL_DIR/bin/limit-banner.py" "$BIN/limit-banner.py" &&
+    _fail "V5: the patch did not apply: ${V5_SED[$i]}" ""
+  # The class, not the exit code: a patch that broke the file would exit 1 too.
+  assert_eq "V5 without [${V5_SED[$i]}]: the row refuses: ${V5_ROW[$i]}" \
+    "$(bg_row "${V5_ROW[$i]}" | python3 "$BIN/limit-banner.py" --composer-clear --exact-spaces \
+       2>&1 >/dev/null | sed 's/ len=.*//')" "composer-clear: refused class=status-row"
+done
+# The context notices (G17): each alternative, glued (pad 1) or split off (pad 30).
+CN_SED=('/^    _PCT + r" context used",$/d' '/until auto-compact",$/d' '/^    r"auto-compact next",$/d'
+        's/^_MODEL_HINT = .*/_MODEL_HINT = r""/' 's/ + r"|" + _CONTEXT_LOW + r")"/ + r")"/'
+        's/|\/compact to free up space//' 's/^_GOAL_JOINT = .*/_GOAL_JOINT = r""/'
+        's/ + r"|" + _UNCACHED//' 's/ + r"|" + _CONTEXT_NOTICE + r"))?")/ + r"))?")/'
+        '/^    _CONTEXT_NOTICE,$/d')
+CN_PAD=(30 30 30 30 30 30 30 30 1 30)
+CN_ROW=("58% context used" "12% until auto-compact" "auto-compact next"
+        "58% context used · /model opus[1m]" "Context low (8% remaining)"
+        "Context low (8% remaining) · /compact to free up space" "58% context used · $GOALM"
+        "~526k uncached · /clear to start fresh" "58% context used" "58% context used")
+assert_eq "V5: one notice and one pad per patch" "${#CN_ROW[@]} ${#CN_PAD[@]}" \
+  "${#CN_SED[@]} ${#CN_SED[@]}"
+for i in "${!CN_SED[@]}"; do
+  cp "$SKILL_DIR/bin/limit-banner.py" "$BIN/limit-banner.py"
+  sed -i "${CN_SED[$i]}" "$BIN/limit-banner.py"
+  cmp -s "$SKILL_DIR/bin/limit-banner.py" "$BIN/limit-banner.py" &&
+    _fail "V5: the patch did not apply: ${CN_SED[$i]}" ""
+  sp=$(printf '%*s' "${CN_PAD[$i]}" '')
+  assert_eq "V5 without [${CN_SED[$i]}]: pad ${CN_PAD[$i]}, the notice refuses: ${CN_ROW[$i]}" \
+    "$(cn_row "${CN_ROW[$i]}" "$sp" |
+       python3 "$BIN/limit-banner.py" --composer-clear --region --harness claude --exact-spaces \
+       2>&1 >/dev/null | sed 's/ len=.*//')" "composer-clear: refused class=status-row"
+done
+# The id's bounds: the first letter, and the length.
+for case in 's/claude-\[a-z\]\[a-z0-9.-\]/claude-[a-z0-9.-][a-z0-9.-]/|claude-5-6' \
+            's/{0,56}/*/|'"$id65"; do
+  cp "$SKILL_DIR/bin/limit-banner.py" "$BIN/limit-banner.py"
+  sed -i "${case%%|*}" "$BIN/limit-banner.py"
+  cmp -s "$SKILL_DIR/bin/limit-banner.py" "$BIN/limit-banner.py" &&
+    _fail "V5: the patch did not apply: ${case%%|*}" ""
+  assert_eq "V5 without [${case%%|*}]: the bad id reads empty" \
+    "$(with_id "$lg" "${case#*|}" |
+       python3 "$BIN/limit-banner.py" --composer-clear --region --exact-spaces >/dev/null 2>&1; echo $?)" 0
+done
 sandbox_rm
 
 finish

@@ -149,13 +149,34 @@ _GOAL = r"◎ /goal (?:active|paused)(?: \(\d+[smhdw]\))?"
 # (I-1061). It is read, never sent. Like the "new task?" notice (I-1046), a
 # running /goal marker follows it, joined by " · ".
 _CREDITS = r"Now using usage credits(?: · " + _GOAL + r")?"
+# Claude Code's context notices, drawn at the right end of the status row the
+# same way (I-1198), each in its exact words. From 2.1.332's bundle: `mee`
+# writes the token warning, a notification that a /goal marker follows with
+# " · "; its hint is `v8e("warning")`, a /model command for a 1M-context model,
+# or "/compact to free up space" after "Context low". `sut` writes the uncached
+# notice, at 50k tokens or more. A percent is a whole number from 0 to 100.
+_PCT = r"(?:100|[1-9]?\d)%"
+_MODEL_1M = r"/model (?:opus|sonnet)\[1m\]"
+_MODEL_HINT = r"(?: · " + _MODEL_1M + r")?"
+_CONTEXT_WARNING = r"(?:" + r"|".join((
+    _PCT + r" context used",
+    r"(?:100|[1-9]\d?)% until auto-compact",
+    r"auto-compact next",
+)) + r")" + _MODEL_HINT
+_CONTEXT_LOW = (r"Context low \(" + _PCT + r" remaining\)"
+                r"(?: · (?:" + _MODEL_1M + r"|/compact to free up space))?")
+_GOAL_JOINT = r"(?: · " + _GOAL + r")?"
+_UNCACHED = r"~(?:[5-9]\d|[1-9]\d{2,3})k uncached · /clear to start fresh"
+_CONTEXT_NOTICE = (r"(?:(?:" + _CONTEXT_WARNING + r"|" + _CONTEXT_LOW + r")" + _GOAL_JOINT
+                   + r"|" + _UNCACHED + r")")
 # cc-statusline.sh: badge, session tag, AUTODEV, model and tokens, (pct%),
 # cache⌛hh:mm:ss, cc_location's "repo@branch[*] [wt:name]|[primary]|[!primary]",
 # spar:N%, the PM questions badge. A model name is capitalised words with an
 # optional version ("Opus 4.8", "Claude"), or the raw model id the harness
-# shows for a model it has no display name for: "claude-" and lower-case
-# letters, digits, "-" and ".", with an optional bracketed suffix ("[1m]").
-_MODEL_ID = r"claude-[a-z0-9.-]+(?:\[[0-9]+[a-z]+\])?"
+# shows for a model it has no display name for: "claude-", a lower-case letter,
+# then lower-case letters, digits, "-" and ".", at most 64 characters in all,
+# with an optional bracketed suffix ("[1m]") (I-1198).
+_MODEL_ID = r"claude-[a-z][a-z0-9.-]{0,56}(?:\[[0-9]+[a-z]+\])?"
 _STATUS_LINE = (
     r"[^\w\s❯]{1,3}\s+"
     r"(?:AUTO-HANDOFF: (?:ARMED|DRY-RUN|OFF|NO PANE|UNREACHABLE)"
@@ -169,9 +190,9 @@ _STATUS_LINE = (
     r"(?:\s+" + _NAME + r"@" + _BRANCH + r"\*? \[(?:wt:" + _NAME + r"|primary|!primary)\])?"
     r"(?:\s+spar:\d+(?:\.\d+)?%)?"
     r"(?:\s+❓ \d+ Qs(?: — WAITING ON YOU)?)?"
-    # the /goal marker or the credits notice, right-aligned on the same row
-    # (I-495, I-1061)
-    r"(?:\s+(?:" + _GOAL + r"|" + _CREDITS + r"))?")
+    # the /goal marker, the credits notice or a context notice, right-aligned
+    # on the same row (I-495, I-1061, I-1198)
+    r"(?:\s+(?:" + _GOAL + r"|" + _CREDITS + r"|" + _CONTEXT_NOTICE + r"))?")
 # cc-context-bar.sh: the bar (colour cells read as spaces; NO_COLOR letters,
 # "." free, "#"/"╱" buffer), then up to four "■ name size" legend items (with an
 # ellipsis after them), "used/window" and the no-snapshot hint. It draws a
@@ -182,13 +203,48 @@ _CONTEXT_BAR = (
     r"(?:(?:[MmSTPIAO.#]+|╱+)\s+)?"
     r"(?:" + _BAR_ITEM + r"(?: · " + _BAR_ITEM + r"){0,3}(?: …)?\s+)?"
     + _TOK + "/" + _TOK + r"(?: · run /context for categories)?")
+# The mode row while work runs in the background (I-495, I-1198): the mode, the
+# work's label, then the hint. Taken from Claude Code 2.1.332's bundle, where
+# `ron` and `Kkt` write the label, `$ee` adds "needs your input" or, for one
+# ultraplan, "↓ to view", and the footer `zpt` puts the row together; check
+# them again at each harness update. A count and its noun agree in number.
+_PLURAL = r"(?:[2-9]|[1-9]\d+)"
+
+
+def _count(noun):
+    """'1 <noun>' or '<N> <noun>s' for N of 2 or more."""
+    return r"(?:1 " + noun + r"|" + _PLURAL + r" " + noun + r"s)"
+
+
+_NEEDS_INPUT = r"(?: · needs your input)?"
+_BG_LABEL = r"(?:" + r"|".join((
+    _count("shell") + r"(?:, " + _count("monitor") + r")?",
+    _count("monitor"),
+    _count("background agent"),
+    _count("background task"),
+    _count("scheduled task"),
+    _count("team"),
+    _count("background dynamic workflow"),
+    _count("Artifact comment monitor"),
+    _count("MCP task"),
+    r"◇ " + _count("cloud session"),
+    r"◇ " + _count("cloud dynamic workflow"),
+    r"dreaming",
+    r"auto-mode scan",
+    r"saving memories",
+)) + r")" + _NEEDS_INPUT
+_ULTRAPLAN = r"(?:◆ ultraplan ready|◇ ultraplan needs your input|◇ ultraplan)" + _NEEDS_INPUT
+_BG_ROW = (
+    r"(?:[⏵⏸]{1,2} )?"
+    r"(?:auto mode|accept edits|plan mode|bypass permissions|don't ask|manual mode) on · "
+    r"(?:" + _BG_LABEL + r"|" + _ULTRAPLAN + r"(?: · ↓ to view)?)"
+    r" · ↓ to (?:manage|resume subagent)")
 CLAUDE_STATUS = tuple(re.compile(p) for p in (
     _STATUS_LINE,
     _CONTEXT_BAR,
     r"(?:[⏵⏸]{1,2} )?(?:auto mode|accept edits|plan mode|bypass permissions) on"
-    r"(?: \(shift\+tab to cycle\)(?: · ← for agents)?"
-    # with background shells the hint is replaced by their count (I-495)
-    r"| · \d+ shells? · ↓ to manage)",
+    r" \(shift\+tab to cycle\)(?: · ← for agents)?",
+    _BG_ROW,
     r"\? for shortcuts",
     r"✔ Update installed · Restart to apply",
     # the notice, split off the status row; with a /goal running, the marker
@@ -200,6 +256,8 @@ CLAUDE_STATUS = tuple(re.compile(p) for p in (
     _GOAL,
     # the credits notice split off the same way (I-1061)
     _CREDITS,
+    # a context notice split off the same way (I-1198)
+    _CONTEXT_NOTICE,
 ))
 
 # herdr's unwrapped read can glue a full-width row to the next one, so the
