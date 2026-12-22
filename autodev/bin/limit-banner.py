@@ -344,6 +344,11 @@ TALK = re.compile(r"[●·✢✳✶✻✽]\s")
 # An earlier slash command, and the first row of its result right under it.
 COMMAND = re.compile(r"❯\s/\S")
 RESULT = re.compile(r"\s*⎿")
+# The upper rule run into the first row of a draft: the prompt glyph, the shell
+# mode's "!", or the draft's indent, right after a rule sign. When that row ends in
+# a rule sign too, the two read as one titled rule (I-1208).
+RULE_DRAFT = re.compile(r"─(?:[❯!]\s|\s\s)")
+RULE_RUN = re.compile(r"─{20,}")
 TAIL_RULE = re.compile(r"(?<=[^─\s])(─{20,}\s*)$")
 # Whitespace other than a plain space (a tab, U+3000, a no-break space): the
 # harness draws none inside its composer box, so it is typed (I-1023 r5).
@@ -357,13 +362,53 @@ PROMPT_SEP = re.compile(r"^( *❯)\u00a0")
 
 
 def columns(text):
-    """The number of terminal columns `text` takes."""
-    return sum(0 if unicodedata.category(c) in ("Mn", "Me", "Cf")
-               else 2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text)
+    """(fewest, most) terminal columns `text` takes. They differ where terminals do:
+    at a sign made of several code points (joined signs, a skin tone, U+FE0F), a
+    combining letter, a code point this Python does not know (I-1208)."""
+    fewest = most = 0
+    joined = False
+    for c in unicodedata.normalize("NFC", text):
+        kind = unicodedata.category(c)
+        width = 2 if unicodedata.east_asian_width(c) in "WF" or kind == "Cn" else 1
+        if kind in ("Mn", "Me", "Cf"):
+            most += c == "\ufe0f"
+        else:
+            most += width
+            if not (joined or kind in ("Mc", "Cn") or "\u1160" <= c <= "\u11ff"
+                    or "\U0001f3fb" <= c <= "\U0001f3ff"):
+                fewest += width
+        joined = c == "\u200d" or unicodedata.combining(c) == 9   # a joiner, a virama
+    return fewest, most
+
+
+def at_column_0(head, width):
+    """Whether what follows `head` in its raw row can start at column 0 of a pane
+    `width` columns wide: a whole number of panes fits what `head` takes."""
+    fewest, most = columns(head)
+    return most // width * width >= fewest
+
+
+def upper_edge(head, row, width):
+    """Whether `row`, a TITLED_RULE that follows `head` in its raw row, is or ends in
+    a rule at column 0. A rule that starts the raw row is one. Any other is glued to
+    the text before it, so it needs proof: no row of a draft is a pane wide, for the
+    harness wraps it 4 columns before the pane's edge. The rule must be able to be a
+    pane wide, and with the text since the last rule sign before it, it must take a
+    pane at the fewest. The width of the text before it is not needed (I-1208)."""
+    if not head and row[0] == "─" and not RULE_DRAFT.search(row):
+        return True
+    for m in RULE_RUN.finditer(row):
+        before, rule = head + row[:m.start()], row[m.start():]
+        # Only an indent before it: the run then holds a full row and the edge.
+        glued = before.strip() or columns(before + rule)[1] >= 2 * width
+        if (glued and not RULE_DRAFT.search(rule) and columns(rule)[1] >= width
+                and columns(before[before.rfind("─") + 1:] + rule)[0] >= width):
+            return True
+    return False
 
 
 def segments(text):
-    """(piece, column it starts at in its raw row) for every row split into the
+    """(piece, the text before it in its raw row) for every row split into the
     screen's rows, raw: trailing whitespace is kept (each glue run stays on the row
     before it) and blank rows are kept too."""
     out = []
@@ -371,7 +416,7 @@ def segments(text):
         body = raw.rstrip()
         pieces = GLUE_SPACES.split(body)
         seps = pieces[1::2] + [raw[len(body):]]
-        col = 0
+        head = ""
         for i, part in enumerate(p + s for p, s in zip(pieces[0::2], seps)):
             m = LEAD_RULE.match(part)
             if not m and i == 0:
@@ -382,15 +427,14 @@ def segments(text):
                 m = TAIL_RULE.search(part)
                 cut = m.start() if m else 0
             if cut:
-                out.append((part[:cut], col))
-                col += columns(part[:cut])
-            out.append((part[cut:], col))
-            col += columns(part[cut:])
+                out.append((part[:cut], head))
+            out.append((part[cut:], head + part[:cut]))
+            head += part
     return out
 
 
 def raw_rows(text):
-    """(rows, their columns, raw segments, index of each row in the segments).
+    """(rows, their heads (segments), raw segments, index of each row in the segments).
     The rows are the segments that are not blank, without trailing whitespace."""
     segs = segments(text)
     idx = [i for i, (r, _) in enumerate(segs) if r.strip()]
@@ -425,14 +469,14 @@ def typed_length(rows_, glyph):
     return len(text[len(glyph):].strip() if text.startswith(glyph) else text)
 
 
-def composer_box(lines, cols):
-    """(upper rule, lower rule) indexes of the live composer box, or None. `cols`
-    holds the column each row starts at in its raw row (raw_rows).
+def composer_box(lines, heads):
+    """(upper rule, lower rule) indexes of the live composer box, or None. `heads`
+    holds the text before each row in its raw row (raw_rows).
 
     An edge is a rule at column 0 of the pane. The harness indents every row of a
     draft, so an indented rule is a draft's or the conversation's, never an edge
-    (I-1208). A row glued to the one before it starts at column 0 when a whole
-    number of pane widths stands before it; the lower rule is one pane wide.
+    (I-1208). The lower rule is one pane wide, which tells where a row glued to
+    the one before it starts (at_column_0, upper_edge).
 
     Should a draft hold a rule at column 0 with a prompt row under it, that pair
     reads as an empty box inside the real one. So of the edges in range with a
@@ -442,15 +486,13 @@ def composer_box(lines, cols):
     n = len(lines)
     for lo in range(n - 1, max(-1, n - 2 - MAX_STATUS), -1):
         width = len(lines[lo])
-        if lines[lo][0] != "─" or not RULE.match(lines[lo]) or cols[lo] % width:
+        if lines[lo][0] != "─" or not RULE.match(lines[lo]) or not at_column_0(heads[lo], width):
             continue
         hi = None
         for k in range(lo - 1, max(-1, lo - 2 - MAX_COMPOSER), -1):
-            if cols[k] % width:
-                continue
-            if hi is not None and TALK.match(lines[k]):
+            if hi is not None and TALK.match(lines[k]) and at_column_0(heads[k], width):
                 break
-            if lines[k][0] != "─" or not TITLED_RULE.match(lines[k]):
+            if not TITLED_RULE.match(lines[k]) or not upper_edge(heads[k], lines[k], width):
                 continue
             first = lines[k + 1]
             if PROMPT.match(first) and not OPTION.match(first):
@@ -522,7 +564,7 @@ def squeeze(text):
     return re.sub(r"\s+", "", text)
 
 
-def composer(lines, cols, harness, expect=None, segs=None, idx=None, exact=False):
+def composer(lines, heads, harness, expect=None, segs=None, idx=None, exact=False):
     """(region, None): the composer region rows when the composer is empty (or
     holds exactly `expect`). Else (None, (class, length)), naming what was read
     as text, for the log, which never gets the text itself:
@@ -533,7 +575,7 @@ def composer(lines, cols, harness, expect=None, segs=None, idx=None, exact=False
     with the length of that row, or of the text (0 for no-box). `segs` and
     `idx` (raw_rows) add the whitespace-only draft checks."""
     if harness in ("claude", "any"):
-        box = composer_box(lines, cols)
+        box = composer_box(lines, heads)
         if box:
             bad = next((r for r in lines[box[1] + 1:] if not claude_status_row(r)), None)
             if bad is not None:
@@ -576,9 +618,9 @@ def composer(lines, cols, harness, expect=None, segs=None, idx=None, exact=False
     return lines[found[0]:], None
 
 
-def live_banner(lines, cols, extra=()):
+def live_banner(lines, heads, extra=()):
     """(banner match, trailer rows) when the newest content is a banner, else (None, reason)."""
-    box = composer_box(lines, cols)
+    box = composer_box(lines, heads)
     if box is None:
         return None, "no-composer"
     trailer = []
@@ -704,13 +746,13 @@ def main(argv=None):
     a = ap.parse_args(argv)
     now = a.now if a.now is not None else time.time()
     text = sys.stdin.read()
-    lines, cols, segs, idx = raw_rows(text)
+    lines, heads, segs, idx = raw_rows(text)
 
     if a.describe:
         print(describe(lines))
         return 0
     if a.composer_clear:
-        region, why = composer(lines, cols, a.harness, a.expect, segs, idx, a.exact_spaces)
+        region, why = composer(lines, heads, a.harness, a.expect, segs, idx, a.exact_spaces)
         if region is None:
             print("composer-clear: refused class=%s len=%d: %s"
                   % (why + (CLASS_WORDS[why[0]] % why[1],)), file=sys.stderr)
@@ -722,7 +764,7 @@ def main(argv=None):
             print("\n".join(r.rstrip() for r in segs[start:]).rstrip("\n"))
         return 0
 
-    m, rest = live_banner(lines, cols)
+    m, rest = live_banner(lines, heads)
     if m is None:
         reason = rest if any(ANY_BANNER.search(s) for s in lines) else "no-banner"
         print("none reason=%s" % reason)
