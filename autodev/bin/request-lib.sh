@@ -99,6 +99,79 @@ reload_handoff_delivered() { # $1 = state, $2 = sid, $3 = marker
   [ "$got" = "$want" ]
 }
 
+# Prints new-handoff-request or new-handoff when the session filed a handoff
+# request, or wrote a handoff, after the marker; 1 otherwise. Both reload
+# markers (reload-pending and reload-owed) are retired by this.
+reload_newer_handoff_reason() { # $1 = state, $2 = handoffs, $3 = sid, $4 = marker
+  if [ -f "$1/$3.handoff-request" ] && [ "$1/$3.handoff-request" -nt "$4" ]; then
+    printf 'new-handoff-request\n'
+    return 0
+  fi
+  if [ -f "$2/.latest.$3" ] && [ "$2/.latest.$3" -nt "$4" ]; then
+    printf 'new-handoff\n'
+    return 0
+  fi
+  return 1
+}
+
+# <sid>.reload-owed (I-1201): the watcher sent /compact, its wait ended before
+# the compaction did, and so the reload line is owed once the compaction ends.
+# reload-pending cannot say this: the sweep types on it at once. The format is
+# a contract with another tool:
+#   line 1  epoch seconds when /compact was sent (the clock of <sid>.compacted)
+#   line 2  the reload line, exactly as reload-pending holds it
+# It is valid for RELOAD_OWED_TTL seconds from line 1, or from the file's mtime
+# when line 1 is not a whole number or lies in the future.
+RELOAD_OWED_TTL=3600
+
+# _reload_owed_read <file> [now]: sets owed_since (line 1, or empty) and
+# owed_anchor (the time the validity counts from). 1 when the file is gone.
+_reload_owed_read() {
+  local f=$1 now=${2:-} mt
+  owed_since=""; owed_anchor=""
+  [ -f "$f" ] || return 1
+  [ -n "$now" ] || now=$(date +%s)
+  mt=$(date -r "$f" +%s 2>/dev/null) || mt=$now
+  owed_since=$(head -n 1 "$f" 2>/dev/null) || owed_since=""
+  case "$owed_since" in
+    ''|*[!0-9]*) owed_since="" ;;
+    *) if [ "${#owed_since}" -gt 12 ] || [ $(( 10#$owed_since )) -gt "$now" ]; then
+         owed_since=""
+       else
+         owed_since=$(( 10#$owed_since ))
+       fi ;;
+  esac
+  owed_anchor=${owed_since:-$mt}
+  return 0
+}
+
+# What an owed reload needs now. Read-only; the watcher acts on it under the
+# cycle lock, the sweep reads it to decide whether to wake the watcher.
+#   compacted            the compaction ended after line 1, inside the window:
+#                        promote it to reload-pending
+#   new-handoff-request  retired (reload_newer_handoff_reason)
+#   new-handoff          retired
+#   expired              the window closed with no compaction
+#   waiting              the compaction has not ended: send nothing else
+# 1 when there is no marker.
+reload_owed_status() { # $1 = state, $2 = handoffs, $3 = sid, [$4 = now]
+  local state=$1 handoffs=$2 sid=$3 f="$1/$3.reload-owed" now=${4:-} cv
+  [ -n "$now" ] || now=$(date +%s)
+  _reload_owed_read "$f" "$now" || return 1
+  cv=$(head -n 1 "$state/$sid.compacted" 2>/dev/null) || cv=""
+  case "$cv" in ''|*[!0-9]*) cv=0 ;; esac
+  [ "${#cv}" -le 12 ] || cv=0
+  cv=$(( 10#$cv ))
+  if [ "$cv" -gt "$owed_anchor" ] && [ "$cv" -lt $(( owed_anchor + RELOAD_OWED_TTL )) ]; then
+    printf 'compacted\n'; return 0
+  fi
+  reload_newer_handoff_reason "$state" "$handoffs" "$sid" "$f" && return 0
+  if [ "$now" -ge $(( owed_anchor + RELOAD_OWED_TTL )) ]; then
+    printf 'expired\n'; return 0
+  fi
+  printf 'waiting\n'
+}
+
 # A refused post-compaction reload is obsolete once its session has filed or
 # written a newer handoff, or has completed a turn, after the hook's proof
 # record, that the compaction's own SessionStart hook gave this handoff
@@ -108,14 +181,7 @@ reload_handoff_delivered() { # $1 = state, $2 = sid, $3 = marker
 # watcher and the sweeper so they agree on when a durable retry is superseded.
 reload_marker_retire_reason() { # $1 = state, $2 = handoffs, $3 = sid, $4 = marker
   local state=$1 handoffs=$2 sid=$3 marker=$4
-  if [ -f "$state/$sid.handoff-request" ] && [ "$state/$sid.handoff-request" -nt "$marker" ]; then
-    printf 'new-handoff-request\n'
-    return 0
-  fi
-  if [ -f "$handoffs/.latest.$sid" ] && [ "$handoffs/.latest.$sid" -nt "$marker" ]; then
-    printf 'new-handoff\n'
-    return 0
-  fi
+  reload_newer_handoff_reason "$state" "$handoffs" "$sid" "$marker" && return 0
   # The turn must also have ended after the proof record: the hook writes
   # .compacted, then .compact-handoff, and the watcher can save the marker
   # between the two, so an .idle newer than the marker can still predate the

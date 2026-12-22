@@ -25,10 +25,13 @@ setup() {
   printf '%s\n' "$H" > "$AUTODEV_HOME/handoffs/.latest.$SID"
 }
 
+# The /handoff turn never ends: a counted failure. A /compact whose wait ends
+# first is not counted; it leaves reload-owed (test-reload-owed.sh, I-1201).
 run_failing_cycle() {
-  : > "$STATE/$SID.compact-request"
+  : > "$STATE/$SID.handoff-request"
   rm -f "$STATE/$SID.cooldown"
-  bash "$BIN/auto-handoff-watch.sh" "$SID" >/dev/null 2>&1
+  touch -d '1 hour ago' "$AUTODEV_HOME/handoffs/.latest.$SID"
+  AUTODEV_WAIT_IDLE=2 bash "$BIN/auto-handoff-watch.sh" "$SID" >/dev/null 2>&1
 }
 
 echo "== an aborted cycle leaves evidence =="

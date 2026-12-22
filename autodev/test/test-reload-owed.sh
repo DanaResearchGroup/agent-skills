@@ -1,0 +1,253 @@
+#!/usr/bin/env bash
+# I-1201: a compaction that ends after the watcher's wait still gets its reload
+# line, and that line is the first one typed after it. The wait leaves
+# <sid>.reload-owed; while it is valid and nothing compacted, the seat gets no
+# /handoff and no /compact; once <sid>.compacted is newer than its line 1 it
+# turns into reload-pending, which the watcher serves; at its limit it goes and
+# the requests run as before.
+
+. "$(dirname "$0")/lib.sh"
+
+SID=56565656-5656-5656-5656-565656565656
+OTHER=78787878-7878-7878-7878-787878787878
+export SID
+ORIG_PATH="$PATH"
+
+setup() { # [$1 = pct, default 15]
+  sandbox_new
+  stub_mux
+  arm
+  session_new "$SID" "${1:-15}" "w1:p1"
+  handoff_pointer "$SID"
+  touch -d '2 hours ago' "$AUTODEV_HOME/handoffs/.latest.$SID" \
+    "$(cat "$AUTODEV_HOME/handoffs/.latest.$SID")"
+  export MUX_LIVE_PANES="w1:p1" MUX_BUSY=0
+  export AUTODEV_SETTLE=0 AUTODEV_POLL=0.05 AUTODEV_PRECHECK=1 AUTODEV_WAIT_IDLE=2 \
+         AUTODEV_WAIT_COMPACT=2 AUTODEV_COMPACT_POLL=0.05
+  mkdir -p "$SB/fakebin"
+  export PATH="$SB/fakebin:$ORIG_PATH"
+}
+
+watch() { bash "$BIN/auto-handoff-watch.sh" "$SID" >/dev/null 2>&1; }
+sweep() { bash "$BIN/auto-handoff-sweep.sh" >"$SB/sweep.out" 2>&1; }
+LOG() { cat "$AUTODEV_HOME/logs/auto-handoff.log" 2>/dev/null; }
+wait_log() { # $1 = needle
+  local end=$(( $(date +%s) + 10 ))
+  until LOG | grep -Fq "$1"; do
+    [ "$(date +%s)" -lt "$end" ] || { _fail "wait for log [$1]" "not seen in 10 s"; return 1; }
+    sleep 0.05
+  done
+}
+OWED() { printf '%s' "$STATE/$SID.reload-owed"; }
+reload_line() {
+  printf 'Read the handoff at "%s" and continue execution from where it leaves off.' \
+    "$(cat "$AUTODEV_HOME/handoffs/.latest.$SID")"
+}
+owe() { # $1 = line 1; [$2 = line 2, default this session's reload line]
+  printf '%s\n%s\n' "$1" "${2-$(reload_line)}" > "$(OWED)"
+}
+compacted_at() { printf '%s\n' "$1" > "$STATE/$SID.compacted"; }
+sent() { cat "$SB/sent.log"; }
+# The line typed right after the last /compact, or nothing.
+after_compact() { awk 'f { print; exit } $0 == "/compact" { f = 1 }' "$SB/sent.log"; }
+
+echo "== a compaction that ends after the wait gets its reload, first =="
+setup 50
+: > "$STATE/$SID.compact-request"
+watch
+assert_eq "the /compact was sent" "$(sent)" "/compact"
+assert_file "the wait leaves reload-owed" "$(OWED)"
+line1=$(sed -n 1p "$(OWED)")
+assert_contains "line 1 is the send time in whole seconds" "$(case "$line1" in ''|*[!0-9]*) echo bad;; *) echo ok;; esac)" ok
+assert_eq "line 1 is not in the future" "$([ "$line1" -le "$(date +%s)" ] && echo yes)" yes
+assert_eq "line 2 is the reload line" "$(sed -n 2p "$(OWED)")" "$(reload_line)"
+assert_eq "it has two lines" "$(wc -l < "$(OWED)")" 2
+assert_no_file "it is not reload-pending: the sweep would type that at once" "$STATE/$SID.reload-pending"
+assert_no_file "the timeout is not counted as an abort" "$STATE/$SID.abort-count"
+assert_contains "the timeout is logged" "$(LOG)" "reload-owed saved"
+assert_eq "no temp file is left" "$(ls "$STATE" | grep -c '[.]tmp[.]')" 0
+# The compaction ends late. The seat is past its line and the cooldown the
+# timeout stamped still holds; the sweep wakes the watcher for the reload.
+compacted_at $(( line1 + 400 ))
+sweep
+wait_log "RELOAD retry sent"
+assert_eq "the reload is the first line typed after /compact" "$(after_compact)" "$(reload_line)"
+assert_eq "and nothing else was typed" "$(grep -vxF /compact "$SB/sent.log")" "$(reload_line)"
+assert_no_file "reload-owed is gone" "$(OWED)"
+assert_no_file "reload-pending is gone" "$STATE/$SID.reload-pending"
+assert_contains "the promotion is logged" "$(LOG)" "RELOAD-OWED promoted to reload-pending"
+sandbox_rm
+
+echo "== a valid owed reload with no compaction: no /handoff, no /compact =="
+setup 50
+owe $(( $(date +%s) - 60 ))
+touch -d '1 minute ago' "$(OWED)"
+compacted_at $(( $(date +%s) - 7200 ))
+touch -d '2 hours ago' "$STATE/$SID.compacted"
+: > "$STATE/$SID.handoff-request"; touch -d '5 minutes ago' "$STATE/$SID.handoff-request"
+: > "$STATE/$SID.compact-request"; touch -d '5 minutes ago' "$STATE/$SID.compact-request"
+watch
+assert_eq "the watcher types nothing (threshold, handoff and compact requests all wait)" "$(sent)" ""
+assert_file "the marker stays" "$(OWED)"
+assert_file "the handoff request stays" "$STATE/$SID.handoff-request"
+assert_contains "the wait is logged" "$(LOG)" "SKIP reload-owed"
+printf '5\n' > "$STATE/$SID.abort-count"
+sweep
+sleep 1
+assert_eq "the sweep does not drive the seat either" "$(sent)" ""
+assert_not_contains "the sweep does not even wake the watcher" "$(LOG)" "SWEEP re-arming watcher"
+assert_no_file "the abort count does not make it stuck" "$STATE/$SID.stuck"
+sandbox_rm
+
+echo "== the check is repeated under the cycle lock =="
+# The marker appears after the trigger gate, while this watcher takes the lock.
+setup 50
+cat > "$SB/fakebin/ln" <<'STUB'
+#!/usr/bin/env bash
+for a in "$@"; do
+  if [ "$a" = "$STATE/$SID.cycle.lock" ] && [ -f "$SB/owe-at-lock" ]; then
+    rm -f "$SB/owe-at-lock"
+    printf '%s\n%s\n' "$(( $(date +%s) - 5 ))" "x" > "$STATE/$SID.reload-owed"
+  fi
+done
+exec /bin/ln "$@"
+STUB
+chmod +x "$SB/fakebin/ln"
+: > "$SB/owe-at-lock"
+watch
+assert_no_file "the injection ran" "$SB/owe-at-lock"
+assert_eq "no /handoff once the marker is seen under the lock" "$(sent)" ""
+assert_contains "the watcher says why" "$(LOG)" "SKIP reload-owed"
+sandbox_rm
+
+echo "== a compaction that never ends: the marker goes, the request runs =="
+setup
+owe $(( $(date +%s) - 3700 ))
+touch -d '62 minutes ago' "$(OWED)"
+printf '%s\n' $(( $(date +%s) - 3700 )) > "$STATE/$SID.cooldown"
+: > "$STATE/$SID.compact-request"; touch -d '61 minutes ago' "$STATE/$SID.compact-request"
+watch
+assert_contains "the expired marker is removed and logged" "$(LOG)" "DROP reload-owed: no compaction within 3600s"
+assert_eq "the expiry is the counted abort" "$(cat "$STATE/$SID.abort-count" 2>/dev/null)" 1
+assert_eq "the pending compact-request is served again" "$(head -n 1 "$SB/sent.log")" "/compact"
+# That /compact did not complete either (nothing here compacts), so its own
+# wait left a fresh marker, not the expired one.
+assert_eq "the marker now is the new /compact's" \
+  "$([ "$(sed -n 1p "$(OWED)")" -ge $(( $(date +%s) - 30 )) ] && echo yes)" yes
+sandbox_rm
+# Through the sweep: the expired marker wakes the watcher despite the cooldown.
+setup
+owe $(( $(date +%s) - 3700 ))
+touch -d '62 minutes ago' "$(OWED)"
+: > "$STATE/$SID.compact-request"; touch -d '61 minutes ago' "$STATE/$SID.compact-request"
+printf '%s\n' "$(date +%s)" > "$STATE/$SID.cooldown"
+sweep
+wait_log "DROP reload-owed: no compaction"
+sleep 1
+assert_no_file "the sweep's watcher removes it" "$(OWED)"
+sandbox_rm
+
+echo "== a compaction that ends between the last look and the write =="
+setup
+: > "$STATE/$SID.compact-request"
+cat > "$SB/fakebin/mv" <<'STUB'
+#!/usr/bin/env bash
+case "${*: -1}" in
+  "$STATE/$SID.reload-owed") printf '%s\n' "$(date +%s)" > "$STATE/$SID.compacted" ;;
+esac
+exec /bin/mv "$@"
+STUB
+chmod +x "$SB/fakebin/mv"
+watch
+assert_eq "the reload follows /compact in the same cycle" "$(after_compact)" "$(reload_line)"
+assert_no_file "no owed reload is left" "$(OWED)"
+assert_no_file "no pending reload is left" "$STATE/$SID.reload-pending"
+assert_contains "the cycle completes" "$(LOG)" "CYCLE COMPLETE"
+sandbox_rm
+
+echo "== a malformed marker =="
+setup
+owe garbage
+watch
+assert_eq "line 1 not a number, fresh mtime: still valid, nothing typed" "$(sent)" ""
+assert_file "and kept" "$(OWED)"
+touch -d '2 hours ago' "$(OWED)"
+watch
+assert_no_file "line 1 not a number: the limit counts from the mtime" "$(OWED)"
+sandbox_rm
+setup
+owe $(( $(date +%s) + 5000 ))
+touch -d '2 hours ago' "$(OWED)"
+watch
+assert_no_file "line 1 in the future: the limit counts from the mtime" "$(OWED)"
+sandbox_rm
+setup
+owe $(( $(date +%s) - 120 )) "not a reload line"
+compacted_at $(( $(date +%s) - 30 ))
+watch
+assert_eq "a bad line 2 promotes this session's own reload line" "$(sent)" "$(reload_line)"
+assert_no_file "and the marker is gone" "$(OWED)"
+sandbox_rm
+
+echo "== the pane now belongs to another session =="
+setup
+owe $(( $(date +%s) - 60 ))
+printf '%s\n' "$OTHER" > "$STATE/.paneowner-herdr-w1_p1"
+watch
+assert_no_file "the watcher drops the owed reload" "$(OWED)"
+assert_contains "and says why" "$(LOG)" "DROP reload-owed: pane is now owned by session $OTHER"
+assert_eq "nothing is typed" "$(sent)" ""
+sandbox_rm
+setup
+owe $(( $(date +%s) - 60 ))
+printf '%s\n' "$OTHER" > "$STATE/.paneowner-herdr-w1_p1"
+stub_watcher
+sweep
+assert_no_file "the sweep drops it too" "$(OWED)"
+assert_not_launched "and wakes no watcher" "$SID"
+sandbox_rm
+
+echo "== retired by a newer handoff request or handoff =="
+setup
+owe $(( $(date +%s) - 60 ))
+touch -d '1 minute ago' "$(OWED)"
+: > "$STATE/$SID.handoff-request"
+watch
+assert_no_file "a newer handoff request retires it" "$(OWED)"
+assert_contains "logged" "$(LOG)" "DROP reload-owed: superseded by new-handoff-request"
+sandbox_rm
+setup
+owe $(( $(date +%s) - 60 ))
+touch -d '1 minute ago' "$(OWED)"
+touch "$AUTODEV_HOME/handoffs/.latest.$SID"
+watch
+assert_no_file "a newer handoff retires it" "$(OWED)"
+assert_eq "nothing is typed" "$(sent)" ""
+sandbox_rm
+
+echo "== the watcher dies between the two promotion steps =="
+setup
+owe $(( $(date +%s) - 120 ))
+printf '%s\n' "$(reload_line)" > "$STATE/$SID.reload-pending"
+touch -r "$(OWED)" "$STATE/$SID.reload-pending"
+compacted_at $(( $(date +%s) - 30 ))
+watch
+assert_eq "the reload is typed once" "$(sent)" "$(reload_line)"
+assert_no_file "the owed marker is gone" "$(OWED)"
+assert_no_file "the pending marker is gone" "$STATE/$SID.reload-pending"
+watch
+assert_eq "a second run types nothing more" "$(sent)" "$(reload_line)"
+sandbox_rm
+
+echo "== a compacted owed reload overrides the abort limit =="
+setup
+owe $(( $(date +%s) - 120 ))
+compacted_at $(( $(date +%s) - 30 ))
+printf '5\n' > "$STATE/$SID.abort-count"
+stub_watcher
+sweep
+assert_launched "the sweep still wakes the watcher" "$SID"
+assert_no_file "and raises no stuck flag" "$STATE/$SID.stuck"
+sandbox_rm
+
+finish

@@ -105,6 +105,37 @@ written retires a refused reload only when that record shows the SessionStart ho
 the same handoff. `<sid>.last-abort` holds the latest
 reason a cycle stopped short of its compaction.
 
+**Reload markers.** `<sid>.reload-pending` holds one line, the reload line: the compaction ended
+and the line is not typed yet. The sweep wakes the watcher for it at once, past the cooldown and
+the abort limit. `<sid>.reload-owed` (I-1201) says the reload is owed once a compaction ends: the
+watcher sent `/compact`, but its wait (`AUTODEV_WAIT_COMPACT`, 900 s) ended first. It is a regular
+file beside the other markers, written through a temp file and a rename, and its format is a
+contract with another tool:
+
+```
+<epoch seconds when /compact was sent, the clock of <sid>.compacted>
+<the reload line, exactly as reload-pending holds it>
+```
+
+It is valid for 3600 s from line 1, or from the file's mtime when line 1 is not a whole number or
+lies in the future. The watcher judges it only under the cycle lock (`reload_owed_status` in
+`request-lib.sh`); the sweep only reads it.
+
+- `<sid>.compacted` holds a time after line 1, inside the window: the watcher writes
+  `reload-pending` (with the owed marker's mtime), then removes `reload-owed`, so there is never a
+  moment with neither, and serves the reload with every check the pending path has. If both are
+  present, a watcher died between the two steps: the owed marker is dropped and the pending one
+  served once.
+- No compaction yet: the seat gets no `/handoff` and no `/compact`, from the watcher or the sweep.
+- Past its limit with no compaction: it is removed and logged, and the requests run as before.
+- Retired like `reload-pending`: by a newer handoff request or handoff, or a pane that another
+  session now owns. The dead-session reaper archives it with the other markers.
+
+The wait's timeout is not counted as an abort: the seat is slow, not wedged, and a count that
+reached `MAX_ABORTS` would stop the sweep driving the seat that owes the reload. The expiry is
+counted instead, once, since that compaction never ended. A seat with an owed reload is driven
+whatever its abort count.
+
 **Overshoot and compact-wait alarms.** A seat more than 100,000 tokens past its handoff line
 (300,000 on a 1M-context seat), on a reading under an hour old with the watcher armed, gets one
 notice per episode through the stuck-seat alert's route: one Slack line to the owner (cc-comm)
@@ -220,8 +251,9 @@ withheld record shows its counts only.
 - `threshold-lib.sh`: the handoff line for the watcher, the sweep and the Stop hook —
   `AUTODEV_PCT_LINE=35`, and `AUTODEV_PERSONA_TOKENS=200000` for a Persona seat (working folder
   under `~/Persona/<name>/`; `compact_at_tokens` in its `PI/model.toml` overrides).
-- `auto-handoff-watch.sh`: `COOLDOWN=900`, `WAIT_IDLE/WAIT_COMPACT`, `SETTLE`,
-  `COMPACT_IDLE_WAIT=60` (idle wait before `/compact`), `COMPACT_POLL=0.2` (compaction stamp poll).
+- `auto-handoff-watch.sh`: `COOLDOWN=900`, `WAIT_IDLE=420`, `WAIT_COMPACT=900` (a legacy cycle
+  lock goes stale at their sum, 1320 s), `SETTLE`, `COMPACT_IDLE_WAIT=60` (idle wait before
+  `/compact`), `COMPACT_POLL=0.2` (compaction stamp poll).
 - `auto-handoff-sweep.sh`: `OVERSHOOT_TOKENS=100000`, `OVERSHOOT_TOKENS_1M=300000`,
   `OVERSHOOT_FRESH=3600` (the overshoot alarm), `COMPACT_WAIT_ALERT=1800` (the compact-wait
   alarm).
