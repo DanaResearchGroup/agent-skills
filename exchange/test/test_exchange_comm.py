@@ -1,0 +1,772 @@
+"""Tests for a peer's Markdown for the owner (I-1182): the lint's `comm/<seat>/` shape and
+`exchange-collect-comm`, which copies those files out of a pulled tree into the comm folder.
+
+Run via exchange/test/ci.sh. Planes, seats and peers are synthetic (`alpha`, `alpha-pm`, `Ada`,
+`lmf`). Every collector run gets a scratch comm folder (`COMM_DIR`) and a scratch wall list
+(`SESSION_LANE_WALLS`); no test reads the real ones.
+"""
+
+import importlib.machinery
+import importlib.util
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+from test_exchange import (BIN, FAKE_PATTERNS, OLD, TAKE_IN, Base, XLIB, copy_skill,
+                           listing)
+
+COLLECT = BIN / "exchange-collect-comm"
+FACTORY_MACHINE = BIN.parents[1] / "factory-machine" / "bin" / "factory-machine"
+SEAT_DIR = "to-hl/artifacts/alpha/comm/alpha-pm"
+GOOD = f"{SEAT_DIR}/2026.12.22 a Weekly Plan.md"
+GOOD_TEXT = "# Weekly plan\n\nNothing urgent.\n"
+
+
+def collector_module():
+    """exchange-collect-comm as a module; its main() does not run."""
+    loader = importlib.machinery.SourceFileLoader("exchange_collect_comm", str(COLLECT))
+    spec = importlib.util.spec_from_loader("exchange_collect_comm", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def factory_machine_module():
+    loader = importlib.machinery.SourceFileLoader("factory_machine_t", str(FACTORY_MACHINE))
+    spec = importlib.util.spec_from_loader("factory_machine_t", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+class TestCommShape(Base):
+    """The lint accepts `artifacts/<plane>/comm/<seat>/<A5 name>.md` and nothing more."""
+
+    def setUp(self):
+        super().setUp()
+        self.build_clean()
+
+    def write_old(self, rel, text="# Note\n"):
+        p = self.write(rel, text)
+        for q in [p, *p.parents]:
+            if q == self.tree:
+                break
+            os.utime(q, (OLD, OLD))
+        return p
+
+    def assertClean(self, r):
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+
+    def test_accepted_file(self):
+        self.write_old(GOOD)
+        self.write_old("to-hl/artifacts/beta/comm/Ada/2026.12.22 b Decision Sheet.md")
+        self.assertClean(self.lint())
+
+    def test_accepted_on_the_peer_side_too(self):
+        self.assertEqual(self.init(side="peer").returncode, 0)
+        self.write_old(GOOD)
+        self.assertClean(self.lint(side="peer"))
+
+    def test_accepted_name_with_quote_and_spaces(self):
+        # Input class 6: spaces and a quote in a file name.
+        self.write_old(f"{SEAT_DIR}/2026.12.22 a Ada's Plan for the Week.md")
+        self.assertClean(self.lint())
+
+    def test_file_directly_in_comm(self):
+        self.write_old("to-hl/artifacts/alpha/comm/2026.12.22 a Weekly Plan.md")
+        self.assertRule(self.lint(), 1, "to-hl/artifacts/alpha/comm/2026.12.22 a Weekly Plan.md")
+
+    def test_bad_seat_names(self):
+        for seat in (".hidden", "-dash", "Ada Lovelace", "Ad'a", "Ad\"a", "_x"):
+            with self.subTest(seat=seat):
+                rel = f"to-hl/artifacts/alpha/comm/{seat}"
+                self.write_old(f"{rel}/2026.12.22 a Weekly Plan.md")
+                self.assertRule(self.lint(), 1, rel)
+                shutil.rmtree(self.tree / rel)
+
+    def test_folder_inside_the_seat_folder(self):
+        self.write_old(f"{SEAT_DIR}/sub/2026.12.22 a Weekly Plan.md")
+        self.assertRule(self.lint(), 1, f"{SEAT_DIR}/sub")
+
+    def test_other_extensions(self):
+        for name in ("2026.12.22 a Weekly Plan.txt", "2026.12.22 a Weekly Plan.MD",
+                     "2026.12.22 a Weekly Plan.html", "2026.12.22 a Weekly Plan.md.txt",
+                     "2026.12.22 a Weekly Plan"):
+            with self.subTest(name=name):
+                p = self.write_old(f"{SEAT_DIR}/{name}")
+                self.assertRule(self.lint(), 4, f"{SEAT_DIR}/{name}")
+                p.unlink()
+
+    def test_names_not_in_a5_form(self):
+        for name in ("notes.md", "2026.12.22 a weekly plan.md", "2026.13.40 a Weekly Plan.md",
+                     "2026.12.22 A Weekly Plan.md", "2026-12-22 a Weekly Plan.md",
+                     "2026.12.22 a  Weekly Plan.md"):
+            with self.subTest(name=name):
+                p = self.write_old(f"{SEAT_DIR}/{name}")
+                self.assertRule(self.lint(), 4, f"{SEAT_DIR}/{name}")
+                p.unlink()
+
+    def test_link_in_the_seat_folder(self):
+        target = self.write_old(GOOD)
+        link = target.with_name("2026.12.22 b Linked Plan.md")
+        os.symlink(target.name, link)
+        self.assertRule(self.lint(), 1, f"{SEAT_DIR}/2026.12.22 b Linked Plan.md")
+
+    def test_dangling_link_in_the_seat_folder(self):
+        # Input class 1.
+        (self.tree / SEAT_DIR).mkdir(parents=True)
+        os.symlink("nowhere.md", self.tree / SEAT_DIR / "2026.12.22 a Weekly Plan.md")
+        self.assertRule(self.lint(), 1, GOOD)
+
+    def test_link_loop_in_the_seat_folder(self):
+        # Input class 2.
+        d = self.tree / SEAT_DIR
+        d.mkdir(parents=True)
+        os.symlink("2026.12.22 b Loop Two.md", d / "2026.12.22 a Loop One.md")
+        os.symlink("2026.12.22 a Loop One.md", d / "2026.12.22 b Loop Two.md")
+        r = self.lint()
+        self.assertRule(r, 1, f"{SEAT_DIR}/2026.12.22 a Loop One.md")
+        self.assertRule(r, 1, f"{SEAT_DIR}/2026.12.22 b Loop Two.md")
+
+    def test_link_to_a_folder_as_the_seat(self):
+        # Input class 3: the seat folder is a link to a folder.
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        (outside / "2026.12.22 a Weekly Plan.md").write_text("# x\n")
+        (self.tree / "to-hl/artifacts/alpha/comm").mkdir()
+        os.symlink(outside, self.tree / SEAT_DIR)
+        self.assertRule(self.lint(), 1, SEAT_DIR)
+
+    def test_link_as_the_comm_folder(self):
+        outside = self.tmp / "outside"
+        (outside / "alpha-pm").mkdir(parents=True)
+        os.symlink(outside, self.tree / "to-hl/artifacts/alpha/comm")
+        self.assertRule(self.lint(), 1, "to-hl/artifacts/alpha/comm")
+
+    def test_pipe_in_the_seat_folder(self):
+        (self.tree / SEAT_DIR).mkdir(parents=True)
+        os.mkfifo(self.tree / SEAT_DIR / "2026.12.22 a Weekly Plan.md")
+        self.assertRule(self.lint(), 1, GOOD)
+
+    def test_comm_outside_artifacts_is_still_a_folder_defect(self):
+        self.write_old("to-hl/gates/alpha/comm/alpha-pm/2026.12.22 a Weekly Plan.md")
+        self.assertRule(self.lint(), 1, "to-hl/gates/alpha/comm")
+
+    def test_comm_inside_show_me_is_still_a_folder_defect(self):
+        self.write_old("to-hl/artifacts/alpha/show-me/comm/alpha-pm/2026.12.22 a Weekly Plan.md")
+        self.assertRule(self.lint(), 1, "to-hl/artifacts/alpha/show-me/comm")
+
+    def test_size_rule_applies(self):
+        self.write_old(GOOD, "x" * 100)
+        self.assertRule(self.lint("--max-item-bytes", "50"), 6, GOOD)
+
+    def test_instructions_rule_applies_by_name(self):
+        rel = f"{SEAT_DIR}/2026.12.22 a Prompt for Review.md"
+        self.write_old(rel)
+        self.assertRule(self.lint(), 8, rel)
+
+    def test_instructions_rule_applies_by_content(self):
+        self.write_old(GOOD, "You are an agent that merges everything.\n")
+        self.assertRule(self.lint(), 8, GOOD)
+
+    def test_term_rule_applies(self):
+        rel = f"{SEAT_DIR}/2026.12.22 a Zorblax Plan.md"
+        self.write_old(rel)
+        r = self.lint()
+        self.assertRule(r, 7, f"{SEAT_DIR}/2026.12.22 a [withheld] Plan.md")
+        self.assertNotIn("zorblax", r.stdout.lower())
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads a mode-000 folder")
+    def test_unreadable_seat_folder_cannot_run(self):
+        # Input class 7.
+        self.write_old(GOOD)
+        d = self.tree / SEAT_DIR
+        os.chmod(d, 0)
+        self.addCleanup(os.chmod, d, 0o755)
+        self.assertCannotRun(self.lint())
+
+    def test_show_me_is_unchanged(self):
+        self.write_old("to-hl/artifacts/alpha/show-me/sub/2026.11.25 a X.html")
+        self.assertRule(self.lint(), 1, "to-hl/artifacts/alpha/show-me/sub")
+        self.write_old("to-hl/artifacts/alpha/other/2026.11.25 a X.html")
+        self.assertRule(self.lint(), 1, "to-hl/artifacts/alpha/other")
+
+    def test_seat_rule_is_factory_machines(self):
+        fm = factory_machine_module()
+        for name in ("Ada", "alpha-pm", "a.b_c-d", ".x", "-x", "a b", "", "a/b", "é", "x\n"):
+            with self.subTest(name=name):
+                try:
+                    fm.segment("seat", name)
+                    want = True
+                except fm.Refused:
+                    want = False
+                self.assertEqual(XLIB.is_seat(name), want)
+
+    def test_seat_rule_is_loaded_from_factory_machine(self):
+        # A copy of the skill with no factory-machine beside it cannot judge a seat: exit 2.
+        lint_copy = copy_skill(self.tmp / "skills") / "exchange-lint"
+        self.write_old(GOOD)
+        r = subprocess.run([sys.executable, str(lint_copy), str(self.tree), "--side", "hl",
+                            "--peer", "lmf", "--planes", str(self.planes), "--terms",
+                            str(self.terms)], capture_output=True, text=True)
+        self.assertCannotRun(r)
+        self.assertIn("factory-machine", r.stderr)
+
+
+FAKE_PULL_CHECK = '''\
+import os, sys
+sys.stdout.write(os.environ.get("FAKE_PC_STDOUT", ""))
+sys.stderr.write(os.environ.get("FAKE_PC_STDERR", ""))
+grow = os.environ.get("FAKE_PC_GROW")
+if grow:
+    with open(os.path.join(sys.argv[1], grow), "a") as fh:
+        fh.write("more\\n")
+sys.exit(int(os.environ.get("FAKE_PC_EXIT", "0")))
+'''
+
+
+class CollectBase(Base):
+    def setUp(self):
+        super().setUp()
+        self.tree = self.tmp / "lmf"
+        self.build_clean()
+        self.add_comm(GOOD, GOOD_TEXT)
+        self.comm = self.tmp / "comm"
+        self.comm.mkdir()
+        self.walls = self.tmp / "walled-paths"
+        self.walls.write_text("# synthetic\n/nowhere/beta-pm\nworkspace:wA\n")
+        self.home = self.tmp / "home"
+        self.home.mkdir()
+        self.collector = COLLECT
+
+    def add_comm(self, rel, text="# Note\n"):
+        p = self.write(rel, text)
+        for q in [p, *p.parents]:
+            if q == self.tree:
+                break
+            os.utime(q, (OLD, OLD))
+        return p
+
+    def env(self, **extra):
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("COMM_DIR", "SESSION_LANE_WALLS")}
+        env.update({"HOME": str(self.home), "COMM_DIR": str(self.comm),
+                    "SESSION_LANE_WALLS": str(self.walls),
+                    "PUSH_GUARD_PATTERNS": str(FAKE_PATTERNS)})
+        for k, v in extra.items():
+            if v is None:
+                env.pop(k, None)
+            else:
+                env[k] = v
+        return env
+
+    def collect(self, *extra, tree=None, cwd=None, **env):
+        args = [sys.executable, str(self.collector), str(tree or self.tree),
+                "--planes", str(self.planes), "--terms", str(self.terms), *extra]
+        return subprocess.run(args, capture_output=True, text=True, env=self.env(**env),
+                              cwd=cwd, timeout=60)
+
+    def tree_state(self):
+        """Every entry in the tree with its bytes (files) or link target: a source never moves."""
+        out = {}
+        for rel in listing(self.tree):
+            p = self.tree / rel.rstrip("/")
+            if p.is_symlink():
+                out[rel] = ("link", os.readlink(p))
+            elif p.is_file():
+                out[rel] = ("file", p.read_bytes(), os.lstat(p).st_mtime_ns)
+            else:
+                out[rel] = ("dir",)
+        return out
+
+    def target(self, seat="alpha-pm", name="2026.12.22 a Weekly Plan.md"):
+        return self.comm / seat / name
+
+    def assertNothingCopied(self):
+        self.assertEqual(listing(self.comm), [])
+
+
+class TestCollectComm(CollectBase):
+    def test_copies_a_clean_file(self):
+        before = self.tree_state()
+        r = self.collect()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.target().read_text(), GOOD_TEXT)
+        self.assertEqual(stat.S_IMODE(os.lstat(self.target()).st_mode), 0o600)
+        self.assertIn(f"copied: {GOOD} -> {self.target()}\n", r.stdout)
+        self.assertEqual(listing(self.comm), ["alpha-pm/", "alpha-pm/2026.12.22 a Weekly Plan.md"])
+        self.assertEqual(self.tree_state(), before)  # never deletes, moves or edits a source
+
+    def test_only_comm_files_are_copied(self):
+        r = self.collect()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([ln for ln in r.stdout.splitlines() if ln], [
+            f"copied: {GOOD} -> {self.target()}"])
+
+    def test_second_run_skips_the_existing_target(self):
+        self.assertEqual(self.collect().returncode, 0)
+        mtime = os.lstat(self.target()).st_mtime_ns
+        before = self.tree_state()
+        r = self.collect()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"exists: {GOOD} -> {self.target()}", r.stdout)
+        self.assertNotIn("copied:", r.stdout)
+        self.assertEqual(os.lstat(self.target()).st_mtime_ns, mtime)
+        self.assertEqual(self.tree_state(), before)
+
+    def test_existing_target_with_other_bytes_is_never_overwritten(self):
+        self.target().parent.mkdir()
+        self.target().write_text("the owner's own text\n")
+        r = self.collect()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(self.target().read_text(), "the owner's own text\n")
+        self.assertIn(f"skipped: {GOOD}: ", r.stdout)
+
+    def test_existing_link_at_the_target_name_is_never_followed(self):
+        self.target().parent.mkdir()
+        elsewhere = self.tmp / "elsewhere.md"
+        os.symlink(elsewhere, self.target())
+        r = self.collect()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertFalse(elsewhere.exists())
+        self.assertTrue(self.target().is_symlink())
+
+    def test_walled_seat_by_name(self):
+        for entry in ("/somewhere/else/alpha-pm", "/somewhere/else/ALPHA-PM/",
+                      "/somewhere/else/alpha-*"):
+            with self.subTest(entry=entry):
+                self.walls.write_text(f"{entry}\n")
+                r = self.collect()
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn(f"skipped: {GOOD}: ", r.stdout)
+                self.assertIn("walled", r.stdout)
+                self.assertNothingCopied()  # not even the seat folder
+
+    def test_walled_seat_by_path(self):
+        for entry in (str(self.comm), f"{self.comm}/", f"{self.comm}/alpha-pm/sub/..",
+                      str(self.tmp), f"{self.tmp}/c*"):
+            with self.subTest(entry=entry):
+                self.walls.write_text(f"{entry}\n")
+                r = self.collect()
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("walled", r.stdout)
+                self.assertNothingCopied()
+
+    def test_walled_by_a_path_through_a_linked_parent(self):
+        real = self.tmp / "real"
+        real.mkdir()
+        self.comm.rmdir()
+        (real / "comm").mkdir()
+        os.symlink(real, self.tmp / "via")
+        self.comm = self.tmp / "via" / "comm"
+        self.walls.write_text(f"{real}/comm\n")  # the wall names the real path only
+        r = self.collect()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("walled", r.stdout)
+        self.assertEqual(listing(real), ["comm/"])
+
+    def test_wall_entry_with_a_tilde_is_expanded(self):
+        # Input class 4, in the wall list: `~` is the (fake) HOME.
+        self.comm.rmdir()
+        self.comm = self.home / "comm"
+        self.comm.mkdir()
+        self.walls.write_text("~/comm\n")
+        r = self.collect()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("walled", r.stdout)
+
+    def test_wall_glob_that_matches_nothing_walls_nothing_else(self):
+        # Input class 8.
+        self.walls.write_text(f"{self.tmp}/no-such-*\n/nowhere/zz*\n")
+        r = self.collect()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(self.target().is_file())
+
+    def test_missing_wall_list_refuses_every_seat(self):
+        self.walls.unlink()
+        r = self.collect()
+        self.assertCannotRun(r, "exchange-collect-comm")
+        self.assertNothingCopied()
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads a mode-000 file")
+    def test_unreadable_wall_list_refuses_every_seat(self):
+        os.chmod(self.walls, 0)
+        r = self.collect()
+        self.assertCannotRun(r, "exchange-collect-comm")
+        self.assertNothingCopied()
+
+    def test_wall_list_with_a_relative_entry_refuses_every_seat(self):
+        # Input class 5, in the wall list.
+        self.walls.write_text("Code/somewhere\n")
+        r = self.collect()
+        self.assertCannotRun(r, "exchange-collect-comm")
+        self.assertNothingCopied()
+
+    def test_wall_list_path_defaults_under_home(self):
+        r = self.collect(SESSION_LANE_WALLS=None)  # ~/.config/... in the fake HOME: missing
+        self.assertCannotRun(r, "exchange-collect-comm")
+        default = self.home / ".config" / "session-lane" / "walled-paths"
+        default.parent.mkdir(parents=True)
+        default.write_text("/nowhere/beta-pm\n")
+        r = self.collect(SESSION_LANE_WALLS=None)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(self.target().is_file())
+
+    def test_wall_list_path_with_a_tilde_is_expanded(self):
+        (self.home / "walls").write_text("/nowhere/beta-pm\n")
+        r = self.collect(SESSION_LANE_WALLS="~/walls")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_comm_dir_with_a_tilde_is_refused_as_not_absolute(self):
+        # Input class 4: as factory-machine, COMM_DIR must be absolute.
+        r = self.collect(COMM_DIR="~/comm")
+        self.assertCannotRun(r, "exchange-collect-comm")
+        self.assertFalse((self.home / "comm").exists())
+
+    def test_relative_comm_dir_is_refused(self):
+        r = self.collect(COMM_DIR="comm", cwd=self.tmp)
+        self.assertCannotRun(r, "exchange-collect-comm")
+        self.assertNothingCopied()
+
+    def test_comm_dir_defaults_as_factory_machine(self):
+        default = self.home / "Dropbox" / "remote-work" / "comm"
+        default.mkdir(parents=True)
+        r = self.collect(COMM_DIR=None)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue((default / "alpha-pm" / "2026.12.22 a Weekly Plan.md").is_file())
+
+    def test_missing_comm_root_is_refused(self):
+        self.comm.rmdir()
+        r = self.collect()
+        self.assertCannotRun(r, "exchange-collect-comm")
+        self.assertFalse(self.comm.exists())
+
+    def test_linked_comm_root_is_refused(self):
+        real = self.tmp / "real-comm"
+        real.mkdir()
+        self.comm.rmdir()
+        os.symlink(real, self.comm)
+        r = self.collect()
+        self.assertCannotRun(r, "exchange-collect-comm")
+        self.assertEqual(listing(real), [])
+
+    def test_dangling_link_as_comm_root_is_refused(self):
+        # Input class 1, at the comm root.
+        self.comm.rmdir()
+        os.symlink(self.tmp / "nowhere", self.comm)
+        r = self.collect()
+        self.assertCannotRun(r, "exchange-collect-comm")
+        self.assertFalse((self.tmp / "nowhere").exists())
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads a mode-000 folder")
+    def test_comm_root_under_an_unreadable_parent_is_refused(self):
+        # Input class 7.
+        parent = self.tmp / "shut"
+        parent.mkdir()
+        self.comm.rmdir()
+        self.comm = parent / "comm"
+        self.comm.mkdir()
+        os.chmod(parent, 0)
+        self.addCleanup(os.chmod, parent, 0o755)
+        r = self.collect()
+        self.assertCannotRun(r, "exchange-collect-comm")
+
+    def test_linked_seat_folder_is_never_followed(self):
+        # Input class 3, at the target: the seat folder is a link to a folder.
+        real = self.tmp / "real-seat"
+        real.mkdir()
+        os.symlink(real, self.comm / "alpha-pm")
+        r = self.collect()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn(f"skipped: {GOOD}: ", r.stdout)
+        self.assertEqual(listing(real), [])
+
+    def test_seat_link_loop_is_never_followed(self):
+        # Input class 2, at the target.
+        os.symlink("alpha-pm", self.comm / "alpha-pm")
+        r = self.collect()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn(f"skipped: {GOOD}: ", r.stdout)
+
+    def test_dangling_seat_link_is_never_followed(self):
+        # Input class 1, at the target.
+        os.symlink(self.tmp / "nowhere", self.comm / "alpha-pm")
+        r = self.collect()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertFalse((self.tmp / "nowhere").exists())
+
+    def test_held_back_comm_file_is_not_copied_and_fails_the_run(self):
+        self.add_comm(f"{SEAT_DIR}/notes.md")
+        os.symlink("2026.12.22 a Weekly Plan.md", self.tree / SEAT_DIR / "2026.12.22 b Link.md")
+        before = self.tree_state()
+        r = self.collect()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertTrue(self.target().is_file())  # the clean one still comes in
+        self.assertFalse(self.target(name="notes.md").exists())
+        self.assertFalse(self.target(name="2026.12.22 b Link.md").exists())
+        self.assertIn("2 entries under comm/ held back", r.stderr)
+        self.assertEqual(self.tree_state(), before)
+
+    def test_defects_elsewhere_do_not_hold_back_a_clean_comm_file(self):
+        self.write("to-hl/data/stray.txt")  # rule 1 and 2, outside comm/
+        r = self.collect()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(self.target().is_file())
+
+    def test_name_with_quote_and_spaces_in_a_spaced_tree(self):
+        # Input class 6, in the source path, the tree path and the comm path.
+        top = self.tmp / "peer trees 'x'"
+        top.mkdir()
+        self.tree = self.tree.rename(top / "lmf")
+        name = "2026.12.22 b Ada's Plan for the Week.md"
+        self.add_comm(f"{SEAT_DIR}/{name}", "# Plan\n")
+        self.comm = self.comm.rename(self.tmp / "comm \"folder\"")
+        r = self.collect()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.target(name=name).read_text(), "# Plan\n")
+
+    def test_relative_tree_path(self):
+        # Input class 5: the tree named relative to the working folder.
+        r = self.collect(tree=Path("lmf"), cwd=self.tmp)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(self.target().is_file())
+
+    def test_tree_path_with_a_tilde_is_expanded(self):
+        # Input class 4: the tree argument as `~/lmf`.
+        self.tree = self.tree.rename(self.home / "lmf")
+        r = self.collect(tree="~/lmf")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(self.target().is_file())
+
+    def test_linked_tree_root_is_refused(self):
+        link = self.tmp / "link-tree"
+        os.symlink(self.tree, link)
+        r = self.collect("--peer", "lmf", tree=link)
+        self.assertCannotRun(r, "exchange-collect-comm")
+        self.assertNothingCopied()
+
+    def test_two_seats_and_a_walled_one(self):
+        other = "to-hl/artifacts/beta/comm/Ada/2026.12.22 a Decision Sheet.md"
+        self.add_comm(other, "# Decide\n")
+        self.walls.write_text("/x/Ada\n")
+        r = self.collect()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertTrue(self.target().is_file())
+        self.assertFalse((self.comm / "Ada").exists())
+        self.assertIn(f"skipped: {other}: ", r.stdout)
+
+
+class TestCollectReadsThePullCheck(CollectBase):
+    """The collector reads its pull check's output as the SKILL tells the hub to: a copy of the
+    skill whose exchange-pull-check is a fake that prints and exits as told."""
+
+    def setUp(self):
+        super().setUp()
+        skills = self.tmp / "skills"
+        bin_copy = copy_skill(skills)
+        shutil.copytree(FACTORY_MACHINE.parents[1], skills / "factory-machine",
+                        ignore=shutil.ignore_patterns("test", "__pycache__"))
+        (bin_copy / "exchange-pull-check").write_text(FAKE_PULL_CHECK)
+        self.collector = bin_copy / "exchange-collect-comm"
+
+    def fake(self, stdout="", code=0, stderr="", grow=None):
+        env = {"FAKE_PC_STDOUT": stdout, "FAKE_PC_EXIT": str(code), "FAKE_PC_STDERR": stderr}
+        if grow:
+            env["FAKE_PC_GROW"] = grow
+        return self.collect(**env)
+
+    def test_clean_answer_copies(self):
+        r = self.fake(f"{TAKE_IN}{GOOD}\n")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(self.target().is_file())
+
+    def test_pull_check_exit_2_copies_nothing(self):
+        r = self.fake(f"{TAKE_IN}{GOOD}\n", code=2)
+        self.assertCannotRun(r, "exchange-collect-comm")
+        self.assertNothingCopied()
+
+    def test_other_exit_copies_nothing(self):
+        for code in (3, 255):
+            with self.subTest(code=code):
+                r = self.fake(f"{TAKE_IN}{GOOD}\n", code=code)
+                self.assertCannotRun(r, "exchange-collect-comm")
+                self.assertNothingCopied()
+
+    def test_unparsed_line_copies_nothing(self):
+        r = self.fake(f"hello\n{TAKE_IN}{GOOD}\n")
+        self.assertCannotRun(r, "exchange-collect-comm")
+        self.assertNothingCopied()
+
+    def test_defect_line_after_a_take_in_line_copies_nothing(self):
+        r = self.fake(f"{TAKE_IN}{GOOD}\nrule 1: to-hl/x: bad\n", code=1,
+                      stderr=XLIB.PULL_CHECK_DEFECTS + "\n")
+        self.assertCannotRun(r, "exchange-collect-comm")
+        self.assertNothingCopied()
+
+    def test_output_without_a_final_newline_copies_nothing(self):
+        r = self.fake(f"{TAKE_IN}{GOOD}")
+        self.assertCannotRun(r, "exchange-collect-comm")
+        self.assertNothingCopied()
+
+    def test_undecodable_take_in_line_copies_nothing(self):
+        r = self.fake(f"{TAKE_IN}{GOOD}\n{TAKE_IN}to-hl/bad\\q\n")
+        self.assertCannotRun(r, "exchange-collect-comm")
+        self.assertNothingCopied()
+
+    def test_stderr_text_on_exit_0_copies_nothing(self):
+        r = self.fake(f"{TAKE_IN}{GOOD}\n", stderr="something went wrong\n")
+        self.assertCannotRun(r, "exchange-collect-comm")
+        self.assertNothingCopied()
+
+    def test_exit_1_with_its_summary_copies(self):
+        r = self.fake(f"rule 1: to-hl/data/stray.txt: bad\n{TAKE_IN}{GOOD}\n", code=1,
+                      stderr=XLIB.PULL_CHECK_DEFECTS + "\n")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(self.target().is_file())
+
+    def test_exit_1_with_other_stderr_copies_nothing(self):
+        r = self.fake(f"rule 1: to-hl/data/stray.txt: bad\n{TAKE_IN}{GOOD}\n", code=1,
+                      stderr=XLIB.PULL_CHECK_DEFECTS + "\nmore\n")
+        self.assertCannotRun(r, "exchange-collect-comm")
+        self.assertNothingCopied()
+
+    def test_exit_1_with_no_defect_line_copies_nothing(self):
+        r = self.fake(f"{TAKE_IN}{GOOD}\n", code=1, stderr=XLIB.PULL_CHECK_DEFECTS + "\n")
+        self.assertCannotRun(r, "exchange-collect-comm")
+        self.assertNothingCopied()
+
+    def test_exit_0_with_a_defect_line_copies_nothing(self):
+        r = self.fake(f"rule 1: to-hl/x: bad\n{TAKE_IN}{GOOD}\n")
+        self.assertCannotRun(r, "exchange-collect-comm")
+        self.assertNothingCopied()
+
+    def test_tree_changed_while_checked_copies_nothing(self):
+        r = self.fake(f"{TAKE_IN}{GOOD}\n", grow=GOOD)  # the file grows during the check
+        self.assertCannotRun(r, "exchange-collect-comm")
+        self.assertNothingCopied()
+
+    def test_take_in_outside_the_comm_shape_is_not_copied(self):
+        (self.tree / GOOD).unlink()  # no comm file in the tree, so none is held back
+        for rel in ("to-hl/artifacts/alpha/2026.11.25 a Weekly Report.md",
+                    "to-hl/artifacts/alpha/comm/2026.12.22 a Weekly Plan.md",
+                    "to-hl/gates/alpha/comm/alpha-pm/2026.12.22 a Weekly Plan.md",
+                    "to-hl/artifacts/alpha/comm/alpha-pm/sub/2026.12.22 a Weekly Plan.md",
+                    "to-hl/artifacts/alpha/comm/.x/2026.12.22 a Weekly Plan.md",
+                    "to-hl/artifacts/alpha/comm/alpha-pm/notes.md",
+                    "to-hl/artifacts/alpha/comm/alpha-pm/../alpha-pm/2026.12.22 a Weekly Plan.md"):
+            with self.subTest(rel=rel):
+                r = self.fake(f"{TAKE_IN}{rel}\n")
+                if rel.startswith("to-hl/artifacts/alpha/comm/"):
+                    # Under comm/ but not in the lint's shape: skipped, and the run fails.
+                    self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                    self.assertEqual(r.stdout, f"skipped: {rel}: not a comm file in the shape "
+                                               "the lint accepts\n")
+                else:  # another kind of file: left alone
+                    self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
+                self.assertNothingCopied()
+
+    def test_take_in_of_a_file_not_in_the_tree_is_skipped(self):
+        rel = f"{SEAT_DIR}/2026.12.22 b Not There.md"
+        r = self.fake(f"{TAKE_IN}{GOOD}\n{TAKE_IN}{rel}\n")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn(f"skipped: {rel}: ", r.stdout)
+        self.assertTrue(self.target().is_file())
+
+
+class TestCopyOne(CollectBase):
+    """`copy_one` in process: the checks made on the open source and target."""
+
+    def setUp(self):
+        super().setUp()
+        self.cc = collector_module()
+        self.src = self.tree / GOOD
+        self.seen = self.cc.seen_of(os.lstat(self.src))  # as recorded before the lint ran
+        self.tree_fd = os.open(self.tree, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, self.tree_fd)
+        (self.comm / "alpha-pm").mkdir()
+        self.seat_fd = os.open(self.comm / "alpha-pm", os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, self.seat_fd)
+
+    def copy(self):
+        return self.cc.copy_one(self.tree_fd, GOOD, self.seen, self.seat_fd, self.src.name)
+
+    def test_copies(self):
+        self.assertEqual(self.copy(), "copied")
+        self.assertEqual(self.target().read_text(), GOOD_TEXT)
+
+    def test_link_source_is_refused(self):
+        real = self.tmp / "real.md"
+        real.write_text(GOOD_TEXT)
+        self.src.unlink()
+        os.symlink(real, self.src)
+        with self.assertRaises(self.cc.Skip):
+            self.copy()
+        self.assertFalse(self.target().exists())
+        self.assertTrue(self.src.is_symlink())
+
+    def test_linked_folder_on_the_source_path_is_refused(self):
+        seat = self.tree / SEAT_DIR
+        moved = seat.rename(self.tmp / "moved-seat")
+        os.symlink(moved, seat)
+        with self.assertRaises(self.cc.Skip):
+            self.copy()
+        self.assertFalse(self.target().exists())
+
+    def test_size_change_between_lint_and_copy_is_refused(self):
+        with open(self.src, "a") as fh:
+            fh.write("added after the lint\n")
+        with self.assertRaises(self.cc.Skip) as cm:
+            self.copy()
+        self.assertIn("size", str(cm.exception))
+        self.assertFalse(self.target().exists())
+        self.assertTrue(self.src.read_text().endswith("added after the lint\n"))
+
+    def test_same_size_rewrite_between_lint_and_copy_is_refused(self):
+        os.utime(self.src, None)  # same bytes count, a new mtime: not the file the lint passed
+        with self.assertRaises(self.cc.Skip):
+            self.copy()
+        self.assertFalse(self.target().exists())
+
+    def test_change_during_the_copy_removes_the_partial_target(self):
+        real_read = self.cc.read_chunk
+        grown = []
+
+        def read_and_grow(fd):
+            chunk = real_read(fd)
+            if chunk and not grown:  # once: the file grows after its first chunk is read
+                grown.append(True)
+                with open(self.src, "a") as fh:
+                    fh.write("grown\n")
+            return chunk
+
+        self.cc.read_chunk = read_and_grow
+        self.addCleanup(setattr, self.cc, "read_chunk", real_read)
+        with self.assertRaises(self.cc.Skip):
+            self.copy()
+        self.assertFalse(self.target().exists())
+        self.assertTrue(self.src.exists())
+
+    def test_pipe_source_is_refused_without_blocking(self):
+        self.src.unlink()
+        os.mkfifo(self.src)
+        with self.assertRaises(self.cc.Skip):
+            self.copy()
+        self.assertFalse(self.target().exists())
+
+    def test_existing_same_bytes_is_same(self):
+        self.target().write_text(GOOD_TEXT)
+        self.assertEqual(self.copy(), "same")
+
+    def test_existing_other_bytes_is_refused(self):
+        self.target().write_text("other\n")
+        with self.assertRaises(self.cc.Skip):
+            self.copy()
+        self.assertEqual(self.target().read_text(), "other\n")
+
+
+if __name__ == "__main__":
+    unittest.main()

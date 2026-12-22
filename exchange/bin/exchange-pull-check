@@ -28,7 +28,6 @@ from __future__ import annotations
 
 import argparse
 import os
-import re
 import stat
 import subprocess
 import sys
@@ -40,12 +39,11 @@ import exchangelib as xl  # noqa: E402
 PROG = "exchange-pull-check"
 LINT = Path(__file__).resolve().parent / "exchange-lint"
 PUSH_GUARD = Path(__file__).resolve().parents[2] / "push-guard/bin/pre-push"
-TAKE_IN = "take in: "
-# `rule N: <path>: <what>`, one per `\n`. No message holds `: `, so the path runs to the last one;
-# were a message to hold one, the path would name nothing and reject a folder above (more, not
-# less). The lint escapes every line end `str.splitlines` knows (xl.escape_path); the split is
-# still on `\n` only, so a raw one in a path never ends a line.
-RULE_RE = re.compile(r"rule ([1-9]): ")
+TAKE_IN = xl.TAKE_IN
+# `rule N: <path>: <what>`, one per `\n` (xl.defect_line). No message holds `: `, so the path runs
+# to the last one; were a message to hold one, the path would name nothing and reject a folder
+# above (more, not less). The lint escapes every line end `str.splitlines` knows
+# (xl.escape_path); the split is still on `\n` only, so a raw one in a path never ends a line.
 # The lint writes UTF-8 whatever the locale. A name that is not UTF-8 makes it fail, so the pull
 # is refused, as before.
 LINT_ENV = {"PYTHONIOENCODING": "utf-8:strict"}
@@ -57,21 +55,10 @@ class Refused(Exception):
 
 def snapshot(root: Path) -> dict[str, tuple]:
     """Every entry in the tree, by its path in the tree: its kind, size, inode and change time."""
-    out = {}
-
-    def fail(err: OSError) -> None:
-        raise Refused(f"cannot read the tree: {err.strerror}")
-
-    for dirpath, dirnames, filenames in os.walk(root, onerror=fail):
-        for name in dirnames + filenames:
-            path = Path(dirpath) / name
-            try:
-                st = os.lstat(path)
-            except OSError as e:
-                raise Refused(f"cannot read the tree: {e.strerror}") from None
-            out[path.relative_to(root).as_posix()] = (
-                stat.S_IFMT(st.st_mode), st.st_size, st.st_ino, st.st_mtime_ns, st.st_ctime_ns)
-    return out
+    try:
+        return xl.snapshot(root)
+    except OSError as e:
+        raise Refused(f"cannot read the tree: {e.strerror}") from None
 
 
 def pieces(path: str) -> list[str]:
@@ -188,18 +175,7 @@ def rejected(rule: str, found: str, entries: dict[str, str], folders: set[str]) 
     return out | {e for e, folded in entries.items() if at_or_below(folder, folded)}
 
 
-def defect(line: str) -> tuple[str, str] | None:
-    """A defect line's rule and decoded path; None if the line is not one."""
-    m = RULE_RE.match(line)
-    if not m:
-        return None
-    path, sep, what = line[m.end():].rpartition(": ")
-    if not (sep and what) or what[0].isspace():
-        return None
-    found = xl.unescape_path(path)
-    if found is None or not found.strip("/"):
-        return None
-    return m[1], found
+defect = xl.defect_line  # shared with exchange-collect-comm, which reads this tool's lines
 
 
 def eligible(stdout: str, before: dict[str, tuple], inbound: str) -> list[str]:
@@ -283,8 +259,7 @@ def main(argv: list[str]) -> int:
         print(TAKE_IN + xl.escape_path(rel))
     sys.stdout.flush()  # the summary on stderr comes after the lines it speaks of
     if code == 1:
-        print(f"{PROG}: defects in the pulled tree; take in only the files a `{TAKE_IN.strip()}` "
-              "line names", file=sys.stderr)
+        print(xl.PULL_CHECK_DEFECTS, file=sys.stderr)
     return code
 
 

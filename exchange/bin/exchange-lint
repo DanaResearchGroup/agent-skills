@@ -43,7 +43,7 @@ DEFAULT_SCREEN_TIMEOUT = 3600  # seconds for the one screen call over the whole 
 SCREEN_ROW_RE = re.compile(r"hit\t([0-9]+)\t[0-9]+\t[0-9.]+\t[0-9]+|more\t([0-9]+)\t[0-9]+")
 # `--terms-on-hub` asks which machine this is of factory-machine, beside this skill in the skills
 # checkout (~/.claude/skills/factory-machine/bin/factory-machine), as the template is found.
-FACTORY_MACHINE = Path(__file__).resolve().parents[2] / "factory-machine/bin/factory-machine"
+FACTORY_MACHINE = xl.FACTORY_MACHINE
 FACTORY_MACHINE_TIMEOUT = 30  # seconds
 DEFAULT_MAX_ITEM_BYTES = 1_000_000_000  # 1 GB
 WITHHELD = xl.WITHHELD
@@ -59,14 +59,9 @@ GUARD_VERDICT_RE = re.compile(r"([01])\t([0-9]+)")
 # its parts are masked is withheld whole.
 MASK_SPLITS = (re.compile(r"(/)"), re.compile(r"(\s+)"), re.compile(r"([\W_]+)"))
 
-# Rule 4: `YYYY.MM.DD <letter> <Title Case Name>.<ext>`; a data item folder drops `.<ext>`.
-_DATE = r"(?P<y>\d{4})\.(?P<m>\d{2})\.(?P<d>\d{2})"
-_WORD = r"[A-Za-z0-9][A-Za-z0-9&'()+,_-]*"
-_TITLE = rf"(?P<title>{_WORD}(?: {_WORD})*)"
-FILE_NAME_RE = re.compile(rf"^{_DATE} [a-z] {_TITLE}\.[A-Za-z0-9]+$")
-ITEM_NAME_RE = re.compile(rf"^{_DATE} [a-z] {_TITLE}$")
-MINOR_WORDS = frozenset(
-    "a an the and but or nor for of in on at to by vs with from per via as".split())
+# Rule 4's name forms live in exchangelib, shared with the comm collector.
+FILE_NAME_RE, ITEM_NAME_RE, COMM_NAME_RE = xl.FILE_NAME_RE, xl.ITEM_NAME_RE, xl.COMM_NAME_RE
+valid_name = xl.valid_name
 ARCHIVE_MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 # sha256sum escapes a name that holds a backslash, a newline or a carriage return: the line
 # starts with '\' and the name carries '\\', '\n' or '\r'.
@@ -400,18 +395,6 @@ def is_text(path: Path) -> bool:
         return b"\0" not in fh.read(SNIFF_BYTES)
 
 
-def valid_name(name: str, pattern: re.Pattern) -> bool:
-    m = pattern.match(name)
-    if not m:
-        return False
-    try:
-        dt.date(int(m["y"]), int(m["m"]), int(m["d"]))
-    except ValueError:
-        return False
-    words = m["title"].split(" ")
-    return all(not w[0].islower() or (i > 0 and w in MINOR_WORDS) for i, w in enumerate(words))
-
-
 def sha256(path: Path) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as fh:
@@ -617,6 +600,8 @@ class Lint:
                     self.add(4, item, f"a loose file; a data item is a folder with {xl.MANIFEST}")
             elif kind_name == "artifacts" and name == xl.SHOW_ME and kind == "dir":
                 self.check_show_me(item, to_hl)
+            elif kind_name == "artifacts" and name == xl.COMM and kind == "dir":
+                self.check_comm(item, to_hl)
             elif kind == "dir":
                 self.add(1, item, "a folder where only file items go")
             else:
@@ -629,10 +614,34 @@ class Lint:
             elif kind == "file":
                 self.check_file_item(f"{rel}/{name}", to_hl)
 
-    def check_file_item(self, rel: str, to_hl: bool) -> None:
+    def check_comm(self, rel: str, to_hl: bool) -> None:
+        """`comm/` holds only `<seat>/` folders, a seat by factory-machine's rule. A link or a
+        device here is rule 1 from the sweep."""
+        for name, kind in entries(self.root / rel):
+            sub = f"{rel}/{name}"
+            if kind == "file":
+                self.add(1, sub, "a file in comm/; Markdown for the owner goes in comm/<seat>/")
+            elif kind == "dir":
+                if xl.is_seat(name):
+                    self.check_comm_seat(sub, to_hl)
+                else:
+                    self.add(1, sub, "not a seat name; a seat is one path segment of letters, "
+                                     "digits, '.', '_' and '-', starting with a letter or digit")
+
+    def check_comm_seat(self, rel: str, to_hl: bool) -> None:
+        """`comm/<seat>/` holds only regular `.md` files with an A5 name, each a file item."""
+        for name, kind in entries(self.root / rel):
+            if kind == "dir":
+                self.add(1, f"{rel}/{name}", "a folder in comm/<seat>/; its items are files")
+            elif kind == "file":
+                self.check_file_item(f"{rel}/{name}", to_hl, COMM_NAME_RE,
+                                     "'YYYY.MM.DD <letter> <Title Case Name>.md'")
+
+    def check_file_item(self, rel: str, to_hl: bool, pattern: re.Pattern = FILE_NAME_RE,
+                        form: str = "'YYYY.MM.DD <letter> <Title Case Name>.<ext>'") -> None:
         path = self.root / rel
-        if not valid_name(path.name, FILE_NAME_RE):
-            self.add(4, rel, "the name is not 'YYYY.MM.DD <letter> <Title Case Name>.<ext>'")
+        if not valid_name(path.name, pattern):
+            self.add(4, rel, f"the name is not {form}")
         self.check_size(rel, os.lstat(path).st_size)
         if to_hl:
             self.check_not_instructions(rel)
