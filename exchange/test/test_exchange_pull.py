@@ -80,6 +80,8 @@ def load_tool():
 
 
 class PullBase(unittest.TestCase):
+    tree_name = PEER  # the peer tree's folder name under the scratch folder
+
     def setUp(self):
         # Resolved, so a scratch folder reached through a link (macOS /var) is not refused.
         self.tmp = Path(tempfile.mkdtemp(prefix="exchange-pull-test-")).resolve()
@@ -88,7 +90,7 @@ class PullBase(unittest.TestCase):
         planes = self.home / ".config/factory/planes"
         planes.parent.mkdir(parents=True)
         planes.write_text(PLANES)
-        self.tree = self.tmp / PEER
+        self.tree = self.tmp / self.tree_name
         r = subprocess.run([sys.executable, str(INIT), str(self.tree), "--side", "hl",
                             "--peer", PEER, "--planes", str(planes)],
                            capture_output=True, text=True)
@@ -659,9 +661,8 @@ class TestRunStatus(PullBase):
 REINIT_RE = re.compile(r"(?m)^- re-init owed: (.+)$")
 
 
-class TestReinitOwed(PullBase):
-    """A check whose only defect is rule 8 on the tree's own AGENTS.md names the re-init that
-    clears it. The run still fails, alarms within the budget and delivers nothing."""
+class ReinitBase(PullBase):
+    """Fixture for the re-init owed line: a peer tree whose AGENTS.md can be swapped."""
 
     def setUp(self):
         super().setUp()
@@ -700,6 +701,22 @@ class TestReinitOwed(PullBase):
         log = (self.state / "exchange-pull.log").read_text()
         return [ln for ln in log.splitlines() if ln.startswith("rule ")]
 
+    def run_printed_command(self, line: str) -> None:
+        """Run the line's command exactly as shlex reads it; the tree's AGENTS.md is current."""
+        cmd = shlex.split(line.split("on HL run: ", 1)[1])
+        self.assertEqual(Path(cmd[0]).name, "exchange-init")
+        self.assertEqual(cmd[1], str(self.tree))
+        planes = self.home / ".config/factory/planes"
+        r = subprocess.run([sys.executable, *cmd, "--planes", str(planes)],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.agents.read_text(), self.current)
+
+
+class TestReinitOwed(ReinitBase):
+    """A check whose only defect is rule 8 on the tree's own AGENTS.md names the re-init that
+    clears it. The run still fails, alarms within the budget and delivers nothing."""
+
     def test_an_older_template_names_the_reinit_and_delivers_nothing(self):
         old = self.older_template_text()
         self.put_agents(old)
@@ -715,14 +732,7 @@ class TestReinitOwed(PullBase):
     def test_the_named_command_clears_it(self):
         self.put_agents(self.older_template_text())
         text = self.assertFailedRun(self.run_pull(), "check")
-        cmd = shlex.split(self.reinit_line(text).split("on HL run: ", 1)[1])
-        self.assertEqual(Path(cmd[0]).name, "exchange-init")
-        self.assertEqual(Path(cmd[1]), self.tree)
-        planes = self.home / ".config/factory/planes"
-        r = subprocess.run([sys.executable, *cmd, "--planes", str(planes)],
-                           capture_output=True, text=True)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.agents.read_text(), self.current)
+        self.run_printed_command(self.reinit_line(text))
         r = self.run_pull()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(len(self.pointers()), 1)
@@ -808,6 +818,51 @@ class TestReinitOwed(PullBase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.alarms(), [])
         self.assertEqual(len(self.pointers()), 1)
+
+
+REINIT_FALLBACK = (f"on HL run exchange-init with --side hl --peer {PEER} on the tree set in "
+                   "EXCHANGE_PULL_TREE")
+
+
+class TestReinitTreePathPrintedAsIs(ReinitBase):
+    """A tree path shlex can quote but that escape_path leaves alone: the printed command,
+    pasted as is, names the real tree and clears the alarm."""
+
+    tree_name = f"{PEER} tree 'q\""
+
+    def test_the_printed_command_round_trips_to_the_real_tree(self):
+        self.put_agents(self.older_template_text())
+        line = self.reinit_line(self.assertFailedRun(self.run_pull(), "check"))
+        self.assertNotIn(REINIT_FALLBACK, line)
+        self.run_printed_command(line)
+        r = self.run_pull()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len(self.inbox_names(CLEARED_RE)), 1)
+
+
+class UnprintableTreeCases:
+    """Mixed into a ReinitBase whose tree path escape_path would change: the line names the
+    cause and exchange-init, but gives no command, since a printed one would name some other
+    path."""
+
+    def test_the_line_gives_no_command_and_names_the_setting(self):
+        self.put_agents(self.older_template_text())
+        line = self.reinit_line(self.assertFailedRun(self.run_pull(), "check"))
+        self.assertIn("this tree's AGENTS.md differs from the current template", line)
+        self.assertIn("exchange-init restores it", line)
+        self.assertIn(REINIT_FALLBACK, line)
+        self.assertNotIn("on HL run:", line)
+        self.assertNotIn(str(INIT), line)
+        self.assertNotIn(self.tmp.name, line)
+
+
+class TestReinitTreeWithBackslash(UnprintableTreeCases, ReinitBase):
+    tree_name = f"{PEER}\\tree"
+
+
+class TestReinitTreeWithNewline(UnprintableTreeCases, ReinitBase):
+    tree_name = f"{PEER}\ntree"
+
 
 
 HEARTBEAT ="to-hl/gates/beta/2026.12.01 a Peer Health.json"  # a name rule 4 accepts

@@ -400,8 +400,9 @@ defect-line count. It copies no tool output, since a defect
 line can name a held file. When the check's only defect line is rule 8 on the tree's own
 `AGENTS.md` (the lint's line, matched whole; a withheld term in it does not match), the alarm adds
 `- re-init owed:` with the `exchange-init <tree> --side hl --peer <peer>` run on HL that restores
-the file. The run still fails, and the pull never runs `exchange-init` itself. Budget, kept in
-`alarm-episode.json`:
+the file. When a path in that command holds a backslash or a line end, the line gives no command
+and points to the tree in `EXCHANGE_PULL_TREE` instead. The run still fails, and the pull
+never runs `exchange-init` itself. Budget, kept in `alarm-episode.json`:
 
 - the first failure of an episode alarms;
 - a changed step or result alarms again;
