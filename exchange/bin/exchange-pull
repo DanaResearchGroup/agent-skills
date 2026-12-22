@@ -27,7 +27,8 @@ failing step, exit code), which exchange-relay-watch reads from its own timer.
 A failed run writes an alarm into the inbox, within the alarm budget: the first failure of an
 episode, a changed step or result, and a reminder every 6 h. The first clean run after an
 episode writes a cleared notice. An alarm names the step, the result and the defect-line count,
-and copies no tool output: the log in the state folder holds that.
+and copies no tool output: the log in the state folder holds that. When the check's one defect is
+rule 8 on the tree's own AGENTS.md, the alarm also names the exchange-init run that restores it.
 
 With EXCHANGE_PULL_HEARTBEAT set, each run that reached the pull also judges the peer's
 heartbeat file. It is read only when the check exited 0 and named it. It is stale when the last
@@ -50,6 +51,7 @@ import fnmatch
 import hashlib
 import json
 import os
+import shlex
 import stat
 import subprocess
 import sys
@@ -67,6 +69,7 @@ from pulllib import (  # noqa: E402
 
 PROG = "exchange-pull"
 PULL_CHECK = Path(__file__).resolve().parent / "exchange-pull-check"
+INIT = Path(__file__).resolve().parent / "exchange-init"
 TAKE_IN = "take in: "
 
 LOCK = "exchange-pull.lock"
@@ -93,9 +96,10 @@ class Failed(Exception):
     """A step failed: alarm (within the budget) and deliver nothing more."""
 
     def __init__(self, step: str, result: str, defects: int | None = None,
-                 delivered: int | None = None):
+                 delivered: int | None = None, reinit: str | None = None):
         super().__init__(f"{step}: {result}")
         self.step, self.result, self.defects, self.delivered = step, result, defects, delivered
+        self.reinit = reinit  # the re-init that clears the check's one defect, when it is that
 
 
 # The steps.
@@ -152,6 +156,18 @@ def inbound_files(cfg: Config) -> dict[str, tuple]:
     return out
 
 
+def reinit_owed(cfg: Config, lines: list[str] | None) -> str | None:
+    """The exchange-init run that restores the tree's AGENTS.md, when the check's only defect
+    line is the lint's own rule 8 line for it (xl.AGENTS_DIFFERS_LINE, matched whole). Any other
+    line, or that line with a term withheld in it, gives None. The pull never runs it."""
+    if lines is None or [ln for ln in lines if not ln.startswith(TAKE_IN)] != [
+            xl.AGENTS_DIFFERS_LINE]:
+        return None
+    cmd = " ".join(shlex.quote(xl.escape_path(str(p))) for p in (INIT, cfg.tree))
+    return (f"this tree's {xl.AGENTS} differs from the current template, and exchange-init "
+            f"restores it; on HL run: {cmd} --side hl --peer {cfg.peer}")
+
+
 def check(cfg: Config, log) -> list[str]:
     """Run the hub check; the paths its `take in:` lines name, decoded. Any exit but 0 fails."""
     cmd = [sys.executable, str(PULL_CHECK), str(cfg.tree), "--peer", cfg.peer,
@@ -174,7 +190,8 @@ def check(cfg: Config, log) -> list[str]:
         lines = None  # output that does not end in a newline
     defects = None if lines is None else sum(not ln.startswith(TAKE_IN) for ln in lines)
     if proc.returncode != 0:
-        raise Failed("check", result_of(proc.returncode), defects=defects)
+        raise Failed("check", result_of(proc.returncode), defects=defects,
+                     reinit=reinit_owed(cfg, lines) if proc.returncode == 1 else None)
     if lines is None or defects:
         raise Failed("check", "exit 0 with output that is not `take in:` lines", defects=defects)
     paths = []
@@ -534,6 +551,8 @@ def alarm_text(peer: str, f: Failed, run: Run, since: str, kind: str, log: Path 
     lines += [f"- also failed: {note.step}: {note.result}" for note in notes]
     if f.defects is not None:
         lines.append(f"- defect lines: {f.defects}")
+    if f.reinit is not None:
+        lines.append(f"- re-init owed: {f.reinit}")
     if f.delivered is not None:
         lines.append(f"- pointers written before the failure: {f.delivered}")
     lines += [f"- run: {run.iso}", f"- failing since: {since}", f"- alarm: {kind}"]

@@ -397,7 +397,11 @@ same inbox. It names the step (`config`, `lock`, `log`, `pull`, `stamp`, `check`
 time, when the failure began, any other step that also failed, and the log path
 (`exchange-pull.log` in the state folder, rolled to `.1` past 1 MiB). For the check it gives the
 defect-line count. It copies no tool output, since a defect
-line can name a held file. Budget, kept in `alarm-episode.json`:
+line can name a held file. When the check's only defect line is rule 8 on the tree's own
+`AGENTS.md` (the lint's line, matched whole; a withheld term in it does not match), the alarm adds
+`- re-init owed:` with the `exchange-init <tree> --side hl --peer <peer>` run on HL that restores
+the file. The run still fails, and the pull never runs `exchange-init` itself. Budget, kept in
+`alarm-episode.json`:
 
 - the first failure of an episode alarms;
 - a changed step or result alarms again;
@@ -547,6 +551,12 @@ top: one ISO 8601 time with a zone, for example `2026-11-25T14:00:00Z`. The pull
 never carries it across. Before the first transfer no file has arrived, so every file in the
 inbound folder is a rule 2 defect. `AGENTS.md` is
 local to each side too: it names the side, so the lint compares it with this side's text.
+
+## Merge notes
+
+- [ ] A change to `templates/AGENTS.md.tmpl` is followed by `exchange-init` on each live tree:
+      on HL, `~/exchange/<peer>` with `--side hl`, and on each peer, its tree with `--side peer`.
+      Until then rule 8 fails there, and the timed pull delivers nothing.
 
 ## Terms
 

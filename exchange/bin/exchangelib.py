@@ -65,6 +65,11 @@ TAKE_IN = "take in: "
 PULL_CHECK_DEFECTS = ("exchange-pull-check: defects in the pulled tree; take in only the files "
                       "a `take in:` line names")
 
+# Rule 8's line for a top AGENTS.md that is not what exchange-init writes for this side. The lint
+# prints it and exchange-pull matches it whole, to name the re-init that restores the file.
+AGENTS_DIFFERS = "differs from what exchange-init writes for this side; only the tool writes it"
+AGENTS_DIFFERS_LINE = f"rule 8: {AGENTS}: {AGENTS_DIFFERS}"
+
 # The kinds under each direction. `to-peer` stands for `to-<peer>`.
 TO_PEER_KINDS = ("instructions", "data")
 TO_HL_KINDS = ("artifacts", "data", "gates")

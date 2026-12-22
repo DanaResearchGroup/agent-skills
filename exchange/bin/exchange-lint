@@ -548,8 +548,7 @@ class Lint:
     def check_agents_md(self) -> None:
         if (self.root / xl.AGENTS).read_text(errors="replace") != xl.render_agents(
                 self.side, self.peer):
-            self.add(8, xl.AGENTS, "differs from what exchange-init writes for this side; "
-                                   "only the tool writes it")
+            self.add(8, xl.AGENTS, xl.AGENTS_DIFFERS)
 
     def check_archive(self) -> None:
         for name, kind in entries(self.root / xl.ARCHIVE):
