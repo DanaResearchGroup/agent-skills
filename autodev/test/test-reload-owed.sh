@@ -3,8 +3,8 @@
 # line, and that line is the first one typed after it. The wait leaves
 # <sid>.reload-owed; while it is valid and nothing compacted, the seat gets no
 # /handoff and no /compact; once <sid>.compacted is newer than its line 1 it
-# turns into reload-pending, which the watcher serves; at its limit it goes and
-# the requests run as before.
+# turns into reload-pending, which the watcher serves; at its limit it goes, is
+# counted as an abort, and the requests wait for the sweep's gates.
 
 . "$(dirname "$0")/lib.sh"
 
@@ -50,6 +50,26 @@ compacted_at() { printf '%s\n' "$1" > "$STATE/$SID.compacted"; }
 sent() { cat "$SB/sent.log"; }
 # The line typed right after the last /compact, or nothing.
 after_compact() { awk 'f { print; exit } $0 == "/compact" { f = 1 }' "$SB/sent.log"; }
+# Run the real watcher under a wrapper that records each run's end, so a
+# sweep's detached watcher can be awaited.
+real_watcher_awaited() {
+  mv "$BIN/auto-handoff-watch.sh" "$BIN/auto-handoff-watch-real.sh"
+  cat > "$BIN/auto-handoff-watch.sh" <<'STUB'
+#!/usr/bin/env bash
+bash "$(dirname "$0")/auto-handoff-watch-real.sh" "$@"
+printf 'done\n' >> "$SB/watch-done.log"
+STUB
+  chmod +x "$BIN/auto-handoff-watch.sh"
+}
+sweep_awaited() { # a sweep, then the end of every watcher it woke
+  local end
+  sweep
+  end=$(( $(date +%s) + 20 ))
+  until [ "$(LOG | grep -c 'SWEEP re-arming watcher')" -le "$(cat "$SB/watch-done.log" 2>/dev/null | wc -l)" ]; do
+    [ "$(date +%s)" -lt "$end" ] || { _fail "await the sweep's watcher" "not done in 20 s"; return 1; }
+    sleep 0.1
+  done
+}
 
 echo "== a compaction that ends after the wait gets its reload, first =="
 setup 50
@@ -120,7 +140,7 @@ assert_eq "no /handoff once the marker is seen under the lock" "$(sent)" ""
 assert_contains "the watcher says why" "$(LOG)" "SKIP reload-owed"
 sandbox_rm
 
-echo "== a compaction that never ends: the marker goes, the request runs =="
+echo "== a compaction that never ends: the marker goes, nothing else is sent =="
 setup
 owe $(( $(date +%s) - 3700 ))
 touch -d '62 minutes ago' "$(OWED)"
@@ -128,23 +148,109 @@ printf '%s\n' $(( $(date +%s) - 3700 )) > "$STATE/$SID.cooldown"
 : > "$STATE/$SID.compact-request"; touch -d '61 minutes ago' "$STATE/$SID.compact-request"
 watch
 assert_contains "the expired marker is removed and logged" "$(LOG)" "DROP reload-owed: no compaction within 3600s"
+assert_no_file "it is gone" "$(OWED)"
 assert_eq "the expiry is the counted abort" "$(cat "$STATE/$SID.abort-count" 2>/dev/null)" 1
-assert_eq "the pending compact-request is served again" "$(head -n 1 "$SB/sent.log")" "/compact"
-# That /compact did not complete either (nothing here compacts), so its own
-# wait left a fresh marker, not the expired one.
-assert_eq "the marker now is the new /compact's" \
-  "$([ "$(sed -n 1p "$(OWED)")" -ge $(( $(date +%s) - 30 )) ] && echo yes)" yes
+assert_eq "the run that counts it types nothing" "$(sent)" ""
+assert_file "the compact-request waits for the next run" "$STATE/$SID.compact-request"
+watch
+assert_eq "the next run serves the pending compact-request" "$(head -n 1 "$SB/sent.log")" "/compact"
 sandbox_rm
-# Through the sweep: the expired marker wakes the watcher despite the cooldown.
+# Through the sweep: an expired marker opens no gate. A fresh cooldown holds it.
 setup
 owe $(( $(date +%s) - 3700 ))
 touch -d '62 minutes ago' "$(OWED)"
 : > "$STATE/$SID.compact-request"; touch -d '61 minutes ago' "$STATE/$SID.compact-request"
 printf '%s\n' "$(date +%s)" > "$STATE/$SID.cooldown"
+stub_watcher
 sweep
-wait_log "DROP reload-owed: no compaction"
-sleep 1
-assert_no_file "the sweep's watcher removes it" "$(OWED)"
+assert_not_launched "the cooldown holds a seat whose marker expired" "$SID"
+assert_file "the marker waits for the watcher" "$(OWED)"
+sandbox_rm
+# At the abort limit, an expired marker does not keep the seat driven.
+setup
+owe $(( $(date +%s) - 3700 ))
+touch -d '62 minutes ago' "$(OWED)"
+printf '5\n' > "$STATE/$SID.abort-count"
+stub_watcher
+sweep
+assert_not_launched "the abort limit holds a seat whose marker expired" "$SID"
+assert_file "and the seat is flagged stuck" "$STATE/$SID.stuck"
+sandbox_rm
+
+echo "== a compaction that never ends, sweep after sweep: the abort limit bites =="
+# Each sweep's watcher is the real one, awaited. Between sweeps the clock is
+# moved on by ageing the marker and the cooldown past their limits.
+setup 50
+real_watcher_awaited
+age_out() {
+  if [ -f "$(OWED)" ]; then
+    { printf '%s\n' $(( $(date +%s) - 3700 )); sed -n 2p "$(OWED)"; } > "$SB/owed.new"
+    mv -f "$SB/owed.new" "$(OWED)"
+    touch -d '62 minutes ago' "$(OWED)"
+  fi
+  if [ -f "$STATE/$SID.cooldown" ]; then
+    printf '%s\n' $(( $(date +%s) - 3700 )) > "$STATE/$SID.cooldown"
+    touch -d '62 minutes ago' "$STATE/$SID.cooldown"
+  fi
+  [ -f "$STATE/$SID.compact-request" ] || : > "$STATE/$SID.compact-request"
+}
+age_out
+for _ in $(seq 1 14); do
+  [ -f "$STATE/$SID.stuck" ] && break
+  sweep_awaited
+  age_out
+done
+compacts=$(grep -cxF /compact "$SB/sent.log" 2>/dev/null)
+assert_eq "/compact is sent MAX_ABORTS times, no more" "${compacts:-0}" 5
+assert_file "and the seat is flagged stuck" "$STATE/$SID.stuck"
+sweep_awaited
+assert_eq "a stuck seat gets nothing more" "$(grep -cxF /compact "$SB/sent.log")" "${compacts:-0}"
+sandbox_rm
+
+echo "== another watcher serves the marker before this one has the lock =="
+# The marker let this run past the cooldown gate; it is gone by the lock.
+setup 50
+owe $(( $(date +%s) - 60 ))
+touch -d '1 minute ago' "$(OWED)"
+printf '%s\n' "$(date +%s)" > "$STATE/$SID.cooldown"
+: > "$STATE/$SID.handoff-request"
+cat > "$SB/fakebin/ln" <<'STUB'
+#!/usr/bin/env bash
+for a in "$@"; do
+  [ "$a" = "$STATE/$SID.cycle.lock" ] && rm -f "$STATE/$SID.reload-owed"
+done
+exec /bin/ln "$@"
+STUB
+chmod +x "$SB/fakebin/ln"
+watch
+assert_no_file "the injection ran" "$(OWED)"
+assert_eq "no /handoff while the cooldown holds" "$(sent)" ""
+assert_contains "the cooldown is checked under the lock" "$(LOG)" "SKIP cooldown active"
+assert_file "the request waits for the cooldown" "$STATE/$SID.handoff-request"
+sandbox_rm
+# The other watcher promoted it and its send was refused: the reload it
+# became is pending, and it goes in before any request.
+setup 50
+owe $(( $(date +%s) - 120 ))
+touch -d '2 minutes ago' "$(OWED)"
+: > "$STATE/$SID.handoff-request"
+touch -d '3 minutes ago' "$STATE/$SID.handoff-request"
+cat > "$SB/fakebin/ln" <<'STUB'
+#!/usr/bin/env bash
+for a in "$@"; do
+  if [ "$a" = "$STATE/$SID.cycle.lock" ] && [ -f "$STATE/$SID.reload-owed" ]; then
+    sed -n 2p "$STATE/$SID.reload-owed" > "$STATE/$SID.reload-pending"
+    rm -f "$STATE/$SID.reload-owed"
+  fi
+done
+exec /bin/ln "$@"
+STUB
+chmod +x "$SB/fakebin/ln"
+watch
+assert_no_file "the injection ran" "$(OWED)"
+assert_eq "no /handoff ahead of the pending reload" "$(sent)" ""
+assert_file "the pending reload waits for the next run" "$STATE/$SID.reload-pending"
+assert_file "the request too" "$STATE/$SID.handoff-request"
 sandbox_rm
 
 echo "== a compaction that ends between the last look and the write =="
@@ -244,10 +350,13 @@ setup
 owe $(( $(date +%s) - 120 ))
 compacted_at $(( $(date +%s) - 30 ))
 printf '5\n' > "$STATE/$SID.abort-count"
-stub_watcher
-sweep
-assert_launched "the sweep still wakes the watcher" "$SID"
-assert_no_file "and raises no stuck flag" "$STATE/$SID.stuck"
+real_watcher_awaited
+sweep_awaited
+assert_eq "the reload is typed, and nothing else" "$(sent)" "$(reload_line)"
+assert_no_file "no stuck flag is raised" "$STATE/$SID.stuck"
+assert_no_file "the owed marker is gone" "$(OWED)"
+sweep_awaited
+assert_eq "it is typed once" "$(sent)" "$(reload_line)"
 sandbox_rm
 
 finish

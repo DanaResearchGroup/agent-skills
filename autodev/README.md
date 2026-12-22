@@ -127,14 +127,19 @@ lies in the future. The watcher judges it only under the cycle lock (`reload_owe
   present, a watcher died between the two steps: the owed marker is dropped and the pending one
   served once.
 - No compaction yet: the seat gets no `/handoff` and no `/compact`, from the watcher or the sweep.
-- Past its limit with no compaction: it is removed and logged, and the requests run as before.
+- Past its limit with no compaction: it is removed, logged and counted as an abort. That run sends
+  nothing more; the requests go through the sweep's gates next time, the abort limit among them.
 - Retired like `reload-pending`: by a newer handoff request or handoff, or a pane that another
   session now owns. The dead-session reaper archives it with the other markers.
 
 The wait's timeout is not counted as an abort: the seat is slow, not wedged, and a count that
 reached `MAX_ABORTS` would stop the sweep driving the seat that owes the reload. The expiry is
-counted instead, once, since that compaction never ended. A seat with an owed reload is driven
-whatever its abort count.
+counted instead, once, since that compaction never ended. Only a marker that still owes the reload
+(no compaction yet, or a compaction that ended inside the window) takes the seat past the cooldown
+and the abort limit; an expired or superseded one takes it past neither. So a seat whose
+compactions never end gets `MAX_ABORTS` of them and is then flagged stuck. A watcher that the
+marker took past the cooldown and that has no reload to send (another watcher served the marker
+first, or it was superseded) checks the cooldown again under the lock.
 
 **Overshoot and compact-wait alarms.** A seat more than 100,000 tokens past its handoff line
 (300,000 on a 1M-context seat), on a reading under an hour old with the watcher armed, gets one

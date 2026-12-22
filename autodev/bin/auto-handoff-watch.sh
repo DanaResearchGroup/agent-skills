@@ -332,9 +332,14 @@ cooldown_active(){
   [ $(( now - last )) -lt "$COOLDOWN" ]
 }
 # The timeout that writes an owed reload stamps the cooldown; serving it must
-# not wait that out. It is checked again under the lock if the marker goes.
-if [ "$reload_retry" != 1 ] && [ ! -f "$reload_owed" ] && cooldown_active; then
-  log "SKIP cooldown active (pct=$pct)"; exit 0
+# not wait that out. A run let past here only by the marker checks the cooldown
+# again under the lock unless it serves the reload, whatever became of the file.
+owed_seen=0
+[ -f "$reload_owed" ] && owed_seen=1
+owed_passed_cooldown=0
+if [ "$reload_retry" != 1 ] && cooldown_active; then
+  [ "$owed_seen" = 1 ] || { log "SKIP cooldown active (pct=$pct)"; exit 0; }
+  owed_passed_cooldown=1
 fi
 
 # --- pane registration gate (herdr preferred, tmux fallback) ---
@@ -661,7 +666,7 @@ promote_reload_owed(){
     mv -f "$tmp" "$reload_marker"; } 2>/dev/null || { rm -f "$tmp" 2>/dev/null; return 1; }
   rm -f "$reload_owed" 2>/dev/null
 }
-settle_reload_owed(){ # sets owed_outcome: none | waiting | promoted | dropped
+settle_reload_owed(){ # sets owed_outcome: none | waiting | promoted | dropped | expired
   local st
   owed_outcome=none
   st=$(reload_owed_status "$STATE" "$AUTODEV_HOME/handoffs" "$sid") || return 0
@@ -682,7 +687,7 @@ settle_reload_owed(){ # sets owed_outcome: none | waiting | promoted | dropped
     expired)
       # The compaction never ended: this, not the timeout, is the failed cycle.
       rm -f "$reload_owed" 2>/dev/null
-      owed_outcome=dropped
+      owed_outcome=expired
       note_last_abort "/compact sent at ${owed_since:-?} never completed within ${RELOAD_OWED_TTL}s"
       bump_abort_count
       log "DROP reload-owed: no compaction within ${RELOAD_OWED_TTL}s of the /compact sent at ${owed_since:-?} (consecutive aborts: $abort_n)" ;;
@@ -696,12 +701,22 @@ if [ -f "$reload_owed" ]; then
       log "SKIP reload-owed: the /compact sent at ${owed_since:-?} has not completed; no /handoff or /compact until it does (pct=$pct)"
       exit 0 ;;
     promoted) reload_retry=1 ;;
-    dropped)
-      # The cooldown the timeout stamped may still hold for the requests.
-      if [ "$reload_retry" != 1 ] && cooldown_active; then
-        log "SKIP cooldown active (pct=$pct)"; exit 0
-      fi ;;
+    expired)
+      # The run that counts the abort sends nothing more: the requests go
+      # through the sweep's gates next time, its abort limit among them.
+      exit 0 ;;
   esac
+elif [ "$owed_seen" = 1 ] && [ "$reload_retry" != 1 ] && [ -f "$reload_marker" ]; then
+  # Another watcher promoted the marker since this run saw it, and its reload
+  # is still pending: it goes in before any request, at the next run.
+  log "SKIP reload-owed became reload-pending under another watcher; it goes in first (pct=$pct)"
+  exit 0
+fi
+# The marker let this run past the cooldown gate and gave it no reload to send
+# (it was served, superseded or unreadable meanwhile): the cooldown the
+# timeout stamped holds for the requests.
+if [ "$owed_passed_cooldown" = 1 ] && [ "$reload_retry" != 1 ] && cooldown_active; then
+  log "SKIP cooldown active (pct=$pct)"; exit 0
 fi
 # Woken only for the owed reload, and it is gone or settled with nothing to
 # send: any request runs at the next Stop or sweep, through every gate above.
@@ -1272,7 +1287,8 @@ if [ "$DRY" = 0 ]; then
   # newer than t1. This timeout is not counted as an abort: the seat is slow,
   # not wedged, and a count that reached MAX_ABORTS would stop the sweep
   # driving the very seat that owes the reload. The abort is counted when the
-  # marker expires with no compaction (settle_reload_owed).
+  # marker expires with no compaction (settle_reload_owed); that run sends
+  # nothing more, so the sweep's abort limit stops a seat that never compacts.
   if [ "$ok" != 1 ]; then
     owed_why="/compact did not complete within ${WAIT_COMPACT}s"
     prepare_reload_line

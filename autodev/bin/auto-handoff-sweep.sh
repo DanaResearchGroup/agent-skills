@@ -1305,14 +1305,17 @@ for pf in "$STATE"/*.herdr-pane "$STATE"/*.tmux-pane; do
 
   # An owed reload (I-1201): a /compact whose wait ended before the compaction
   # did. Read only here; the watcher promotes, retires or expires it under the
-  # cycle lock. While it waits, the seat gets no /handoff and no /compact, and
-  # no abort count or cooldown keeps the watcher from serving it.
-  reload_owed=0; owed_status=""
+  # cycle lock. While it waits, the seat gets no /handoff and no /compact. A
+  # marker that still owes the reload (waiting, compacted) passes the cooldown
+  # and the abort limit; an expired or superseded one passes neither, so the
+  # watcher that counts an expiry is woken only when those gates allow it.
+  reload_owed=0; owed_status=""; owed_exempt=0
   if [ -f "$STATE/$sid.reload-owed" ]; then
     reload_owed=1
     owed_status=waiting
     command -v reload_owed_status >/dev/null 2>&1 &&
       owed_status=$(reload_owed_status "$STATE" "$AUTODEV_HOME/handoffs" "$sid" "$now" || echo waiting)
+    case "$owed_status" in waiting|compacted) owed_exempt=1 ;; esac
   fi
 
   # A cycle genuinely in flight must not be piled onto. Reload cleanup above
@@ -1335,7 +1338,7 @@ for pf in "$STATE"/*.herdr-pane "$STATE"/*.tmux-pane; do
     fi
   fi
   if fresh "$STATE/$sid.cooldown" "$COOLDOWN" && [ "$dry_preview" = 0 ] &&
-     [ "$reload_pending" = 0 ] && [ ! -f "$reload_attempt" ] && [ "$reload_owed" = 0 ]; then
+     [ "$reload_pending" = 0 ] && [ ! -f "$reload_attempt" ] && [ "$owed_exempt" = 0 ]; then
     continue
   fi
 
@@ -1346,7 +1349,7 @@ for pf in "$STATE"/*.herdr-pane "$STATE"/*.tmux-pane; do
   [ -f "$STATE/$sid.abort-count" ] && aborts=$(cat "$STATE/$sid.abort-count" 2>/dev/null || echo 0)
   case "$aborts" in ''|*[!0-9]*) aborts=0 ;; esac
   if [ "$aborts" -ge "$MAX_ABORTS" ] && [ "$reload_pending" = 0 ] &&
-     [ ! -f "$reload_attempt" ] && [ "$reload_owed" = 0 ]; then
+     [ ! -f "$reload_attempt" ] && [ "$owed_exempt" = 0 ]; then
     if [ ! -f "$STATE/$sid.stuck" ]; then
       printf 'aborted %s consecutive auto-handoff cycles\n' "$aborts" > "$STATE/$sid.stuck"
       log "$sid" "STUCK after $aborts consecutive aborted cycles — no longer auto-retrying (status line flags it)"
