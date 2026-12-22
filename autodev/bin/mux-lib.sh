@@ -1137,13 +1137,15 @@ _mux_view_held(){ # $1 = the view both reads agreed on
 # composer region left in MUX_COMPOSER_REGION and the view in MUX_COMPOSER_VIEW;
 # MUX_COMPOSER_WHY says why not. On a `text` refusal MUX_COMPOSER_CLASS holds
 # limit-banner.py's "class=<kind> len=<n>": what it read as text, for the log,
-# never the text itself (I-1046). Empty after any other outcome.
+# never the text itself (I-1046), and MUX_COMPOSER_SAW the same in words, for
+# a person reading the log or a notice. Both empty after any other outcome.
 _mux_composer_read(){ # [$1 = expected text]
-  local screen out exact=()
+  local screen out line exact=()
+  local re='^composer-clear: refused (class=[a-z-]+ len=[0-9]+)(: ([a-z0-9 ,:;()-]+))?$'
   # herdr's read carries no row padding: a space past the one after ❯ was typed.
   [ "$MUX" = herdr ] && exact=(--exact-spaces)
   MUX_COMPOSER_REGION=""
-  MUX_COMPOSER_CLASS=""
+  MUX_COMPOSER_CLASS="" MUX_COMPOSER_SAW=""
   MUX_COMPOSER_WHY=unreadable
   mux_read_screen 200 screen || return 1
   [ -n "$(printf '%s' "$screen" | tr -d '[:space:]')" ] || return 1
@@ -1160,8 +1162,11 @@ _mux_composer_read(){ # [$1 = expected text]
     MUX_COMPOSER_WHY=""
     return 0
   fi
-  MUX_COMPOSER_CLASS=$(printf '%s\n' "$out" |
-    sed -n 's/^composer-clear: refused \(class=[a-z-]* len=[0-9]*\)$/\1/p' | head -n 1)
+  while IFS= read -r line; do
+    [[ $line =~ $re ]] || continue
+    MUX_COMPOSER_CLASS=${BASH_REMATCH[1]} MUX_COMPOSER_SAW=${BASH_REMATCH[3]}
+    break
+  done <<< "$out"
   return 1
 }
 
@@ -1208,8 +1213,8 @@ _mux_refuse_composer_changed(){ # $1 = our staged text, $2 = what is sent
 
 _mux_composer_refused(){ # $1 = what is sent
   MUX_REFUSAL_REASON=composer-busy
-  printf 'mux: refused: pane %s composer is not clear and quiet (%s)%s\n' "$PANE" "$MUX_COMPOSER_WHY" \
-    "${MUX_COMPOSER_CLASS:+ $MUX_COMPOSER_CLASS}" >&2
+  printf 'mux: refused: pane %s composer is not clear and quiet (%s)%s%s\n' "$PANE" "$MUX_COMPOSER_WHY" \
+    "${MUX_COMPOSER_CLASS:+ $MUX_COMPOSER_CLASS}" "${MUX_COMPOSER_SAW:+: $MUX_COMPOSER_SAW}" >&2
   _mux_defer_note "${1:-}"
   return 1
 }
@@ -1318,10 +1323,13 @@ _mux_defer_write(){ # $1 file, $2 first, $3 last, $4 notified, $5 what
   return 1
 }
 
+# ": <words>" of the last refusal (MUX_COMPOSER_SAW), for a notice; else nothing.
+_mux_saw_words(){ printf '%s' "${MUX_COMPOSER_SAW:+: $MUX_COMPOSER_SAW}"; }
+
 _mux_defer_notice(){ # $1 what, $2 minutes waited, $3 first refusal epoch
   local text
   text="autodev: $(_mux_sender) has waited $2 min to type [$1] into this seat; every try was refused:"
-  text="$text ${MUX_REFUSAL_REASON:-composer-busy} (${MUX_COMPOSER_WHY:-unknown}). It types only"
+  text="$text ${MUX_REFUSAL_REASON:-composer-busy} (${MUX_COMPOSER_WHY:-unknown})$(_mux_saw_words). It types only"
   text="$text when the input line is empty and no key arrived for ${MUX_QUIET_S} s."
   mux_lane_notice "$3" "$text"
 }
@@ -1402,7 +1410,7 @@ _mux_defer_owner_notice(){ # $1 what, $2 minutes waited, $3 first refusal epoch
   fi
   text="autodev: $(_mux_sender) has waited $2 min to type [$1] into the seat in pane $PANE"
   text="$text (tab \"${label:-unknown}\"); every try was refused:"
-  text="$text ${MUX_REFUSAL_REASON:-composer-busy} (${MUX_COMPOSER_WHY:-unknown}). It types only"
+  text="$text ${MUX_REFUSAL_REASON:-composer-busy} (${MUX_COMPOSER_WHY:-unknown})$(_mux_saw_words). It types only"
   text="$text when the input line is empty and no key arrived for ${MUX_QUIET_S} s; the seat's"
   text="$text own lane has the same notice."
   mux_lane_notice "$3" "$text" "$to"
@@ -1498,7 +1506,7 @@ mux_send_line(){ # $1 = text
   # left text in the input line.
   MUX_LINE_STAGED=0
   MUX_REFUSAL_REASON=""
-  MUX_COMPOSER_WHY="" MUX_COMPOSER_CLASS=""
+  MUX_COMPOSER_WHY="" MUX_COMPOSER_CLASS="" MUX_COMPOSER_SAW=""
   MUX_STAGED_PANE=""
   _mux_refuse_staged_attempt && { _mux_refused_reset; return "$MUX_REFUSED"; }
   _mux_refuse_if_awaiting || { _mux_refused_reset; return "$MUX_REFUSED"; }
@@ -1523,7 +1531,7 @@ mux_send_line(){ # $1 = text
 # so the Enter that follows it expects that text, and only it, in the composer.
 mux_stage_text(){ # $1 = text
   MUX_REFUSAL_REASON=""
-  MUX_COMPOSER_WHY="" MUX_COMPOSER_CLASS=""
+  MUX_COMPOSER_WHY="" MUX_COMPOSER_CLASS="" MUX_COMPOSER_SAW=""
   MUX_STAGED_PANE=""
   _mux_refuse_staged_attempt && { _mux_refused_reset; return "$MUX_REFUSED"; }
   _mux_refuse_if_awaiting || { _mux_refused_reset; return "$MUX_REFUSED"; }
@@ -1544,7 +1552,7 @@ mux_stage_text(){ # $1 = text
 mux_send_key(){ # [--own-prompt] $1 = key
   local expect="" now
   MUX_REFUSAL_REASON=""
-  MUX_COMPOSER_WHY="" MUX_COMPOSER_CLASS=""
+  MUX_COMPOSER_WHY="" MUX_COMPOSER_CLASS="" MUX_COMPOSER_SAW=""
   _mux_refuse_staged_attempt && { _mux_refused_reset; return "$MUX_REFUSED"; }
   case "${1:-}" in
     --own-prompt)
