@@ -234,16 +234,45 @@ _BG_LABEL = r"(?:" + r"|".join((
     r"saving memories",
 )) + r")" + _NEEDS_INPUT
 _ULTRAPLAN = r"(?:◆ ultraplan ready|◇ ultraplan needs your input|◇ ultraplan)" + _NEEDS_INPUT
+# The segments that can stand between the mode and the label, or after the plain
+# mode row's key hint (I-1204). From the same bundle, 2.1.332: `zpt` draws, in
+# this order, the mode, the agents hint of a background session, the
+# pull-request segment, the label and the hint; a session in the foreground has
+# the agents hint after the pull-request segment. `TQs` writes the badge (a
+# GitHub "PR #N" or a GitLab "MR !N"; its review state is only a colour), `Evr`
+# the two notices drawn in the badge's place, `VG` the agents hint. On a narrow
+# pane `zpt` leaves out "(shift+tab to cycle)" beside a badge. Not here, because
+# their words are not fixed: footerLinksRegexes links, the footer indicator and
+# an artifact's title.
+_PR_SEG = r"(?:" + r"|".join((
+    r"PR #[1-9]\d*",
+    r"MR ![1-9]\d*",
+    r"gh auth login for PR status",
+    r"install gh for PR status",
+)) + r")"
+_AGENTS = r"← (?:" + r"|".join((
+    r"for agents",
+    r"1 agent",
+    r"(?:[2-9]|[1-9]\d|99\+) agents",
+    r"(?:[1-9]\d?|99\+) done",
+)) + r")"
+_CYCLE = r" \(shift\+tab to cycle\)"
+_PLAIN_TAIL = r"(?:" + r"|".join((
+    _CYCLE + r"(?: · " + _AGENTS + r")?",
+    r"(?:" + _CYCLE + r")?(?: · " + _AGENTS + r")? · " + _PR_SEG,
+    r"(?:" + _CYCLE + r")? · " + _PR_SEG + r" · " + _AGENTS,
+)) + r")"
 _BG_ROW = (
     r"(?:[⏵⏸]{1,2} )?"
     r"(?:auto mode|accept edits|plan mode|bypass permissions|don't ask|manual mode) on · "
+    r"(?:" + _AGENTS + r" · )?"
+    r"(?:" + _PR_SEG + r" · )?"
     r"(?:" + _BG_LABEL + r"|" + _ULTRAPLAN + r"(?: · ↓ to view)?)"
     r" · ↓ to (?:manage|resume subagent)")
 CLAUDE_STATUS = tuple(re.compile(p) for p in (
     _STATUS_LINE,
     _CONTEXT_BAR,
-    r"(?:[⏵⏸]{1,2} )?(?:auto mode|accept edits|plan mode|bypass permissions) on"
-    r" \(shift\+tab to cycle\)(?: · ← for agents)?",
+    r"(?:[⏵⏸]{1,2} )?(?:auto mode|accept edits|plan mode|bypass permissions) on" + _PLAIN_TAIL,
     _BG_ROW,
     r"\? for shortcuts",
     r"✔ Update installed · Restart to apply",

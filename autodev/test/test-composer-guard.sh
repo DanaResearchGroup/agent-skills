@@ -713,6 +713,69 @@ for row in "${A}2 background tasks$M please" "${A}2 background tasks please$M" \
     "composer-clear: refused class=status-row"
 done
 
+echo "== G18: the footer's pull-request segment is part of the mode row (I-1204) =="
+# Claude Code 2.1.332 draws "⏵⏵ auto mode on · PR #123 · 4 shells · ↓ to manage"
+# on a branch with an open pull request; the guard knew nothing between the mode
+# and the label, so an idle seat there was never handed off. C is the plain
+# mode row, N the same row on a pane too narrow for its key hint.
+C='⏵⏵ auto mode on (shift+tab to cycle)'
+N='⏵⏵ auto mode on'
+PR_OK=("${A}PR #123 · 4 shells$M" "${A}PR #7 · 1 background task$M" "${A}MR !45 · 2 shells$M"
+       "${A}gh auth login for PR status · 1 shell$M" "${A}install gh for PR status · 1 shell$M"
+       "${A}PR #123 · 1 MCP task · needs your input$M" "${A}PR #123 · ◆ ultraplan ready · ↓ to view$M"
+       "${A}PR #123 · 1 background agent · ↓ to resume subagent"
+       "${A}← for agents · PR #123 · 4 shells$M" "${A}← 2 agents · 4 shells$M"
+       "⏸ plan mode on · PR #123 · 4 shells$M"
+       "$C · PR #123" "$C · MR !45" "$C · gh auth login for PR status" "$C · install gh for PR status"
+       "$C · PR #123 · ← for agents" "$C · ← for agents · PR #123" "$N · PR #123"
+       "$N · PR #123 · ← for agents" "$N · ← for agents · PR #123"
+       "$C · ← for agents" "$C · ← 1 agent" "$C · ← 2 agents" "$C · ← 42 agents" "$C · ← 99+ agents"
+       "$C · ← 1 done" "$C · ← 12 done" "$C · ← 99+ done")
+for row in "${PR_OK[@]}"; do
+  assert_contains "the row is placed: $row" "$(bg_row "$row")" "  $row"
+  assert_eq "an empty composer over it reads empty: $row" "$(bg_row "$row" | lb --exact-spaces)" 0
+  assert_eq "a draft over it refuses: $row" \
+    "$(bg_row "$row" | sed 's/^❯$/❯ half a sentence/' | lb_err --exact-spaces | sed 's/ len=.*//')" \
+    "composer-clear: refused class=box-text"
+  assert_eq "the row typed in the composer refuses: $row" \
+    "$(bg_row "$row" | sed "s|^❯\$|❯ $row|" | lb_err --exact-spaces | sed 's/ len=.*//')" \
+    "composer-clear: refused class=box-text"
+done
+# Through the send guard, as the watcher sends: the incident's row takes /handoff.
+setup claude; bg_row "${A}PR #123 · 4 shells$M" > "$SB/herdr/screen.txt"
+out=$(send herdr mux_send_line /handoff)
+assert_eq "the pull-request row: the empty composer takes /handoff" "${out%% *}" 0
+assert_eq "the pull-request row: exactly the line is typed" "$(typed)" "RUN /handoff"
+sandbox_rm
+# Still refused: a segment alone, a badge with no number or a bad one, two
+# badges, a segment where the program does not draw it, a word or a slash
+# command beside the row, a working session's hint, other words as a segment.
+P="${A}PR #123 · 4 shells$M"
+for row in "PR #123" "MR !45" "← for agents" "gh auth login for PR status" \
+           "${A}PR # · 4 shells$M" "${A}PR #12a · 4 shells$M" "${A}PR 123 · 4 shells$M" \
+           "${A}PR #0 · 4 shells$M" "${A}PR #012 · 4 shells$M" "${A}pr #123 · 4 shells$M" \
+           "${A}PR !123 · 4 shells$M" "${A}MR #45 · 4 shells$M" \
+           "${A}PR #123 · PR #124 · 4 shells$M" "${A}PR #123 · MR !45 · 4 shells$M" \
+           "${A}PR #123 · gh auth login for PR status · 4 shells$M" \
+           "${A}4 shells · PR #123$M" "${A}4 shells$M · PR #123" "PR #123 · $P" \
+           "${A}PR #123 · ← for agents · 4 shells$M" "${A}PR #123 4 shells$M" "${A}PR #123$M" \
+           "${A}PR #123 · 4 shells" "$P please" "please $P" "${A}PR #123 please · 4 shells$M" \
+           "${A}see PR #123 · 4 shells$M" "${A}fix the test · 4 shells$M" \
+           "/compact $P" "$P /compact" "${A}PR #123 · /compact · 4 shells$M" \
+           "${A}PR #123 · 4 shells · esc to interrupt$M" "${A}PR #123 · esc to interrupt" \
+           "$C · PR #" "$C · PR #12a" "$C · PR 123" "$C · PR #123 · PR #124" "$C · PR #123 please" \
+           "$C · PR #123 · esc to interrupt" "$C · PR #123 /compact" "/compact $C · PR #123" \
+           "$C · PR #123 · fix the test" "PR #123 · $C" "$N PR #123" "$N" \
+           "$C · ← for agents · PR #123 · ← for agents" "$C · ← for agents · ← 2 agents" \
+           "$C · PR #123 · 4 shells$M" "$C · ← 0 agents" "$C · ← 1 agents" "$C · ← 2 agent" \
+           "$C · ← 100 agents" "$C · ← 0 done" "$C · ← 100 done" "$C · ← done" \
+           "$N · ← for agents" "⏵⏵ some mode on · PR #123 · 4 shells$M"; do
+  assert_contains "the row is placed: $row" "$(bg_row "$row")" "  $row"
+  assert_eq "an unknown row refuses as a status row: $row" \
+    "$(bg_row "$row" | lb_err --exact-spaces | sed 's/ len=.*//')" \
+    "composer-clear: refused class=status-row"
+done
+
 echo "== G17: Claude's context notices at the right end of the status row (I-1198) =="
 # "58% context used" was read live at the right end of the status row of an idle
 # seat and refused as a row of typed text. cn_row puts a notice where
@@ -912,6 +975,31 @@ for i in "${!V5_SED[@]}"; do
   # The class, not the exit code: a patch that broke the file would exit 1 too.
   assert_eq "V5 without [${V5_SED[$i]}]: the row refuses: ${V5_ROW[$i]}" \
     "$(bg_row "${V5_ROW[$i]}" | python3 "$BIN/limit-banner.py" --composer-clear --exact-spaces \
+       2>&1 >/dev/null | sed 's/ len=.*//')" "composer-clear: refused class=status-row"
+done
+# The pull-request segment and the agents hint (G18): each alternative, each place.
+PR_SED=('/^    r"PR #/d' '/^    r"MR !/d' '/^    r"gh auth login/d' '/^    r"install gh/d'
+        '/^    r"for agents",$/d' '/^    r"1 agent",$/d' 's/\[2-9\]|\[1-9\]\\d|99\\+) agents/99\\+) agents/'
+        's/|99\\+) agents/) agents/' 's/|99\\+) done/) done/' '/) done",$/d'
+        '/^    r"(?:" + _AGENTS + r" · )?"$/d' '/^    r"(?:" + _PR_SEG + r" · )?"$/d'
+        '/_CYCLE + r")?(?: · " + _AGENTS + r")? · " + _PR_SEG,$/d'
+        's/)?(?: · " + _AGENTS + r")? · " + _PR_SEG,/)? · " + _PR_SEG,/'
+        '/ + _PR_SEG + r" · " + _AGENTS,$/d'
+        's/r"(?:" + _CYCLE + r")?(?: · "/_CYCLE + r"(?: · "/'
+        's/r"(?:" + _CYCLE + r")? · " + _PR_SEG + r" · "/_CYCLE + r" · " + _PR_SEG + r" · "/')
+PR_ROW=("${A}PR #123 · 4 shells$M" "$C · MR !45" "$C · gh auth login for PR status"
+        "$C · install gh for PR status" "$C · ← for agents" "$C · ← 1 agent" "$C · ← 42 agents"
+        "$C · ← 99+ agents" "$C · ← 99+ done" "$C · ← 1 done" "${A}← 2 agents · 4 shells$M"
+        "${A}PR #123 · 4 shells$M" "$C · PR #123" "$C · ← for agents · PR #123"
+        "$C · PR #123 · ← for agents" "$N · PR #123" "$N · PR #123 · ← for agents")
+assert_eq "V5: one pull-request row per patch" "${#PR_ROW[@]}" "${#PR_SED[@]}"
+for i in "${!PR_SED[@]}"; do
+  cp "$SKILL_DIR/bin/limit-banner.py" "$BIN/limit-banner.py"
+  sed -i "${PR_SED[$i]}" "$BIN/limit-banner.py"
+  cmp -s "$SKILL_DIR/bin/limit-banner.py" "$BIN/limit-banner.py" &&
+    _fail "V5: the patch did not apply: ${PR_SED[$i]}" ""
+  assert_eq "V5 without [${PR_SED[$i]}]: the row refuses: ${PR_ROW[$i]}" \
+    "$(bg_row "${PR_ROW[$i]}" | python3 "$BIN/limit-banner.py" --composer-clear --exact-spaces \
        2>&1 >/dev/null | sed 's/ len=.*//')" "composer-clear: refused class=status-row"
 done
 # The context notices (G17): each alternative, glued (pad 1) or split off (pad 30).
