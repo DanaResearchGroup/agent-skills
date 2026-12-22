@@ -832,6 +832,136 @@ for n in "101% context used" "58 context used" "58.5% context used" "058% contex
   done
 done
 
+echo "== G19: a rule glued to the indented row after it is still the box's rule (I-1208) =="
+# herdr's unwrapped read glued the box's lower rule to the status row, which is
+# indented by three spaces. The rule was not split off, so the guard found no box
+# and the seat was never served. gs prints a screen of these rows; its rows are
+# built here, on a pane 220 columns wide.
+RL=$(printf '─%.0s' $(seq 220)); DR=$(printf '─%.0s' $(seq 40))   # the box's rule, a draft's rule
+TL="$(printf '─%.0s' $(seq 210)) my-seat ─"                       # a titled upper rule
+PR="❯$NBSP"
+SL='   🔴 AUTO-HANDOFF: ARMED  ⟨cc:0a1b2c3d⟩  claude-opus-5-6[1m] 0 (0.0%)  demo@master* [!primary]'
+MR='  ⏵⏵ auto mode on (shift+tab to cycle)'
+RN="$(printf '%*s' 60 '')◎ /goal active (5d)"                     # a right-aligned notice
+gs() { printf '%s\n' "● Done." "" "$@"; }
+# The verdict on the screen of rows $@: "clear", or the class of the refusal.
+gv() { gs "$@" | python3 "${GUARD:-$SKILL_DIR/bin/limit-banner.py}" --composer-clear --region \
+         --harness "${GH:-claude}" --exact-spaces 2>&1 >/dev/null |
+         sed 's/.*class=\([a-z-]*\) .*/\1/' | grep . || echo clear; }
+assert_eq "control: the screen with its line breaks" "$(gv "$RL" "$PR" "$RL" "$SL" "$MR")" clear
+assert_eq "lower rule + status row" "$(gv "$RL" "$PR" "$RL$SL" "$MR")" clear
+assert_eq "lower rule + status row with a right-aligned notice" "$(gv "$RL" "$PR" "$RL$SL$RN" "$MR")" clear
+assert_eq "lower rule + mode row, no status row between" "$(gv "$RL" "$PR" "$RL$MR")" clear
+assert_eq "upper rule + prompt, lower rule + status row" "$(gv "$RL$PR" "$RL$SL" "$MR")" clear
+assert_eq "titled upper rule, lower rule + status row" "$(gv "$TL" "$PR" "$RL$SL" "$MR")" clear
+assert_eq "upper rule + an indented prompt" "$(gv "$RL  $PR" "$RL$SL" "$MR")" clear
+assert_eq "titled upper rule + prompt" "$(gv "$TL$PR" "$RL" "$SL" "$MR")" clear
+assert_eq "a rule and text in the conversation above" "$(gv "$DR   text" "$RL" "$PR" "$RL$SL" "$MR")" clear
+assert_eq "codex: a glued rule in the conversation above" \
+  "$(GH=codex gv "$RL   text" "" "› Ask Codex to do anything" "" \
+     "  model-x high · ~/Code/demo · Context 18% used · thread" "  ← for agents · ? for shortcuts")" clear
+# Through the send guard, which wants the session's own tag on the screen.
+OWN="$RL${SL/0a1b2c3d/$SID}"
+setup claude; gs "$RL" "$PR" "$OWN" "$MR" > "$SB/herdr/screen.txt"
+out=$(send herdr mux_send_line /handoff)
+assert_eq "the glued screen's empty composer takes /handoff" "${out%% *}" 0
+assert_eq "the glued screen: exactly the line is typed" "$(typed)" "RUN /handoff"
+sandbox_rm
+setup claude; gs "$RL" "${PR}draft" "$OWN" "$MR" > "$SB/herdr/screen.txt"
+out=$(send herdr mux_send_line /handoff)
+assert_eq "a draft on the glued screen refuses /handoff" "${out%% *}" 3
+assert_contains "a draft on the glued screen: the refusal names the composer" "$out" composer-busy
+assert_eq "a draft on the glued screen: nothing typed" "$(typed)" ""
+sandbox_rm
+# The second joint: the status row or its right-aligned notice, glued to the
+# mode row. NM is what the guard sees of it once the padding is split off.
+SN="$SL$(printf '%*s' 99 '')◎ /goal active (13d)"
+NM="◎ /goal active (13d)  $MR"
+jv() { gv "$RL" "$PR" "$RL" "$SL" "  $1"; }   # an empty box over the status row, then row $1
+assert_eq "notice + mode row" "$(gv "$RL" "$PR" "$RL" "$SN  $MR")" clear
+assert_eq "both joints on one screen" "$(gv "$RL" "$PR" "$RL$SN  $MR")" clear
+assert_eq "status row + mode row, no notice" "$(gv "$RL" "$PR" "$RL" "$SL  $MR")" clear
+assert_eq "status row + mode row, both joints" "$(gv "$RL" "$PR" "$RL$SL$MR")" clear
+assert_eq "status row with a near notice + mode row" "$(gv "$RL" "$PR" "$RL$SL   ${NM}")" clear
+assert_eq "notice + mode row with background work" \
+  "$(jv "$GOALM  ⏵⏵ auto mode on · 2 background tasks · ↓ to manage")" clear
+assert_eq "both joints: a draft" "$(gv "$RL" "${PR}draft" "$RL$SN  $MR")" box-text
+assert_eq "both joints: a draft of spaces" "$(gv "$RL" "$PR   " "$RL$SN  $MR")" box-space
+assert_eq "the joined row typed in the input line" "$(gv "$RL" "$PR$NM" "$RL$SN  $MR")" box-text
+assert_eq "the joined row typed on a later input row" \
+  "$(gv "$RL" "$PR" "  $NM" "$RL$SN  $MR")" box-text
+for row in "$GOALM  word  $MR" "$GOALM word$MR" "some unknown notice  $MR" "$GOALM  ⏵⏵ some mode on" \
+           "$GOALM  $MR and prose" "$GOALM  $MR  $MR" "${MR#  }  $MR" "$GOALM${MR#  }" "$GOALM ${MR#  }" \
+           "$GOALM"$'\t'"${MR#  }" "$GOALM$NBSP$NBSP${MR#  }" "${MR#  }  $GOALM" "$GOALM  $GOALM" \
+           "$GOALM  $MR · esc to interrupt" "$GOALM  ⏵⏵ auto mode on · esc to interrupt" "❯ $GOALM  $MR"; do
+  assert_eq "a joined row that is not notice, indent, mode row: $row" "$(jv "$row")" status-row
+done
+setup claude; gs "$RL" "$PR" "$RL${SN/0a1b2c3d/$SID}  $MR" > "$SB/herdr/screen.txt"
+out=$(send herdr mux_send_line /handoff)
+assert_eq "both joints: the empty composer takes /handoff" "${out%% *}" 0
+assert_eq "both joints: exactly the line is typed" "$(typed)" "RUN /handoff"
+sandbox_rm
+# Still refused over the glued screen, each with its class.
+assert_eq "a one-word draft" "$(gv "$RL" "${PR}draft" "$RL$SL" "$MR")" box-text
+assert_eq "a draft of spaces alone" "$(gv "$RL" "$PR   " "$RL$SL" "$MR")" box-space
+assert_eq "a draft of a tab alone" "$(gv "$RL" "$PR"$'\t' "$RL$SL" "$MR")" box-space
+assert_eq "a draft of a newline alone" "$(gv "$RL" "$PR" "  " "$RL$SL" "$MR")" box-space
+assert_eq "an unknown row glued to the rule" "$(gv "$RL" "$PR" "$RL   some words" "$MR")" status-row
+assert_eq "an open dialog under a glued rule" \
+  "$(gv "$RL Bash command" "   make demo" " Do you want to proceed?" " ❯ 1. Yes" "   2. No" " Esc to cancel")" no-box
+assert_eq "a menu inside the box" "$(gv "$RL" " ❯ 1. Yes" "   2. No" "$RL$SL" "$MR")" no-box
+assert_eq "a draft after a glued titled rule" "$(gv "$TL${PR}draft" "$RL$SL" "$MR")" box-text
+assert_eq "a draft that ends in a rule and a glyph, after a glued titled rule" \
+  "$(gv "$TL${PR}draft ─❯ " "$RL$SL" "$MR")" box-text
+assert_eq "a draft under a rule in the conversation" \
+  "$(gv "$DR   text" "$RL" "${PR}draft" "$RL$SL" "$MR")" box-text
+# A draft that holds a long rule, spaces and a copy of the status row.
+assert_eq "that draft on the first input row" "$(gv "$RL" "$PR$DR$SL" "$RL$SL" "$MR")" box-text
+assert_eq "that draft on the first row, no lower rule" "$(gv "$RL" "$PR$DR$SL" "$SL" "$MR")" no-box
+assert_eq "that draft on a later row" "$(gv "$RL" "${PR}draft" "  $DR$SL" "$RL$SL" "$MR")" box-text
+assert_eq "that draft under an empty first row" "$(gv "$RL" "$PR" "  $DR$SL" "$RL$SL" "$MR")" box-text
+assert_eq "that draft under an empty first row, no lower rule" \
+  "$(gv "$RL" "$PR" "  $DR$SL" "$SL" "$MR")" no-box
+assert_eq "that draft under an empty first row, the lower rule cut off" \
+  "$(gv "$RL" "$PR" "  $DR$SL" "──────────$SL" "$MR")" no-box
+# A draft row of a rule and a prompt glyph is not the box's upper rule.
+assert_eq "a draft row: rule, glyph" "$(gv "$RL" "${PR}draft" "  $DR❯" "$RL$SL" "$MR")" box-text
+assert_eq "a draft row: rule, spaces, glyph" "$(gv "$RL" "${PR}draft" "  $DR  ❯" "$RL$SL" "$MR")" box-text
+assert_eq "the same at column 0" "$(gv "$RL" "${PR}draft" "$DR  ❯" "$RL$SL" "$MR")" box-text
+assert_eq "a draft row: titled rule, glyph" "$(gv "$RL" "${PR}draft" "  $DR x ─❯" "$RL$SL" "$MR")" box-text
+PADDED="  x$(printf '%*s' 30 '')$DR x ─❯"
+assert_eq "a draft row: text, a pad, titled rule, glyph" \
+  "$(gv "$RL" "${PR}draft" "$PADDED" "$RL$SL" "$MR")" box-text
+# Only plain spaces are the row's indent; and with no lower rule there is no box.
+for gap in $'\t' $'\xe3\x80\x80' "$NBSP" $' \t '; do
+  assert_eq "other whitespace between the rule and the row: $(printf '%s' "$gap" | od -An -tx1)" \
+    "$(gv "$RL" "$PR" "$RL$gap${SL#   }" "$MR")" no-box
+done
+# A draft's own rule row and "❯" row read as an empty box inside the real one.
+assert_eq "draft rows: a rule, a glyph" "$(gv "$RL" "${PR}draft" "  $DR" "  ❯" "$RL$SL" "$MR")" box-text
+assert_eq "the same, with the screen's line breaks" \
+  "$(gv "$RL" "${PR}draft" "  $DR" "  ❯" "$RL" "$SL" "$MR")" box-text
+assert_eq "the same, two rules, under a titled rule" \
+  "$(gv "$TL${PR}draft" "  $DR" "  more" "  $DR❯" "$RL$SL" "$MR")" box-text
+assert_eq "the same, a status row's copy under the draft's first rule" \
+  "$(gv "$RL" "${PR}draft" "  $DR" "$SL" "  $DR❯" "$RL$SL" "$MR")" box-text
+assert_eq "draft rows: text run into a rule, a glyph" \
+  "$(gv "$RL" "${PR}draft" "  bar$DR" "  ❯" "$RL$SL" "$MR")" box-text
+# The search for the real upper rule stops at an older box and at the talk.
+assert_eq "an older box just above, then the empty box" \
+  "$(gv "$RL" "${PR}old" "$RL$SL" "$MR" "$RL" "$PR" "$RL$SL" "$MR")" clear
+assert_eq "an earlier prompt under a rule, a reply, then the empty box" \
+  "$(gv "$RL" "❯ earlier" "● Reply." "$RL" "$PR" "$RL$SL" "$MR")" clear
+assert_eq "an earlier command under a rule, its result, then the empty box" \
+  "$(gv "$RL" "❯ /demo" "  ⎿  Result." "$RL" "$PR" "$RL$SL" "$MR")" clear
+# A draft's rule is no lower edge where the real one is missing.
+assert_eq "a draft row that is a rule, no lower rule" "$(gv "$RL" "$PR" "  $DR" "$SL" "$MR")" no-box
+assert_eq "a draft row: text, a pad, a rule, a status row; no lower rule" \
+  "$(gv "$RL" "$PR" "${PADDED% x ─❯}$SL" "$SL" "$MR")" no-box
+assert_eq "no lower rule at all" "$(gv "$RL" "$PR" "$SL" "$MR")" no-box
+assert_eq "text, spaces, then the upper rule on one row" "$(gv "text  $RL" "$PR" "$RL" "$SL" "$MR")" no-box
+assert_eq "the prompt, a space, then the lower rule on one row" "$(gv "$RL" "❯ $RL" "$SL" "$MR")" no-box
+
 echo "== G15: a refusal says what it saw in words, with its length, never the text =="
 MK=zebracorn   # a marker word placed in the text; it must reach no output
 row="auto mode on $MK draft"
@@ -1037,6 +1167,38 @@ for case in 's/claude-\[a-z\]\[a-z0-9.-\]/claude-[a-z0-9.-][a-z0-9.-]/|claude-5-
     "$(with_id "$lg" "${case#*|}" |
        python3 "$BIN/limit-banner.py" --composer-clear --region --exact-spaces >/dev/null 2>&1; echo $?)" 0
 done
+sandbox_rm
+
+echo "== V6: without each part of the glued-rule split, a G19 case fails =="
+setup claude
+v6() { # $1 = sed patch, $2 = the verdict it gives, then the rows
+  cp "$SKILL_DIR/bin/limit-banner.py" "$BIN/limit-banner.py"
+  sed -i "$1" "$BIN/limit-banner.py"
+  cmp -s "$SKILL_DIR/bin/limit-banner.py" "$BIN/limit-banner.py" && _fail "V6: the patch did not apply: $1" ""
+  assert_eq "V6 with [$1]" "$(GUARD="$BIN/limit-banner.py" gv "${@:3}")" "$2"
+}
+NO_INDENT='s/ or INDENT_RULE.match(part)//'
+v6 "$NO_INDENT" no-box "$RL" "$PR" "$RL$SL" "$MR"
+v6 "$NO_INDENT" no-box "$RL" "$PR" "$RL$SL$RN" "$MR"
+v6 "$NO_INDENT" no-box "$RL" "$PR" "$RL$MR"
+v6 's/TITLE_PROMPT.match(part) or //' no-box "$TL$PR" "$RL" "$SL" "$MR"
+v6 's/ \.\*?─)(?=❯/ .*─)(?=❯/' clear "$TL${PR}draft ─❯ " "$RL$SL" "$MR"
+v6 's/(?!\.\*─\\s\*\$)//' no-box "$TL" "$PR" "$RL" "$SL" "$MR"
+v6 's/if not m and i == 0:/if not m:/' box-text "$RL" "$PR" "${PADDED% x ─❯}$SL" "$SL" "$MR"
+v6 's/return outer_edge(.*), lo$/return hi, lo/' clear "$RL" "${PR}draft" "  $DR❯" "$RL$SL" "$MR"
+v6 's/        if TALK.match(lines\[k\]):/        if False:/' box-text \
+  "$RL" "❯ earlier" "● Reply." "$RL" "$PR" "$RL$SL" "$MR"
+v6 's/if lines\[k\]\[0\] == "─" and claude_status_row(.*/if False:/' box-text \
+  "$RL" "${PR}old" "$RL$SL" "$MR" "$RL" "$PR" "$RL$SL" "$MR"
+v6 's/if lines\[k\]\[0\] == "─" and /if /' clear \
+  "$RL" "${PR}draft" "  $DR" "$SL" "  $DR❯" "$RL$SL" "$MR"
+v6 's/MODE_ROW.fullmatch(s, m.end()) and/False and/' status-row "$RL" "$PR" "$RL" "$SN  $MR"
+v6 's/MODE_ROW.fullmatch(s, m.end()) and/True and/' clear "$RL" "$PR" "$RL" "$SL" "  $GOALM  word"
+v6 's/ and not MODE_ROW.fullmatch(s, 0, m.start())$//' clear "$RL" "$PR" "$RL" "$SL" "$MR  $MR"
+v6 's/and any(r.fullmatch(s, 0, m.start()) for r in CLAUDE_STATUS)//' clear \
+  "$RL" "$PR" "$RL" "$SL" "  unknown  $MR"
+v6 's/" {2,}", s/" +", s/' clear "$RL" "$PR" "$RL" "$SL" "  $GOALM ${MR#  }"
+v6 's/ or lines\[lo\]\[0\] != "─"//' clear "$RL" "$PR" "  $DR" "$SL" "$MR"
 sandbox_rm
 
 finish
