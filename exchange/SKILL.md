@@ -27,6 +27,9 @@ It writes the folders for every plane whose zone is `any` in the planes file
 and a read-only `AGENTS.md` for this side. It is safe to re-run: a new plane gets its folders.
 Exit 0 written, 2 could not run.
 
+A tree made before `comm/<seat>/` was allowed has an `AGENTS.md` that does not name it. Re-run
+`exchange-init` on that tree: it re-writes `AGENTS.md`, so it names the new rule.
+
 ## Check a tree
 
 ```bash
@@ -304,17 +307,14 @@ where the owner reads it on HL, run by hand (no timer runs it):
   the comm folder itself being a link is refused. A target name already there is never
   overwritten: it reports `exists:` when it holds the same bytes, and skips with exit 1
   otherwise. A copy that fails partway is removed. No source is ever deleted, moved or edited.
-- The comm folder is opened once and every copy is written through that open folder. Before
-  the copies, and again before each new seat folder is opened, the real path of the folder held
-  open (`/proc/self/fd`) must equal the path's resolved form and name the same folder; otherwise
-  nothing more is copied (exit 2; files copied before stay). The wall check is judged on that
-  real path, so the folder checked is the folder written to.
-- Known limit: each seat folder is opened once, and every later file of that seat is copied
-  through that open folder; the held comm folder is checked again only before a new seat folder.
-  So when a seat folder is renamed or moved between two files of one seat, the later files go to
-  where that folder now is, and their `copied:` line still names the old path. This needs write
-  access to the comm folder during the run. Until a check before each copy lands, run the
-  collector by hand only: no timer, no unattended wrapper.
+- The comm folder is opened once and every copy is written through that open folder, and each
+  seat folder through its own open folder. Before each copy, the real path of the comm folder
+  held open (`/proc/self/fd`) must equal the path's resolved form and name the same folder, and
+  the wall check is judged on that real path, so the folder checked is the folder written to.
+  Each copy re-checks the seat folder, before and after it: the comm folder's real path must be
+  unchanged, and the seat folder held open must still be the entry `<seat>` in it (device and
+  inode, the name not followed). Otherwise nothing more is copied (exit 2; files copied before
+  stay), so a seat folder renamed or replaced between two files of one seat gets no more files.
 - A seat walled on the hub is refused. The wall list is session-lane's,
   `${SESSION_LANE_WALLS:-~/.config/session-lane/walled-paths}` (`~` expanded, `#` comments,
   `workspace:` entries ignored). A seat is walled when its name equals the last part of a listed
@@ -323,17 +323,21 @@ where the owner reads it on HL, run by hand (no timer runs it):
   `Ada`. It is also walled when its target folder lies at or under a listed path, normalised or
   with links resolved, or a glob in one of those forms matches the folder or a parent (case as
   the file system has it). Names and paths are compared in Unicode NFC, so a wall written in NFD
-  walls the same folder. A listed path whose links cannot be resolved (a link loop, a folder on
-  the way that cannot be searched) walls every seat. A missing or unreadable list, or a relative
-  entry, refuses every seat.
+  walls the same folder. A listed path is resolved strictly, one part at a time: a part that is
+  not there resolves to itself, as does all below it. A listed path whose links cannot be
+  resolved (a link loop, also one met after a missing part and a `..`; a folder on the way that
+  cannot be searched; a part on the way that is a file) walls every seat. A missing or
+  unreadable list, or a relative entry, refuses every seat.
 - It prints `copied: <source> -> <target>`, `exists: <source> -> <target>` or
-  `skipped: <source>: <why>` per comm file, paths escaped as the lint escapes them.
+  `skipped: <source>: <why>` per comm file, paths escaped as the lint escapes them. `<target>`
+  is on the comm folder's real path, so it names where the file is, also when `COMM_DIR` sits
+  under a linked folder.
 
 | Exit | Meaning |
 |---|---|
 | 0 | every comm file the check let in is in the comm folder (copied, or already there with the same bytes), and none was held back |
 | 1 | at least one comm file is not copied (walled seat, changed or linked source, other bytes at the target name, a linked seat folder, an I/O error), or the check held one back; the rest were copied |
-| 2 | nothing copied: bad arguments, the check refused or its output did not read cleanly, the tree changed or is a link, the wall list is missing or bad, `COMM_DIR` not absolute, or the comm folder missing, a link, unreadable, or no longer the folder held open (found before a later seat: nothing more copied) |
+| 2 | nothing copied: bad arguments, the check refused or its output did not read cleanly, the tree changed or is a link, the wall list is missing or bad, `COMM_DIR` not absolute, or the comm folder missing, a link, unreadable, or no longer the folder held open (found before or after a later copy, or a seat folder no longer the one held open: nothing more copied) |
 
 ## The timed pull: exchange-pull
 
@@ -543,6 +547,16 @@ top: one ISO 8601 time with a zone, for example `2026-11-25T14:00:00Z`. The pull
 never carries it across. Before the first transfer no file has arrived, so every file in the
 inbound folder is a rule 2 defect. `AGENTS.md` is
 local to each side too: it names the side, so the lint compares it with this side's text.
+
+## Terms
+
+- **Comm folder**: the folder on HL where the owner reads a peer's Markdown,
+  `${COMM_DIR:-~/Dropbox/remote-work/comm}`, one `<seat>/` folder in it per seat
+  (`factory-machine artifact-dir PLANE comm SEAT`). `exchange-collect-comm` copies into it. In a
+  tree, `artifacts/<plane>/comm/<seat>/` is where those files wait.
+- **Wall list**: session-lane's machine file of walled paths and workspaces,
+  `${SESSION_LANE_WALLS:-~/.config/session-lane/walled-paths}`. `exchange-collect-comm` refuses a
+  seat it walls (§ Collect a peer's comm files).
 
 ## What the lint does not check
 

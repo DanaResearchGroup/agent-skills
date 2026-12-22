@@ -313,6 +313,10 @@ class CollectBase(Base):
     def target(self, seat="alpha-pm", name="2026.12.22 a Weekly Plan.md"):
         return self.comm / seat / name
 
+    def shown(self, seat="alpha-pm", name="2026.12.22 a Weekly Plan.md"):
+        """The target as a `copied:` or `exists:` line prints it: on the comm folder's real path."""
+        return Path(os.path.realpath(self.comm)) / seat / name
+
     def assertNothingCopied(self):
         self.assertEqual(listing(self.comm), [])
 
@@ -324,7 +328,7 @@ class TestCollectComm(CollectBase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.target().read_text(), GOOD_TEXT)
         self.assertEqual(stat.S_IMODE(os.lstat(self.target()).st_mode), 0o600)
-        self.assertIn(f"copied: {GOOD} -> {self.target()}\n", r.stdout)
+        self.assertIn(f"copied: {GOOD} -> {self.shown()}\n", r.stdout)
         self.assertEqual(listing(self.comm), ["alpha-pm/", "alpha-pm/2026.12.22 a Weekly Plan.md"])
         self.assertEqual(self.tree_state(), before)  # never deletes, moves or edits a source
 
@@ -332,7 +336,7 @@ class TestCollectComm(CollectBase):
         r = self.collect()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual([ln for ln in r.stdout.splitlines() if ln], [
-            f"copied: {GOOD} -> {self.target()}"])
+            f"copied: {GOOD} -> {self.shown()}"])
 
     def test_second_run_skips_the_existing_target(self):
         self.assertEqual(self.collect().returncode, 0)
@@ -340,7 +344,7 @@ class TestCollectComm(CollectBase):
         before = self.tree_state()
         r = self.collect()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn(f"exists: {GOOD} -> {self.target()}", r.stdout)
+        self.assertIn(f"exists: {GOOD} -> {self.shown()}", r.stdout)
         self.assertNotIn("copied:", r.stdout)
         self.assertEqual(os.lstat(self.target()).st_mtime_ns, mtime)
         self.assertEqual(self.tree_state(), before)
@@ -665,7 +669,7 @@ class TestCollectComm(CollectBase):
         r = self.collect(tree=str(self.tree) + "/", COMM_DIR=str(self.comm) + "//")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.target().read_text(), GOOD_TEXT)
-        self.assertIn(f"copied: {GOOD} -> {self.target()}\n", r.stdout)
+        self.assertIn(f"copied: {GOOD} -> {self.shown()}\n", r.stdout)
 
     def test_two_seats_and_a_walled_one(self):
         other = "to-hl/artifacts/beta/comm/Ada/2026.12.22 a Decision Sheet.md"
@@ -679,6 +683,23 @@ class TestCollectComm(CollectBase):
 
 
 ADA = "to-hl/artifacts/beta/comm/Ada/2026.12.22 a Decision Sheet.md"
+SECOND = f"{SEAT_DIR}/2026.12.22 b Second Plan.md"
+
+
+class ActOnFirstCopied(io.StringIO):
+    """The collector's stdout; runs `act` once, right after the first `copied:` line: a seam
+    between two copies, with no race."""
+
+    def __init__(self, act):
+        super().__init__()
+        self.act = act
+
+    def write(self, text):
+        n = super().write(text)
+        if self.act and text.startswith("copied:"):
+            act, self.act = self.act, None
+            act()
+        return n
 
 
 class TestWallNamesEveryForm(CollectBase):
@@ -758,6 +779,56 @@ class TestWallNamesEveryForm(CollectBase):
         self.walls.write_text(f"{self.tmp}/gone/Ada\n")
         self.assertAdaWalled(self.collect())
 
+    def test_wall_entry_up_from_a_missing_part_into_a_loop_walls_in_doubt(self):
+        # Input class 2 (I-1187): `missing/..` steps back to `<dir>`, then `loop` loops. A
+        # resolution that falls back to lenient realpath once `missing` is not found leaves the
+        # loop unresolved and returns a path; doubt must wall every seat instead.
+        os.symlink(self.tmp / "loop", self.tmp / "loop")
+        self.walls.write_text(f"{self.tmp}/missing/../loop/x\n")
+        r = self.collect()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("cannot be resolved", r.stdout)
+        self.assertNothingCopied()
+
+    def test_wall_entry_through_a_link_into_a_loop_past_a_missing_part_walls_in_doubt(self):
+        # Input classes 1 and 2: a dangling link whose target steps up from a missing part into
+        # a loop.
+        os.symlink(self.tmp / "loop", self.tmp / "loop")
+        (self.tmp / "w").mkdir()
+        os.symlink("../gone/../loop", self.tmp / "w" / "notes")
+        self.walls.write_text(f"{self.tmp}/w/notes\n")
+        r = self.collect()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("cannot be resolved", r.stdout)
+        self.assertNothingCopied()
+
+    def test_wall_entry_through_a_file_walls_in_doubt(self):
+        # A part on the way that is a file, not a folder: the path names nothing that can be
+        # resolved, and that is not a plainly missing part, so doubt walls every seat.
+        (self.tmp / "plain.txt").write_text("x\n")
+        self.walls.write_text(f"{self.tmp}/plain.txt/Ada\n")
+        r = self.collect()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("cannot be resolved", r.stdout)
+        self.assertNothingCopied()
+
+    def test_plainly_missing_wall_path_walls_by_its_own_forms_only(self):
+        # Control (I-1187): missing parts with no link on the way, `..` past one included, wall
+        # by their own last part only; the seat alpha-pm is copied.
+        for entry in (f"{self.tmp}/missing/deeper/Ada", f"{self.tmp}/missing/../gone/Ada"):
+            with self.subTest(entry=entry):
+                self.walls.write_text(f"{entry}\n")
+                self.assertAdaWalled(self.collect())
+                shutil.rmtree(self.comm / "alpha-pm")
+
+    def test_wall_entry_with_a_relative_link_to_an_ada_folder(self):
+        # Input class 5: a relative link target is read from the link's own folder.
+        (self.tmp / "d" / "Ada").mkdir(parents=True)
+        (self.tmp / "w").mkdir()
+        os.symlink("../d/Ada", self.tmp / "w" / "notes")
+        self.walls.write_text(f"{self.tmp}/w/notes\n")
+        self.assertAdaWalled(self.collect())
+
 
 class TestHeldCommRoot(CollectBase):
     """The path rule is judged on the comm folder the run holds open, not on whatever its path
@@ -774,10 +845,23 @@ class TestHeldCommRoot(CollectBase):
         self.comm.rmdir()
         os.symlink(self.real1, self.tmp / "via")  # a link above the comm folder is allowed
         self.comm = self.tmp / "via" / "comm"
+        self.real_comm = Path(os.path.realpath(self.real1 / "comm"))
+        self.first, self.second = Path(GOOD).name, Path(SECOND).name
 
-    def main(self, **env):
+    def add_second(self):
+        self.add_comm(SECOND, "# Second\n")
+
+    def assertStoppedAfterFirst(self, code, out, err):
+        """Exit 2 after the first file of the seat: the second is copied nowhere."""
+        self.assertEqual(code, 2, out + err)
+        self.assertIn("nothing more copied", err)
+        self.assertNotIn(SECOND, out)
+        found = [p for p in listing(self.tmp) if p.endswith(self.second)]
+        self.assertEqual([p for p in found if not p.startswith("lmf/")], [])
+
+    def main(self, out=None, **env):
         argv = [str(self.tree), "--planes", str(self.planes), "--terms", str(self.terms)]
-        out, err = io.StringIO(), io.StringIO()
+        out, err = out or io.StringIO(), io.StringIO()
         with mock.patch.dict(os.environ, self.env(**env), clear=True), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = self.cc.main(argv)
@@ -828,13 +912,13 @@ class TestHeldCommRoot(CollectBase):
         self.assertIn("walled", out)
         self.assertEqual(listing(self.real1 / "comm"), [])
 
-    def test_held_root_is_judged_again_before_each_new_seat(self):
-        # The held path changes after the first seat folder opens: the second is not opened.
+    def test_held_root_is_judged_again_before_each_copy(self):
+        # The held path changes after the first copy's line: the second seat is not opened.
         self.add_comm(ADA, "# Decide\n")
-        opened, real_held, real_open = [], self.cc.held_path, self.cc.open_seat
+        opened, moved, real_held, real_open = [], [], self.cc.held_path, self.cc.open_seat
 
         def held_path(fd):
-            return str(self.real2 / "comm") if opened else real_held(fd)
+            return str(self.real2 / "comm") if moved else real_held(fd)
 
         def open_seat(root_fd, seat):
             opened.append(seat)
@@ -842,7 +926,7 @@ class TestHeldCommRoot(CollectBase):
 
         with mock.patch.object(self.cc, "held_path", held_path), \
                 mock.patch.object(self.cc, "open_seat", open_seat):
-            code, out, err = self.main()
+            code, out, err = self.main(out=ActOnFirstCopied(lambda: moved.append(1)))
         self.assertEqual(code, 2, out + err)
         self.assertIn("nothing more copied", err)
         self.assertEqual(opened, ["alpha-pm"])
@@ -862,7 +946,64 @@ class TestHeldCommRoot(CollectBase):
         code, out, err = self.main(COMM_DIR=str(self.comm) + "/")
         self.assertEqual(code, 0, out + err)
         self.assertTrue((self.real1 / "comm" / "alpha-pm" / Path(GOOD).name).is_file())
-        self.assertIn(f"-> {self.comm / 'alpha-pm' / Path(GOOD).name}\n", out)
+        self.assertIn(f"-> {self.real_comm / 'alpha-pm' / Path(GOOD).name}\n", out)
+
+    def test_printed_target_is_the_held_real_path(self):
+        # COMM_DIR sits under a linked parent (`via`): the line names where the file now is.
+        code, out, err = self.main()
+        self.assertEqual(code, 0, out + err)
+        self.assertIn(f"copied: {GOOD} -> {self.real_comm / 'alpha-pm' / self.first}\n", out)
+        self.assertNotIn(str(self.tmp / "via"), out)
+
+    def test_seat_folder_renamed_between_two_files_of_one_seat(self):
+        # The seam: the first `copied:` line is written, then the seat folder moves away.
+        self.add_second()
+        moved = self.real1 / "comm" / "moved"
+        out = ActOnFirstCopied(lambda: os.rename(self.real1 / "comm" / "alpha-pm", moved))
+        code, text, err = self.main(out=out)
+        self.assertStoppedAfterFirst(code, text, err)
+        self.assertEqual(listing(self.real1 / "comm"), ["moved/", f"moved/{self.first}"])
+
+    def test_seat_folder_replaced_between_two_files_of_one_seat(self):
+        # Moved away and a new folder made at its name: the open folder is not the one there.
+        self.add_second()
+        seat = self.real1 / "comm" / "alpha-pm"
+
+        def replace():
+            os.rename(seat, self.real1 / "comm" / "moved")
+            seat.mkdir()
+
+        code, text, err = self.main(out=ActOnFirstCopied(replace))
+        self.assertStoppedAfterFirst(code, text, err)
+        self.assertEqual(listing(self.real1 / "comm"),
+                         ["alpha-pm/", "moved/", f"moved/{self.first}"])
+
+    def test_seat_folder_moved_during_a_copy_prints_no_copied_line(self):
+        # The check after the copy: the file landed where the folder now is, not at the path a
+        # `copied:` line would name, so no such line is printed and the run stops.
+        self.add_second()
+        real_copy, moved = self.cc.copy_one, self.real1 / "comm" / "moved"
+
+        def copy_then_move(*a):
+            got = real_copy(*a)
+            os.rename(self.real1 / "comm" / "alpha-pm", moved)
+            return got
+
+        with mock.patch.object(self.cc, "copy_one", copy_then_move):
+            code, out, err = self.main()
+        self.assertEqual(code, 2, out + err)
+        self.assertIn("nothing more copied", err)
+        self.assertIn(f"after {GOOD}: copied in that folder", err)
+        self.assertNotIn("copied:", out)
+        self.assertEqual(listing(self.real1 / "comm"), ["moved/", f"moved/{self.first}"])
+
+    def test_two_files_of_one_seat_control(self):
+        self.add_second()
+        code, out, err = self.main()
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(listing(self.real1 / "comm"),
+                         ["alpha-pm/", f"alpha-pm/{self.first}", f"alpha-pm/{self.second}"])
+        self.assertIn(f"copied: {SECOND} -> {self.real_comm / 'alpha-pm' / self.second}\n", out)
 
     def test_linked_comm_root_is_still_refused(self):
         os.unlink(self.tmp / "via")
