@@ -6,14 +6,17 @@ Run via exchange/test/ci.sh. Planes, seats and peers are synthetic (`alpha`, `al
 (`SESSION_LANE_WALLS`); no test reads the real ones.
 """
 
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
 import os
 import shutil
 import stat
 import subprocess
 import sys
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from test_exchange import (BIN, FAKE_PATTERNS, OLD, TAKE_IN, Base, XLIB, copy_skill,
@@ -558,6 +561,165 @@ class TestCollectComm(CollectBase):
         self.assertTrue(self.target().is_file())
         self.assertFalse((self.comm / "Ada").exists())
         self.assertIn(f"skipped: {other}: ", r.stdout)
+
+
+ADA = "to-hl/artifacts/beta/comm/Ada/2026.12.22 a Decision Sheet.md"
+
+
+class TestWallNamesEveryForm(CollectBase):
+    """The name rule reads the last part of a wall entry as written, after `~` expansion and with
+    its links resolved (rework r1): a listed link to `<dir>/Ada` walls the seat Ada."""
+
+    def setUp(self):
+        super().setUp()
+        self.add_comm(ADA, "# Decide\n")
+
+    def assertAdaWalled(self, r, why="walled"):
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn(f"skipped: {ADA}: ", r.stdout)
+        self.assertIn(why, r.stdout)
+        self.assertFalse((self.comm / "Ada").exists())
+        self.assertTrue(self.target().is_file())  # the seat alpha-pm is not walled
+
+    def test_wall_entry_that_links_to_an_ada_folder(self):
+        # Input classes 3 (a link to a folder), 1 (a dangling link) and 6 (spaces and a quote).
+        (self.tmp / "d" / "Ada").mkdir(parents=True)
+        for folder, to in (("w", self.tmp / "d" / "Ada"), ("w2", self.tmp / "gone" / "Ada"),
+                           ("it's a \"wall\"", self.tmp / "d" / "Ada")):
+            with self.subTest(folder=folder, to=to):
+                (self.tmp / folder).mkdir()
+                os.symlink(to, self.tmp / folder / "notes")
+                self.walls.write_text(f"{self.tmp / folder / 'notes'}\n")
+                self.assertAdaWalled(self.collect())
+                shutil.rmtree(self.comm / "alpha-pm")
+
+    def test_wall_entry_with_a_tilde_that_links_to_an_ada_folder(self):
+        # Input class 4: `~/notes` in the fake HOME, a link to `<dir>/Ada`.
+        (self.tmp / "d" / "Ada").mkdir(parents=True)
+        os.symlink(self.tmp / "d" / "Ada", self.home / "notes")
+        self.walls.write_text("~/notes\n")
+        self.assertAdaWalled(self.collect())
+
+    def test_wall_listed_through_a_linked_parent(self):
+        # `<dir>/x/lnk/..` names `<dir>/y/Ada` once `lnk` is resolved, though its text says `x`.
+        (self.tmp / "x").mkdir()
+        (self.tmp / "y" / "Ada" / "deep").mkdir(parents=True)
+        os.symlink(self.tmp / "y" / "Ada" / "deep", self.tmp / "x" / "lnk")
+        self.walls.write_text(f"{self.tmp}/x/lnk/..\n")
+        self.assertAdaWalled(self.collect())
+
+    def test_wall_path_listed_through_a_linked_parent(self):
+        # The path rule: the comm folder listed through a link above it walls every seat.
+        os.symlink(self.tmp, self.tmp / "via")
+        self.walls.write_text(f"{self.tmp}/via/comm\n")
+        r = self.collect()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("walled", r.stdout)
+        self.assertNothingCopied()
+
+    def test_wall_entry_in_a_link_loop_walls_in_doubt(self):
+        # Input class 2: a loop names no folder, so its real last part is unknown: doubt walls.
+        os.symlink(self.tmp / "loop", self.tmp / "loop")
+        self.walls.write_text(f"{self.tmp}/loop\n")
+        r = self.collect()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("cannot be resolved", r.stdout)
+        self.assertNothingCopied()
+
+    @unittest.skipIf(os.geteuid() == 0, "root searches a mode-000 folder")
+    def test_wall_entry_under_an_unreadable_parent_walls_in_doubt(self):
+        # Input class 7: whether `shut/notes` is a link to `<dir>/Ada` cannot be read.
+        (self.tmp / "shut").mkdir()
+        os.chmod(self.tmp / "shut", 0)
+        self.addCleanup(os.chmod, self.tmp / "shut", 0o755)
+        self.walls.write_text(f"{self.tmp}/shut/notes\n")
+        r = self.collect()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("cannot be resolved", r.stdout)
+        self.assertNothingCopied()
+
+    def test_missing_wall_entry_walls_only_by_its_name(self):
+        # A listed path that is not there resolves to itself; it walls no other seat.
+        self.walls.write_text(f"{self.tmp}/gone/Ada\n")
+        self.assertAdaWalled(self.collect())
+
+
+class TestHeldCommRoot(CollectBase):
+    """The path rule is judged on the comm folder the run holds open, not on whatever its path
+    names later (rework r1). Run in process, so a seam can move the folder between the open and
+    the check without a race."""
+
+    def setUp(self):
+        super().setUp()
+        self.cc = collector_module()
+        self.real1 = self.tmp / "real1"
+        self.real2 = self.tmp / "real2"
+        for real in (self.real1, self.real2):
+            (real / "comm").mkdir(parents=True)
+        self.comm.rmdir()
+        os.symlink(self.real1, self.tmp / "via")  # a link above the comm folder is allowed
+        self.comm = self.tmp / "via" / "comm"
+
+    def main(self, **env):
+        argv = [str(self.tree), "--planes", str(self.planes), "--terms", str(self.terms)]
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, self.env(**env), clear=True), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = self.cc.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_control_copies_through_a_linked_parent(self):
+        code, out, err = self.main()
+        self.assertEqual(code, 0, out + err)
+        self.assertTrue((self.real1 / "comm" / "alpha-pm" / Path(GOOD).name).is_file())
+
+    def test_comm_folder_moved_between_open_and_check_copies_nothing(self):
+        checked = self.cc.checked
+
+        def check_then_move(*a):
+            got = checked(*a)
+            os.unlink(self.tmp / "via")  # the path now names real2/comm; the run holds real1's
+            os.symlink(self.real2, self.tmp / "via")
+            return got
+
+        with mock.patch.object(self.cc, "checked", check_then_move):
+            code, out, err = self.main()
+        self.assertEqual(code, 2, out + err)
+        self.assertIn("nothing copied", err)
+        self.assertEqual(listing(self.real1 / "comm"), [])
+        self.assertEqual(listing(self.real2 / "comm"), [])
+
+    def test_held_path_other_than_the_resolved_path_copies_nothing(self):
+        with mock.patch.object(self.cc, "held_path", lambda fd: str(self.real2 / "comm")):
+            code, out, err = self.main()
+        self.assertEqual(code, 2, out + err)
+        self.assertEqual(listing(self.real1 / "comm"), [])
+
+    def test_unreadable_held_path_copies_nothing(self):
+        def refuse(fd):
+            raise PermissionError(13, "Permission denied")
+
+        with mock.patch.object(self.cc, "held_path", refuse):
+            code, out, err = self.main()
+        self.assertEqual(code, 2, out + err)
+        self.assertIn("nothing copied", err)
+        self.assertEqual(listing(self.real1 / "comm"), [])
+
+    def test_walled_real_path_of_the_held_folder(self):
+        # A wall on the real folder walls a seat reached through the linked parent.
+        self.walls.write_text(f"{self.real1}/comm\n")
+        code, out, err = self.main()
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("walled", out)
+        self.assertEqual(listing(self.real1 / "comm"), [])
+
+    def test_linked_comm_root_is_still_refused(self):
+        os.unlink(self.tmp / "via")
+        os.symlink(self.real1 / "comm", self.tmp / "via")
+        self.comm = self.tmp / "via"
+        code, out, err = self.main()
+        self.assertEqual(code, 2, out + err)
+        self.assertEqual(listing(self.real1 / "comm"), [])
 
 
 class TestCollectReadsThePullCheck(CollectBase):
