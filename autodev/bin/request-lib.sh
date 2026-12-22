@@ -120,49 +120,68 @@ reload_newer_handoff_reason() { # $1 = state, $2 = handoffs, $3 = sid, $4 = mark
 # a contract with another tool:
 #   line 1  epoch seconds when /compact was sent (the clock of <sid>.compacted)
 #   line 2  the reload line, exactly as reload-pending holds it
-# It is valid for RELOAD_OWED_TTL seconds from line 1, or from the file's mtime
-# when line 1 is not a whole number or lies in the future.
+# Its limit counts from "since", the smallest of: line 1, when it is a whole
+# number of at most 12 digits; the file's mtime; its ctime. It is valid while
+# now - since < RELOAD_OWED_TTL, and not valid when since lies in the future.
+# since does not depend on when it is read, so a marker past its limit does not
+# come back; and nothing sets a ctime by hand, so no stamp in the file or on it
+# moves the limit past one hour from the last change to the file.
 RELOAD_OWED_TTL=3600
 
-# _reload_owed_read <file> [now]: sets owed_since (line 1, or empty) and
-# owed_anchor (the time the validity counts from). 1 when the file is gone.
+# _reload_owed_read <file>: sets owed_anchor ("since" above) and owed_since, the
+# time /compact was sent: line 1, or empty when line 1 is not a number or is
+# later than the ctime (the watcher takes line 1 before it writes the file).
+# When the file times cannot be read, line 1 alone counts; owed_anchor is empty
+# when there is no time at all. 1 when the file is gone.
 _reload_owed_read() {
-  local f=$1 now=${2:-} mt
+  local f=$1 times mt ct
   owed_since=""; owed_anchor=""
   [ -f "$f" ] || return 1
-  [ -n "$now" ] || now=$(date +%s)
-  mt=$(date -r "$f" +%s 2>/dev/null) || mt=$now
+  times=$(stat -c '%Y %Z' "$f" 2>/dev/null) \
+    || times=$(stat -f '%m %c' "$f" 2>/dev/null) || times=""
   owed_since=$(head -n 1 "$f" 2>/dev/null) || owed_since=""
   case "$owed_since" in
     ''|*[!0-9]*) owed_since="" ;;
-    *) if [ "${#owed_since}" -gt 12 ] || [ $(( 10#$owed_since )) -gt "$now" ]; then
+    *) if [ "${#owed_since}" -gt 12 ]; then
          owed_since=""
        else
          owed_since=$(( 10#$owed_since ))
        fi ;;
   esac
-  owed_anchor=${owed_since:-$mt}
+  owed_anchor=$owed_since
+  [ -n "$times" ] || return 0
+  mt=${times% *}; ct=${times#* }
+  [ -n "$owed_since" ] && [ "$owed_since" -gt "$ct" ] && owed_since=""
+  owed_anchor=${owed_since:-$ct}
+  [ "$mt" -ge "$owed_anchor" ] || owed_anchor=$mt
   return 0
 }
 
 # What an owed reload needs now. Read-only; the watcher acts on it under the
 # cycle lock, the sweep reads it to decide whether to wake the watcher.
-#   compacted            the compaction ended after line 1, inside the window:
-#                        promote it to reload-pending
+#   compacted            the compaction ended after the /compact was sent, inside
+#                        the window: promote it to reload-pending
 #   new-handoff-request  retired (reload_newer_handoff_reason)
 #   new-handoff          retired
-#   expired              the window closed with no compaction
+#   expired              the window closed with no compaction, or the marker is
+#                        not valid (since lies in the future, or has no time)
 #   waiting              the compaction has not ended: send nothing else
 # 1 when there is no marker.
 reload_owed_status() { # $1 = state, $2 = handoffs, $3 = sid, [$4 = now]
   local state=$1 handoffs=$2 sid=$3 f="$1/$3.reload-owed" now=${4:-} cv
   [ -n "$now" ] || now=$(date +%s)
-  _reload_owed_read "$f" "$now" || return 1
+  _reload_owed_read "$f" || return 1
+  if [ -z "$owed_anchor" ] || [ "$owed_anchor" -gt "$now" ]; then
+    printf 'expired\n'; return 0
+  fi
   cv=$(head -n 1 "$state/$sid.compacted" 2>/dev/null) || cv=""
   case "$cv" in ''|*[!0-9]*) cv=0 ;; esac
   [ "${#cv}" -le 12 ] || cv=0
   cv=$(( 10#$cv ))
-  if [ "$cv" -gt "$owed_anchor" ] && [ "$cv" -lt $(( owed_anchor + RELOAD_OWED_TTL )) ]; then
+  # Compared with the send time: an mtime set to before it must not let the
+  # compaction before this one promote the marker.
+  if [ "$cv" -gt "${owed_since:-$owed_anchor}" ] &&
+     [ "$cv" -lt $(( owed_anchor + RELOAD_OWED_TTL )) ]; then
     printf 'compacted\n'; return 0
   fi
   reload_newer_handoff_reason "$state" "$handoffs" "$sid" "$f" && return 0

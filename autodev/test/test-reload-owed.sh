@@ -285,7 +285,7 @@ setup
 owe $(( $(date +%s) + 5000 ))
 touch -d '2 hours ago' "$(OWED)"
 watch
-assert_no_file "line 1 in the future: the limit counts from the mtime" "$(OWED)"
+assert_no_file "line 1 in the future, an expired mtime: it goes" "$(OWED)"
 sandbox_rm
 setup
 owe $(( $(date +%s) - 120 )) "not a reload line"
@@ -293,6 +293,111 @@ compacted_at $(( $(date +%s) - 30 ))
 watch
 assert_eq "a bad line 2 promotes this session's own reload line" "$(sent)" "$(reload_line)"
 assert_no_file "and the marker is gone" "$(OWED)"
+sandbox_rm
+
+echo "== the limit counts from the smallest of line 1, mtime and ctime =="
+# A test cannot set a ctime. These cases read the real one and pass the clock
+# instead: the status function takes the time to judge at as an argument.
+STATUS() { # $1 = the time to judge at
+  ( . "$SKILL_DIR/bin/request-lib.sh"
+    reload_owed_status "$STATE" "$AUTODEV_HOME/handoffs" "$SID" "$1" )
+}
+owe_at() { # $1 = line 1, $2 = mtime; sets C, the marker's ctime
+  owe "$1"
+  touch -d "@$2" "$(OWED)"
+  C=$(PATH="$ORIG_PATH" stat -c %Z "$(OWED)")
+}
+limit_from() { # $1 = name, $2 = the time the limit must count from
+  assert_eq "$1: valid in the last second" "$(STATUS $(( $2 + 3599 )))" waiting
+  assert_eq "$1: expired at 3600 s" "$(STATUS $(( $2 + 3600 )))" expired
+}
+setup
+T=$(date +%s)
+owe_at $(( T - 100 )) $(( T - 50 ))
+limit_from "line 1 smallest" $(( T - 100 ))
+owe_at $(( T - 100 )) $(( T - 200 ))
+limit_from "mtime smallest" $(( T - 200 ))
+owe_at garbage $(( T - 200 ))
+limit_from "line 1 not a number, mtime smallest" $(( T - 200 ))
+owe_at $(( T + 9000 )) $(( T + 9000 ))
+limit_from "line 1 and mtime in the future, ctime smallest" "$C"
+owe_at garbage $(( T + 9000 ))
+limit_from "line 1 not a number, mtime in the future, ctime smallest" "$C"
+owe_at 1000000000000 $(( T + 9000 ))
+limit_from "line 1 of 13 digits, mtime in the future, ctime smallest" "$C"
+owe_at $(( T + 9000 )) $(( T + 9000 ))
+assert_eq "all three in the future: expired" "$(STATUS $(( C - 10 )))" expired
+# Line 1 in the future and an expired mtime: it does not come back.
+L=$(( T + 5000 ))
+owe_at "$L" $(( T - 4000 ))
+assert_eq "future line 1, expired mtime: expired before the second of line 1" "$(STATUS "$T")" expired
+assert_eq "and after it" "$(STATUS $(( L + 1 )))" expired
+sandbox_rm
+
+echo "== a compaction is compared with the send time, not with the limit's start =="
+setup
+T=$(date +%s)
+owe_at $(( T - 100 )) $(( T - 200 ))
+compacted_at $(( T - 150 ))
+assert_eq "a compaction before line 1 and after an older mtime does not promote" "$(STATUS "$T")" waiting
+compacted_at $(( T - 50 ))
+assert_eq "one after line 1 does" "$(STATUS "$T")" compacted
+owe_at $(( T + 9000 )) $(( T + 9000 ))
+compacted_at $(( C + 100 ))
+assert_eq "line 1 after the ctime is no send time: a compaction after the ctime promotes" \
+  "$(STATUS $(( C + 200 )))" compacted
+compacted_at $(( C - 100 ))
+assert_eq "one before the ctime does not" "$(STATUS $(( C + 200 )))" waiting
+sandbox_rm
+
+echo "== a stat that knows only the BSD form =="
+setup
+cat > "$SB/fakebin/stat" <<'STUB'
+#!/usr/bin/env bash
+[ "$1" = -f ] && [ "$2" = '%m %c' ] || exit 1
+PATH=${PATH#*:} exec stat -c '%Y %Z' "$3"
+STUB
+chmod +x "$SB/fakebin/stat"
+T=$(date +%s)
+owe_at $(( T - 100 )) $(( T - 200 ))
+limit_from "BSD stat, mtime smallest" $(( T - 200 ))
+owe_at $(( T + 9000 )) $(( T + 9000 ))
+limit_from "BSD stat, ctime smallest" "$C"
+sandbox_rm
+
+echo "== the file times cannot be read =="
+setup
+printf '#!/usr/bin/env bash\nexit 1\n' > "$SB/fakebin/stat"
+chmod +x "$SB/fakebin/stat"
+T=$(date +%s)
+owe $(( T - 100 ))
+limit_from "line 1 alone" $(( T - 100 ))
+owe $(( T + 100 ))
+assert_eq "line 1 alone, in the future: expired" "$(STATUS "$T")" expired
+owe garbage
+assert_eq "no time at all: expired" "$(STATUS "$T")" expired
+sandbox_rm
+
+echo "== a marker with line 1 and mtime in the future, one hour later =="
+# The clock runs ahead for every process of the sandbox; file times do not.
+setup
+real_watcher_awaited
+owe $(( $(date +%s) + 86400 ))
+touch -d '1 day' "$(OWED)"
+cat > "$SB/fakebin/date" <<'STUB'
+#!/usr/bin/env bash
+[ "$*" = +%s ] && { echo $(( $(/bin/date +%s) + 3700 )); exit; }
+exec /bin/date "$@"
+STUB
+chmod +x "$SB/fakebin/date"
+sweep_awaited
+assert_contains "the sweep wakes the watcher" "$(LOG)" "SWEEP re-arming watcher"
+assert_no_file "which removes the marker" "$(OWED)"
+assert_contains "and logs it" "$(LOG)" "DROP reload-owed: no compaction within 3600s"
+assert_eq "the run sends nothing" "$(sent)" ""
+: > "$STATE/$SID.handoff-request"
+sweep_awaited
+assert_eq "the seat's next handoff request is served" "$(head -n 1 "$SB/sent.log")" "/handoff"
 sandbox_rm
 
 echo "== the pane now belongs to another session =="
