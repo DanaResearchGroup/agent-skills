@@ -341,12 +341,15 @@ TITLE_PROMPT = re.compile(r"^(\s*─{20,} .*?─)(?=❯(?:\s|$))")
 # A row of the conversation: its bullet at column 0. A tool result's mark is no
 # sign of one: it is indented, as a draft's rows are (I-1208).
 TALK = re.compile(r"[●·✢✳✶✻✽]\s")
-# An earlier slash command, and the first row of its result right under it.
-COMMAND = re.compile(r"❯\s/\S")
+# An earlier slash command, and the first row of its result, which stands under the
+# command's last row. The harness draws a plain space after an earlier prompt's
+# glyph; the no-break space is the live prompt's (PROMPT_SEP), so not a command's.
+COMMAND = re.compile(r"❯ /\S")
 RESULT = re.compile(r"\s*⎿")
 # The upper rule run into the first row of a draft: the prompt glyph, the shell
 # mode's "!", or the draft's indent, right after a rule sign. When that row ends in
-# a rule sign too, the two read as one titled rule (I-1208).
+# a rule sign too, the two read as one titled rule. A title may hold the same signs:
+# upper_edge tells the two apart (I-1208).
 RULE_DRAFT = re.compile(r"─(?:[❯!]\s|\s\s)")
 RULE_RUN = re.compile(r"─{20,}")
 TAIL_RULE = re.compile(r"(?<=[^─\s])(─{20,}\s*)$")
@@ -388,21 +391,50 @@ def at_column_0(head, width):
     return most // width * width >= fewest
 
 
+def pane_rule_starts(text, width):
+    """The indexes in `text` of a rule sign from which the rest can take exactly
+    `width` columns, as the upper rule does, with its title or without (I-1208)."""
+    for start in range(len(text) - 1, -1, -1):
+        if text[start] == "─":
+            fewest, most = columns(text[start:])
+            if fewest > width:
+                return
+            if most >= width:
+                yield start
+
+
+def may_start_row(head, width):
+    """Whether what follows `head` in its raw row may start at column 0, where
+    at_column_0 is too narrow. Only signs of one column each give a sure width: at a
+    wide one a terminal can leave the last column of a row empty, and the read does
+    not show it (I-1208)."""
+    return columns(head) != (len(head), len(head)) or len(head) % width == 0
+
+
 def upper_edge(head, row, width):
     """Whether `row`, a TITLED_RULE that follows `head` in its raw row, is or ends in
-    a rule at column 0. A rule that starts the raw row is one. Any other is glued to
-    the text before it, so it needs proof: no row of a draft is a pane wide, for the
-    harness wraps it 4 columns before the pane's edge. The rule must be able to be a
-    pane wide, and with the text since the last rule sign before it, it must take a
-    pane at the fewest. The width of the text before it is not needed (I-1208)."""
-    if not head and row[0] == "─" and not RULE_DRAFT.search(row):
-        return True
+    a rule at column 0. It is not where the upper rule can end at a RULE_DRAFT: a
+    draft's row is glued on there. In a title that sign stands before the pane's edge,
+    and the whole rule takes one pane. Else a rule that starts the raw row is an edge,
+    whatever its width. Any other is glued to the text
+    before it, so it needs proof: no row of a draft is a pane wide, for the harness
+    wraps it 4 columns before the pane's edge. The rule must be able to be one pane,
+    and with the text since the last rule sign before it, it must take a pane at the
+    fewest. The width of the text before it is not needed (I-1208)."""
+    text = head + row
+    for m in RULE_DRAFT.finditer(text, len(head)):
+        starts = pane_rule_starts(text[:m.start() + 1], width)
+        if any(may_start_row(text[:start], width) for start in starts):
+            return False
+    if not head and row[0] == "─":
+        return not RULE_DRAFT.search(row) or 0 in pane_rule_starts(row, width)
+    if next(pane_rule_starts(row, width), None) is None:
+        return False
     for m in RULE_RUN.finditer(row):
         before, rule = head + row[:m.start()], row[m.start():]
         # Only an indent before it: the run then holds a full row and the edge.
         glued = before.strip() or columns(before + rule)[1] >= 2 * width
-        if (glued and not RULE_DRAFT.search(rule) and columns(rule)[1] >= width
-                and columns(before[before.rfind("─") + 1:] + rule)[0] >= width):
+        if glued and columns(before[before.rfind("─") + 1:] + rule)[0] >= width:
             return True
     return False
 
@@ -480,29 +512,38 @@ def composer_box(lines, heads):
 
     Should a draft hold a rule at column 0 with a prompt row under it, that pair
     reads as an empty box inside the real one. So of the edges in range with a
-    prompt row under them the farthest wins, and the draft refuses. The search
-    ends at the conversation: a bullet, an earlier command with its result, or an
-    older box, whose lower rule has a status row under it."""
+    prompt row under them the farthest wins, and the draft refuses. The search ends
+    at the conversation: a bullet, or an older box, whose lower rule has a status row
+    under it. An earlier command with its result is not the end, for a draft can hold
+    a copy of one: its rule is passed over, and from there the search has no range,
+    so that it meets the real upper rule of a long draft."""
     n = len(lines)
     for lo in range(n - 1, max(-1, n - 2 - MAX_STATUS), -1):
         width = len(lines[lo])
         if lines[lo][0] != "─" or not RULE.match(lines[lo]) or not at_column_0(heads[lo], width):
             continue
-        hi = None
-        for k in range(lo - 1, max(-1, lo - 2 - MAX_COMPOSER), -1):
+        hi, below, passed = None, lo, False   # `below`: the edge met last
+        for k in range(lo - 1, -1, -1):
+            if k < lo - 1 - MAX_COMPOSER and not passed:
+                break
             if hi is not None and TALK.match(lines[k]) and at_column_0(heads[k], width):
                 break
             if not TITLED_RULE.match(lines[k]) or not upper_edge(heads[k], lines[k], width):
                 continue
             first = lines[k + 1]
             if PROMPT.match(first) and not OPTION.match(first):
-                if hi is not None and COMMAND.match(first) and RESULT.match(lines[k + 2]):
-                    break
-                hi = k
+                if (hi is not None and COMMAND.match(first)
+                        and any(map(RESULT.match, lines[k + 2:below]))):
+                    passed = True
+                else:
+                    hi = k
             elif hi is None:
                 return None
             elif claude_status_row(first):
                 break
+            elif passed:
+                return None   # a draft in shell mode, or one scrolled in its box
+            below = k
         return None if hi is None else (hi, lo)
     return None
 
