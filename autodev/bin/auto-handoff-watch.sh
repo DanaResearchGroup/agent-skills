@@ -778,9 +778,10 @@ defer_awaiting(){ # $1 = where
   fi
   local why=""
   # A composer refusal names why, and for text the class of the row read as
-  # text and its length (never the text), so the next cause shows here (I-1046).
+  # text and its length (never the text), so the next cause shows here (I-1046),
+  # then the same in words, for the person who reads the log.
   [ "$guard" = composer-busy ] &&
-    why=" why=${MUX_COMPOSER_WHY:-unknown}${MUX_COMPOSER_CLASS:+ $MUX_COMPOSER_CLASS}"
+    why=" why=${MUX_COMPOSER_WHY:-unknown}${MUX_COMPOSER_CLASS:+ $MUX_COMPOSER_CLASS}${MUX_COMPOSER_SAW:+ ($MUX_COMPOSER_SAW)}"
   if [ "$guard" = dialog ]; then
     log "DEFER awaiting-human ($1): pane shows an open question/permission prompt pct=$pct — retry next sweep$kept"
   else
@@ -1269,7 +1270,7 @@ send_reload(){
   # The reload is still owed for the redraw that refused it; a deadline stop
   # is no new reason, so the deferral names that redraw as the other stops do.
   if [ "${MUX_REFUSAL_REASON:-}" = deadline ]; then
-    MUX_REFUSAL_REASON=composer-busy MUX_COMPOSER_WHY=$first_why MUX_COMPOSER_CLASS=""
+    MUX_REFUSAL_REASON=composer-busy MUX_COMPOSER_WHY=$first_why MUX_COMPOSER_CLASS="" MUX_COMPOSER_SAW=""
   fi
   defer_awaiting "refused [$pending_reload_line] (redraw retry exhausted)"
 }

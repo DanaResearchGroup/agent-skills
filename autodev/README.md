@@ -640,7 +640,14 @@ its panes sit in `.../scm-pm2`, and the ticket label on `wH:p28` is what makes `
   A status row's location takes any folder name `cc_location` renders on one row (`my [repo]`,
   `trial  1`; I-1023 r7). One more limit is named: `cc_location` prints names through `printf %b`,
   so a folder name holding `\n`, `\r`, `\b` or `\c` does not render on one row, and that status row
-  is refused. The guard then holds the send; it never types.
+  is refused. The guard then holds the send; it never types. The status line's model place takes
+  the display name (`Opus 5.5`) or, for a model the harness has no name for, its raw id
+  (`claude-opus-5-6[1m]`: `claude-`, then lower-case letters, digits, `-` and `.`, and an optional
+  bracketed suffix); the rest of the row keeps its whole shape. A refusal says what it saw, in
+  words with its length, on the refusal line, the watcher's `DEFER` line and both notices: no
+  composer found; a row under the composer that is not a known status row (the composer itself
+  may be empty: an unknown status row is the likely cause); text in the composer; blank text in
+  the composer. It never carries the text.
   Nothing pages: a send that one tool has deferred this way for 10 min leaves the seat one line in
   its lane inbox through `session-send`, naming the
   tool, the command and the reason, and sends the same line to the seat's owner: the plane's

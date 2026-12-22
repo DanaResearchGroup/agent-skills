@@ -402,6 +402,8 @@ sys.stdout.write(s[:i] + "\n\u276f\u00a0" + os.environ["DRAFT"] + "\n" + s[i + l
 }
 DRAFT="half a sentence the owner has not sent yet"
 NBSP=$'\xc2\xa0'   # U+00A0, as UTF-8 bytes
+# The words a status-row refusal ends on (limit-banner.py's CLASS_WORDS).
+SR_WORDS="the composer itself may be empty: an unknown status row is the likely cause"
 for fx in $LIVE; do
   # twin finds the prompt row: with no draft it gives back the screen byte for
   # byte, so a refusal below is the draft's, never an unbuilt (empty) screen.
@@ -448,16 +450,16 @@ assert_eq "an empty composer writes nothing to stderr" \
   "$(lb_err --region --exact-spaces < "$FX/composer-live-goal.txt")" ""
 err=$(twin composer-live-goal "$DRAFT" | lb_err --region --exact-spaces)
 assert_eq "a draft: class box-text and the draft's length" "$err" \
-  "composer-clear: refused class=box-text len=${#DRAFT}"
+  "composer-clear: refused class=box-text len=${#DRAFT}: text in the composer (length ${#DRAFT})"
 err=$({ cat "$FX/composer-clear-a.txt"; printf '%s\n' 'auto mode on arbitrary draft'; } |
   lb_err --region --exact-spaces)
 assert_eq "an unknown row under the box: class status-row and its length" "$err" \
-  "composer-clear: refused class=status-row len=28"
+  "composer-clear: refused class=status-row len=28: a row under the composer that is not a known status row (length 28); the composer itself may be empty: an unknown status row is the likely cause"
 assert_eq "whitespace typed alone: class box-space" \
   "$(twin composer-live-goal "$NBSP" | lb_err --exact-spaces)" \
-  "composer-clear: refused class=box-space len=3"
+  "composer-clear: refused class=box-space len=3: blank text in the composer (length 3)"
 assert_eq "no composer box at all: class no-box" "$(lb_err < "$FX/login-screen.txt")" \
-  "composer-clear: refused class=no-box len=0"
+  "composer-clear: refused class=no-box len=0: no composer found (length 0)"
 assert_eq "codex, a draft: class box-text" \
   "$(lb_err --harness codex --exact-spaces < "$FX/codex-typed.txt" | sed 's/ len=.*//')" \
   "composer-clear: refused class=box-text"
@@ -543,14 +545,14 @@ assert_eq "the credits screen writes no refusal" \
   "$(lb_err --region --harness claude --exact-spaces < "$cr")" ""
 assert_eq "a draft of the notice's words refuses as box text" \
   "$(twin composer-live-credits "$NOTICE" | lb_err --region --harness claude --exact-spaces)" \
-  "composer-clear: refused class=box-text len=${#NOTICE}"
+  "composer-clear: refused class=box-text len=${#NOTICE}: text in the composer (length ${#NOTICE})"
 # An unknown word of the same length, or a near miss, in the notice's place.
 for word in "xxxxxxxxxxxxxxxxxxxxxxx" "Now using usage dollars" "now using usage credits" \
             "Now using usage credits!" "Now  using usage credits" "Now using usage credits and prose" \
             "some prose Now using usage credits"; do
   assert_eq "an unknown status segment refuses: $word" \
     "$(sed "s|$NOTICE\$|$word|" "$cr" | lb_err --region --harness claude --exact-spaces)" \
-    "composer-clear: refused class=status-row len=${#word}"
+    "composer-clear: refused class=status-row len=${#word}: a row under the composer that is not a known status row (length ${#word}); $SR_WORDS"
 done
 # Pad spaces before the notice: under 24 keep it glued to the status line, the
 # way the /goal marker sits (I-495). Each width reads empty; its twin refuses.
@@ -577,6 +579,138 @@ for pad in 3 30; do
        lb --region --harness claude --exact-spaces)" 1
 done
 
+echo "== G14: a raw model id in the status row's model place is a status row =="
+# cc-statusline.sh prints the harness's display name for the model, and the
+# raw id when the harness has none for a new model. The status line took only
+# capitalised words there, so every send to a seat on a new model refused as
+# typed text, though its composer was empty.
+lg="$FX/composer-live-goal.txt"
+gl="$FX/composer-clear-goal.txt"
+with_id() { # $1 = fixture, $2 = the model text that takes the display name's place
+  sed -E "s/(⟩  )Opus( 5\.5)? /\1$(printf '%s' "$2" | sed 's/[][\/&]/\\&/g') /" "$1"
+}
+for id in 'claude-opus-5-6[1m]' 'claude-opus-5-6'; do
+  assert_contains "$id: the id takes the model's place" "$(with_id "$lg" "$id")" "⟩  $id 420.6k"
+  assert_eq "$id: an empty composer reads empty" \
+    "$(with_id "$lg" "$id" | lb --region --exact-spaces)" 0
+  setup claude; with_id "$lg" "$id" > "$SB/herdr/screen.txt"
+  out=$(send herdr mux_send_line /handoff)
+  assert_eq "$id: the empty composer takes /handoff" "${out%% *}" 0
+  assert_eq "$id: exactly the line is typed" "$(typed)" "RUN /handoff"
+  sandbox_rm
+  # The /goal marker at the right end: 23 pad spaces keep it on the row, 24
+  # split it off (GLUE_SPACES).
+  for pad in 1 23 24; do
+    sp=$(printf '%*s' "$pad" '')
+    row=$(with_id "$gl" "$id" | sed "s|\[primary\] *◎|[primary]$sp◎|")
+    assert_contains "$id, pad $pad: the screen is built" "$row" "⟩  $id 210.4k"
+    assert_eq "$id, pad $pad before the /goal marker: empty composer reads empty" \
+      "$(printf '%s\n' "$row" | lb --region --exact-spaces)" 0
+    assert_eq "$id, pad $pad before the /goal marker: the typed twin refuses" \
+      "$(printf '%s\n' "$row" | sed 's/^❯$/❯ half a sentence/' | lb --region --exact-spaces)" 1
+  done
+  # A draft in the composer over such a status row still refuses as text.
+  assert_eq "$id: a draft over it refuses as box text" \
+    "$(with_id "$lg" "$id" | sed $'s/^❯ $/❯ half a sentence/' |
+       lb_err --region --exact-spaces | sed 's/ len=.*//')" "composer-clear: refused class=box-text"
+done
+# A person's text on a row under the box: it holds the id, or starts like the
+# status line and goes on in prose. Each is still a row of typed text.
+under=$(tail -n 2 "$FX/composer-clear-a.txt" | head -n 1)   # its status row
+for row in "see claude-opus-5-6 for this" "claude-opus-5-6" "claude-opus-5-6 210.4k" \
+           "${under/Opus/claude-opus-5-6} and then some prose" \
+           "${under/Opus 210.4k (21.0%)/claude-opus-5-6 is the one I want}" \
+           "${under/Opus/claude-opus-5-6 and prose}"; do
+  assert_eq "a typed row under the box refuses: $row" \
+    "$({ cat "$FX/composer-clear-a.txt"; printf '%s\n' "$row"; } | lb_err --region --exact-spaces |
+       sed 's/ len=.*//')" "composer-clear: refused class=status-row"
+done
+assert_eq "control: composer-clear-a's status row with the id reads empty" \
+  "$(with_id "$FX/composer-clear-a.txt" claude-opus-5-6 | lb --region --exact-spaces)" 0
+# Upper-case and spaced variants of the id are not its shape.
+for id in 'Claude-Opus-5-6' 'claude-Opus-5-6' 'CLAUDE-OPUS-5-6' 'claude opus 5 6' 'claude-opus 5-6' \
+          'claude-opus-5-6 [1m]' 'claude-opus-5-6[1m][1m]' 'claude-opus-5-6[1M]' 'claude-' \
+          'claude-opus_5_6'; do
+  assert_contains "$id: the variant is placed" "$(with_id "$lg" "$id")" "⟩  $id 420.6k"
+  assert_eq "a variant of the id refuses: $id" \
+    "$(with_id "$lg" "$id" | lb_err --region --exact-spaces | sed 's/ len=.*//')" \
+    "composer-clear: refused class=status-row"
+done
+
+echo "== G15: a refusal says what it saw in words, with its length, never the text =="
+MK=zebracorn   # a marker word placed in the text; it must reach no output
+row="auto mode on $MK draft"
+err=$({ cat "$FX/composer-clear-a.txt"; printf '%s\n' "$row"; } | lb_err --region --exact-spaces)
+assert_eq "status-row: the class in words, with its length" "$err" \
+  "composer-clear: refused class=status-row len=${#row}: a row under the composer that is not a known status row (length ${#row}); $SR_WORDS"
+d="$MK draft words"
+err=$(twin composer-live-goal "$d" | lb_err --region --exact-spaces)
+assert_eq "box-text: the class in words, with its length" "$err" \
+  "composer-clear: refused class=box-text len=${#d}: text in the composer (length ${#d})"
+# A tab inside our expected text: the text matches, the tab is whitespace typed.
+err=$(twin composer-live-goal "$MK"$'\tx' | lb_err --region --exact-spaces --expect "$MK x")
+assert_eq "box-space: the class in words, with its length" "$err" \
+  "composer-clear: refused class=box-space len=13: blank text in the composer (length 13)"
+err=$({ cat "$FX/login-screen.txt"; printf '%s\n' "$MK on the screen"; } | lb_err)
+assert_eq "no-box: the class in words" "$err" \
+  "composer-clear: refused class=no-box len=0: no composer found (length 0)"
+# Through mux-lib: its refusal line, the watcher's DEFER line and the lane notice.
+mux_err() { # $1 = sender call; stderr of one send against the fake pane
+  # shellcheck disable=SC1091  # the library under test, sourced as send() does
+  { ( . "$BIN/mux-lib.sh"; mux_init "$SID"; eval "$1" ) >/dev/null; } 2>&1
+}
+setup claude
+{ cat "$FX/composer-clear-a.txt"; printf '%s\n' "$row"; } > "$SB/herdr/screen.txt"
+err=$(mux_err 'mux_send_line /handoff')
+assert_contains "mux, status-row: the refusal keeps composer-busy's words and why" "$err" \
+  "composer is not clear and quiet (text) class=status-row len=${#row}"
+assert_contains "mux, status-row: it says the row is not a known status row" "$err" \
+  "a row under the composer that is not a known status row (length ${#row}); $SR_WORDS"
+assert_not_contains "mux, status-row: never the text" "$err" "$MK"
+arm
+AUTODEV_SETTLE=0 AUTODEV_PRECHECK=1 bash "$BIN/auto-handoff-watch.sh" "$SID" >/dev/null 2>&1
+wlog=$(cat "$AUTODEV_HOME/logs/auto-handoff.log")
+assert_contains "watcher, status-row: the DEFER line keeps why=text and the class" "$wlog" \
+  "DEFER composer-busy (refused [/handoff]): send guard refused why=text class=status-row len=${#row}"
+assert_contains "watcher, status-row: the DEFER line says it in words" "$wlog" \
+  "class=status-row len=${#row} (a row under the composer that is not a known status row (length ${#row}); $SR_WORDS) pct="
+assert_not_contains "watcher, status-row: never the text" "$wlog" "$MK"
+assert_eq "watcher, status-row: nothing typed" "$(typed)" ""
+sandbox_rm
+setup claude; twin composer-live-goal "$d" > "$SB/herdr/screen.txt"
+err=$(mux_err 'mux_send_line /handoff')
+assert_contains "mux, box-text: words and length" "$err" \
+  "(text) class=box-text len=${#d}: text in the composer (length ${#d})"
+assert_not_contains "mux, box-text: never the text" "$err" "$MK"
+sandbox_rm
+setup claude; twin composer-live-goal "$MK"$'\tx' > "$SB/herdr/screen.txt"
+err=$(mux_err "_mux_refuse_composer_changed '$MK x'")
+assert_contains "mux, box-space: words and length" "$err" \
+  "(text) class=box-space len=13: blank text in the composer (length 13)"
+assert_not_contains "mux, box-space: never the text" "$err" "$MK"
+sandbox_rm
+setup claude; sed "s/> something/> $MK something/" "$FX/composer-unknown-layout.txt" > "$SB/herdr/screen.txt"
+assert_contains "no-box: the marker is on the screen" "$(cat "$SB/herdr/screen.txt")" "$MK"
+err=$(mux_err 'mux_send_line /handoff')
+assert_contains "mux, no-box: words" "$err" "(text) class=no-box len=0: no composer found (length 0)"
+assert_not_contains "mux, no-box: never the text" "$err" "$MK"
+sandbox_rm
+# The lane notices, the seat's and its owner's, after 10 min of status-row refusals.
+g6_setup
+{ cat "$FX/composer-clear-a.txt"; printf '%s\n' "$row"; } > "$SB/herdr/screen.txt"
+mkdir -p "$SB/owner/.pm" "$SB/owner/.git"
+printf '{"persona":"method"}\n' > "$SB/owner/.pm/config.json"
+printf '%s\n' "$SB/owner" > "$STATE/$SID.workdir"
+for t in 1000 1300 1600; do tick "$t" >/dev/null; done
+note=$(cat "$SB/lane.log")
+assert_eq "status-row notices: the seat's and its owner's" "$(notices)" 2
+assert_contains "the notice keeps composer-busy (text)" "$note" "composer-busy (text): a row under"
+assert_eq "both notices say it in words, with its length" \
+  "$(grep -c "a row under the composer that is not a known status row (length ${#row}); $SR_WORDS" "$SB/lane.log")" 2
+assert_not_contains "the notices never carry the text" "$note" "$MK"
+sandbox_rm
+unset MUX_CLOCK MUX_SENDER AUTODEV_LANE_CMD
+
 echo "== V3: with the composer check removed, G1 and G4 fail =="
 # Prove the gates catch the defect: patch the guard out of a sandbox copy and
 # watch the same screens get typed at.
@@ -589,5 +723,28 @@ for case in "claude composer-typed" "codex codex-unknown-placeholder"; do
   assert_eq "V3 $1/$2: without the check, /handoff is typed" "$(typed)" "RUN /handoff"
   sandbox_rm
 done
+
+echo "== V4: without the raw-id alternative, G14's first two cases fail =="
+# Patch the model-id alternative out of a sandbox copy of limit-banner.py: the
+# empty composer under a raw id refuses again, on the row and with /goal.
+setup claude
+sed -i 's/|" + _MODEL_ID + r")/)/' "$BIN/limit-banner.py"
+grep -q '_MODEL_ID + r")' "$BIN/limit-banner.py" && _fail "V4: the patch did not apply" ""
+for id in 'claude-opus-5-6[1m]' 'claude-opus-5-6'; do
+  assert_eq "V4 $id: the empty composer refuses as a status row" \
+    "$(with_id "$lg" "$id" | python3 "$BIN/limit-banner.py" --composer-clear --region --exact-spaces 2>&1 |
+       sed 's/ len=.*//')" "composer-clear: refused class=status-row"
+  for pad in 1 24; do
+    sp=$(printf '%*s' "$pad" '')
+    assert_eq "V4 $id, pad $pad: with the /goal marker it refuses" \
+      "$(with_id "$gl" "$id" | sed "s|\[primary\] *◎|[primary]$sp◎|" |
+         python3 "$BIN/limit-banner.py" --composer-clear --exact-spaces >/dev/null 2>&1; echo $?)" 1
+  done
+done
+with_id "$lg" claude-opus-5-6 > "$SB/herdr/screen.txt"
+out=$(send herdr mux_send_line /handoff)
+assert_eq "V4: the send to the empty composer refuses" "${out%% *}" 3
+assert_eq "V4: nothing typed" "$(typed)" ""
+sandbox_rm
 
 finish
