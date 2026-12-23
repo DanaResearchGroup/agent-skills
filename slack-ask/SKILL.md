@@ -60,6 +60,11 @@ see `slack-notify` for the full rationale.)
      `$HOME/.claude/bin/cc-slack-post.py --no-channel-notice slack-ask`, repeat
      any line it prints (`slack: no channel`, at most once a day), and ask the
      question in the session instead (`AskUserQuestion`). Skip steps 3–4.
+   - **"the text check held this text back" on standard error.** The exit code is
+     still 0, but a neutral line went out in place of your question: the person
+     did not see it. Do not wait for a reply (skip steps 3–4). Ask it another way:
+     in the session (`AskUserQuestion`). Never reword it to get past the check.
+     The same line can come with exit 1.
    - **Exit 1 — `ERR …`.** The post failed (token file missing, bot not in the
      channel, network); it is logged as unposted. Report it and stop.
 
