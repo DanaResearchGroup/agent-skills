@@ -60,7 +60,7 @@ Be specific and terse. Reference files by path; the successor can read the code 
     HTMPERR=$(mktemp "${TMPDIR:-/tmp}/spar-handoff-err-XXXXXX.txt")
     HRUN=$(mktemp "${TMPDIR:-/tmp}/spar-handoff-out-XXXXXX.txt")
     # Uses the SAME JSON-stream parser as "Invoke Codex" below.
-    (cd "$REPO_ROOT" && timeout 600 ~/.claude/skills/spar/bin/spar-codex.sh resume "$OLD_SID" "$HANDOFF_PROMPT" --skip-git-repo-check -c 'sandbox_mode="read-only"' --json < /dev/null 2>"$HTMPERR") \
+    (cd "$REPO_ROOT" && timeout 600 ~/.claude/skills/spar/bin/spar-codex.sh resume "$OLD_SID" "$HANDOFF_PROMPT" --skip-git-repo-check --json < /dev/null 2>"$HTMPERR") \
       | PYTHONUNBUFFERED=1 "$PYTHON_CMD" -u -c '<same parser as Invoke Codex>' | tee "$HRUN"
     HEXIT=${PIPESTATUS[0]}
     sed '/^SESSION_ID:/d' "$HRUN" > "$HANDOFF_FILE.tmp"
