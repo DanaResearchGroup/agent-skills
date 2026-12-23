@@ -1,0 +1,650 @@
+#!/usr/bin/env python3
+"""Copy a peer's Markdown for the owner out of a pulled tree into the comm folder on HL.
+
+Run by hand on the hub: `exchange-collect-comm ~/exchange/<peer>`. It runs `exchange-pull-check`
+on the tree and copies each file a `take in:` line names that lies at
+`to-hl/artifacts/<plane>/comm/<seat>/<YYYY.MM.DD x Title Case Name>.md` to
+`${COMM_DIR:-~/Dropbox/remote-work/comm}/<seat>/<same name>`, the folder
+`factory-machine artifact-dir PLANE comm SEAT` names on HL. It never deletes, moves or edits a
+source, and never overwrites a target.
+
+Exit codes:
+  0  every comm file the pull check let in is in the comm folder (copied now, or already there
+     with the same bytes), and the check held none back.
+  1  at least one comm file is not copied: a walled seat, a source that is not the file the check
+     passed (a link, another size or inode, changed during the copy), a target name already
+     holding other bytes or a link, a seat folder that is a link, a read or write error, or a
+     comm file the check held back. Every other comm file was still copied.
+  2  nothing copied: bad arguments; the pull check exited other than 0 or 1, printed a line that
+     does not parse, wrote stderr text other than its exit-1 summary, or the tree changed while it
+     ran; the wall list is missing, unreadable or holds a relative path; COMM_DIR is not
+     absolute; the comm folder is missing, a link or unreadable, or its path no longer names the
+     folder this run holds open; the tree is a link. Also exit 2 when that last check, or the
+     seat folder check, fails before or after a later copy: files copied before it stay, nothing
+     more is copied.
+
+Links on the way to the comm folder: a link ABOVE it is allowed, on purpose (the owner's COMM_DIR
+may sit under a linked folder); the comm folder itself being a link is refused, as is a linked
+tree, also when given with a trailing slash (`link/`), which O_NOFOLLOW alone lets through; a
+comm folder or tree path not in normal form (`link/.`, `a/..`, `a//b`) is refused. The wall
+check is judged on the real path of the folder held open (/proc/self/fd), which must equal the
+path's resolved form, so the folder checked is the folder written to. Before and after each
+copy, that is checked again, and the seat folder held open must still be the entry of that name
+in it (device and inode, the name not followed), so a rename of the seat folder or a folder above
+it during the run stops it. Each `copied:` and `exists:` line names the target on the held comm
+folder's real path. Run it by hand: no timer or unattended wrapper ships.
+
+`--peer`, `--planes`, `--terms`, `--terms-via-push-guard` and `--push-guard-timeout` pass to the
+pull check. See ../SKILL.md § The hub check after a pull.
+"""
+
+from __future__ import annotations
+
+import argparse
+import errno
+import fnmatch
+import hashlib
+import os
+import stat
+import subprocess
+import sys
+import unicodedata
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import exchangelib as xl  # noqa: E402
+import pulllib  # noqa: E402
+
+PROG = "exchange-collect-comm"
+PULL_CHECK = Path(__file__).resolve().parent / "exchange-pull-check"
+CHECK_ENV = {"PYTHONIOENCODING": "utf-8:strict"}
+WALLS_DEFAULT = "~/.config/session-lane/walled-paths"  # session-lane's list; SESSION_LANE_WALLS
+WORKSPACE_PREFIX = "workspace:"  # a session-lane entry that walls a herdr workspace, not a path
+GLOB_CHARS = set("*?[")
+# A copy is the owner's alone: 0600 (the umask may take more away). The seat folder it may
+# create gets the folder default (0777 less the umask), as the seat's own `mkdir -p` would.
+FILE_MODE = 0o600
+DIR_MODE = 0o777
+CHUNK = 1 << 20
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+SRC_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NOCTTY | os.O_NONBLOCK | os.O_CLOEXEC
+DST_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_NOCTTY | os.O_CLOEXEC
+MAX_LINKS = 40  # links followed while one wall entry is resolved, as Linux's own limit (ELOOP)
+
+
+class CannotRun(Exception):
+    """Copy nothing: exit 2."""
+
+
+class Skip(Exception):
+    """This one file is not copied: exit 1 at the end."""
+
+
+def seen_of(st: os.stat_result) -> tuple:
+    """What shows a file changed (pulllib.snap): inode, size, modification and change times."""
+    return pulllib.snap(st)
+
+
+def seen_in(entry: tuple) -> tuple:
+    """A snapshot entry (kind, size, inode, times) as `seen_of` gives it."""
+    _kind, size, ino, mtime_ns, ctime_ns = entry
+    return ino, size, mtime_ns, ctime_ns
+
+
+def read_chunk(fd: int, n: int = CHUNK) -> bytes:
+    """At most n bytes of a file being copied or compared: the seam the copy tests replace."""
+    return os.read(fd, n)
+
+
+def read_upto(fd: int, size: int):
+    """The file's bytes in chunks, stopping after size + 1 bytes: one byte past the checked
+    size shows the file is longer than that, without reading (or writing) the rest of it."""
+    left = size + 1
+    while left > 0:
+        want = min(CHUNK, left)
+        chunk = read_chunk(fd, want)[:want]  # a reader that hands out more is cut to the ask
+        if not chunk:
+            return
+        left -= len(chunk)
+        yield chunk
+
+
+# ---------------------------------------------------------------- the wall list
+
+def read_walls(setting: str) -> list[tuple[str, str]]:
+    """The wall list's path entries, each as (written, `~` expanded). Read as session-lane reads
+    it: `#` comments and blank lines skipped, a `workspace:` entry walls no path. A missing or
+    unreadable list, or a path that is not absolute, is CannotRun: every seat is refused."""
+    path = os.path.expanduser(setting)
+    if not os.path.isabs(path):
+        raise CannotRun("the wall list's path is not absolute; every seat is refused")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+    except FileNotFoundError:
+        raise CannotRun("the wall list is missing; every seat is refused") from None
+    except (OSError, UnicodeDecodeError) as e:
+        raise CannotRun(f"the wall list is unreadable ({type(e).__name__}); "
+                        "every seat is refused") from None
+    walls = []
+    for n, line in enumerate(text.splitlines(), 1):
+        written = line.strip()
+        if not written or written.startswith("#") or written.startswith(WORKSPACE_PREFIX):
+            continue
+        entry = os.path.expanduser(written)
+        if not os.path.isabs(entry) or "\0" in entry:
+            raise CannotRun(f"wall list line {n} is not an absolute path; every seat is refused")
+        walls.append((written, entry))
+    return walls
+
+
+def variants(path: str) -> set[str]:
+    """The path as written and with its links resolved, as session-lane compares a wall."""
+    out = {os.path.normpath(path)}
+    try:
+        out.add(os.path.realpath(path))
+    except (OSError, ValueError):
+        pass
+    return out
+
+
+def resolved(path: str) -> str | None:
+    """The absolute path with every link resolved, None when that cannot be known: a link loop,
+    a folder on the way that cannot be searched, a part on the way that is not a folder, or any
+    other error. A part that is not there resolves to itself, as does all below it.
+
+    Strict, one part at a time: each part is looked at with lstat, a link's text is put in its
+    place, and `..` steps back from the part before it, which is already resolved (a missing
+    part is never a link, so stepping back from it is sound). Only ENOENT counts as "not there";
+    os.path.realpath's lenient mode instead leaves any part it cannot resolve as it is, a loop
+    met after a missing part included."""
+    try:
+        return resolve_parts(path)
+    except (OSError, ValueError):
+        return None
+
+
+def resolve_parts(path: str) -> str:
+    done, todo, links = "/", path.split("/")[::-1], 0
+    while todo:
+        part = todo.pop()
+        if part in ("", "."):
+            continue
+        if part == "..":
+            done = os.path.dirname(done)
+            continue
+        here = os.path.join(done, part)
+        try:
+            st = os.lstat(here)
+        except FileNotFoundError:
+            done = here
+            continue
+        if not stat.S_ISLNK(st.st_mode):
+            done = here
+            continue
+        links += 1
+        if links > MAX_LINKS:
+            raise OSError(errno.ELOOP, os.strerror(errno.ELOOP))
+        text = os.readlink(here)
+        if text.startswith("/"):
+            done = "/"
+        todo.extend(text.split("/")[::-1])
+    return done
+
+
+def last_part(path: str) -> str:
+    return os.path.basename(path.rstrip("/"))
+
+
+def nfc(text: str) -> str:
+    """One Unicode form for every name and path the wall check compares: a wall written in NFD
+    and a path in NFC name the same thing to the owner, though not to the file system."""
+    return unicodedata.normalize("NFC", text)
+
+
+def fold(text: str) -> str:
+    """A name for a caseless compare: NFC, casefolded, NFC again (casefold can undo NFC)."""
+    return nfc(nfc(text).casefold())
+
+
+def self_and_parents(path: str):
+    while True:
+        yield path
+        parent = os.path.dirname(path)
+        if parent == path:
+            return
+        path = parent
+
+
+def walled(seat: str, targets: list[str], walls: list[tuple[str, str]]) -> str | None:
+    """Why a seat is walled on the hub, None when it is not. Walled: its name is the last part of
+    a listed path in any of its forms (as written, `~` expanded, normalised, links resolved; any
+    case), or matched by a glob in any of those last parts; or a target folder lies at or under
+    a listed path in any of its forms (normalised or with links resolved), or a glob in one of
+    those forms matches the folder or a parent. Every name and path is compared in NFC (`nfc`),
+    names also casefolded (`fold`); a glob on a path is case-sensitive, as the file system is.
+    `targets` are the seat folder's paths: on the held comm folder's real path, and on the
+    path as given. Doubt walls: a listed path whose links cannot be resolved walls every seat."""
+    folded = fold(seat)
+    seat_paths = {nfc(p) for t in targets for p in variants(t)}
+    for written, entry in walls:
+        wall = os.path.normpath(entry)
+        real = resolved(entry)
+        if real is None:
+            return "the seat is walled on the hub (a wall entry cannot be resolved)"
+        forms = {nfc(w) for w in variants(wall) | {real}}
+        names = {fold(last_part(n)) for n in (written, entry, *forms)}
+        if folded in names or any(GLOB_CHARS & set(n) and fnmatch.fnmatchcase(folded, n)
+                                  for n in names):
+            return "the seat is walled on the hub"
+        for w in forms:
+            stem = w.rstrip("/")
+            if any(t == w or t.startswith(stem + "/") for t in seat_paths):
+                return "the seat is walled on the hub"
+            if GLOB_CHARS & set(w) and any(fnmatch.fnmatchcase(p, w)
+                                           for t in seat_paths for p in self_and_parents(t)):
+                return "the seat is walled on the hub"
+    return None
+
+
+# ---------------------------------------------------------------- the pull check
+
+def pull_check_command(args: argparse.Namespace, tree: Path) -> list[str]:
+    cmd = [sys.executable, str(PULL_CHECK), str(tree)]
+    for flag, value in (("--peer", args.peer), ("--planes", args.planes),
+                        ("--terms", args.terms),
+                        ("--terms-via-push-guard", args.terms_via_push_guard),
+                        ("--push-guard-timeout", args.push_guard_timeout)):
+        if value is not None:
+            cmd += [flag, value]
+    return cmd
+
+
+def read_pull_check(code: int, out: bytes, err: bytes) -> list[str]:
+    """The paths the `take in:` lines name, read by the hub's rules (SKILL § The hub check after a
+    pull). Anything but a clean answer is CannotRun: an exit other than 0 or 1, output that is
+    not UTF-8 or does not end in a newline, a line that is neither a defect line nor a
+    `take in:` line that decodes, a defect line after a `take in:` line, exit 0 with a defect
+    line or exit 1 without one, or stderr text other than the exit-1 summary alone."""
+    if code not in (0, 1):
+        raise CannotRun(f"the pull check refused (exit {code})")
+    try:
+        text = out.decode("utf-8")
+    except UnicodeDecodeError:
+        raise CannotRun("the pull check's output is not UTF-8") from None
+    lines = text.split("\n")
+    if lines.pop():
+        raise CannotRun("the pull check's output does not end in a newline")
+    take: list[str] = []
+    defects = 0
+    for line in lines:
+        if line.startswith(xl.TAKE_IN):
+            path = xl.unescape_path(line[len(xl.TAKE_IN):])
+            if path is None:
+                raise CannotRun("a `take in:` line does not decode")
+            take.append(path)
+        elif take or xl.defect_line(line) is None:
+            raise CannotRun("the pull check printed a line out of place or that does not parse")
+        else:
+            defects += 1
+    summary = (xl.PULL_CHECK_DEFECTS + "\n").encode()
+    if code == 0 and (defects or err):
+        raise CannotRun("the pull check exited 0 with a defect line or stderr text")
+    if code == 1 and (not defects or err != summary):
+        raise CannotRun("the pull check exited 1 without a defect line, or with other stderr text")
+    return take
+
+
+def checked(args: argparse.Namespace, tree: Path) -> tuple[list[str], dict[str, tuple]]:
+    """Run the pull check; the paths it lets in, and the tree as it was before it ran.
+
+    The size each file had at lint time is recorded here, before the check runs; the tree must
+    be the same after it (each entry's kind, size, inode and times), so what the check passed is
+    what this snapshot holds. copy_one then compares each open source with it.
+    """
+    try:
+        before = xl.snapshot(tree)
+    except OSError as e:
+        raise CannotRun(f"cannot read the tree: {e.strerror}") from None
+    try:
+        proc = subprocess.run(pull_check_command(args, tree), stdin=subprocess.DEVNULL,
+                              capture_output=True, env={**os.environ, **CHECK_ENV})
+    except OSError:
+        raise CannotRun("cannot start the pull check") from None
+    sys.stderr.write(proc.stderr.decode("utf-8", "replace"))
+    take = read_pull_check(proc.returncode, proc.stdout, proc.stderr)
+    try:
+        after = xl.snapshot(tree)
+    except OSError as e:
+        raise CannotRun(f"cannot read the tree: {e.strerror}") from None
+    if after != before:
+        raise CannotRun("the tree changed while the pull check ran")
+    return take, before
+
+
+# ---------------------------------------------------------------- the copy
+
+def open_source(tree_fd: int, rel: str) -> int:
+    """The source opened from the tree, one part at a time, never through a link."""
+    parts = rel.split("/")
+    fd = tree_fd
+    try:
+        for part in parts[:-1]:
+            nxt = os.open(part, DIR_FLAGS, dir_fd=fd)
+            if fd != tree_fd:
+                os.close(fd)
+            fd = nxt
+        return os.open(parts[-1], SRC_FLAGS, dir_fd=fd)
+    except OSError as e:
+        raise Skip(f"cannot open it without following a link ({e.strerror})") from None
+    finally:
+        if fd != tree_fd:
+            os.close(fd)
+
+
+def digest_upto(fd: int, size: int) -> tuple[str, int]:
+    """The digest and count of the file's first size + 1 bytes (read_upto): a count above size
+    means the file is longer than the checked size, and the rest is never read."""
+    h, count = hashlib.sha256(), 0
+    for chunk in read_upto(fd, size):
+        h.update(chunk)
+        count += len(chunk)
+    return h.hexdigest(), count
+
+
+def same_as_existing(src: int, before: os.stat_result, seen: tuple, seat_fd: int,
+                     name: str) -> None:
+    """A target of that name exists: returns when it is a regular file with the source's bytes,
+    else Skip. It is never written. Each side is read to at most the checked size plus one
+    byte: a longer target holds other bytes, a longer source has changed."""
+    try:
+        fd = os.open(name, SRC_FLAGS, dir_fd=seat_fd)
+    except OSError:
+        raise Skip("a link or unreadable entry of that name is in the comm folder; "
+                   "not overwritten") from None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise Skip("an entry of that name in the comm folder is not a file; not overwritten")
+        theirs, their_count = digest_upto(fd, before.st_size)
+    finally:
+        os.close(fd)
+    os.lseek(src, 0, os.SEEK_SET)
+    ours, our_count = digest_upto(src, before.st_size)
+    if our_count != before.st_size or not pulllib.steady(before, os.fstat(src), seen):
+        raise Skip("it changed while it was read")
+    if their_count != before.st_size or ours != theirs:
+        raise Skip("a file of that name with other bytes is in the comm folder; not overwritten")
+
+
+def remove_own(seat_fd: int, name: str, dst: int) -> None:
+    """Unlink a partial target, only while the name is still the file this run created."""
+    try:
+        mine = os.fstat(dst)
+        there = os.stat(name, dir_fd=seat_fd, follow_symlinks=False)
+        if (there.st_dev, there.st_ino) == (mine.st_dev, mine.st_ino):
+            os.unlink(name, dir_fd=seat_fd)
+    except OSError:
+        pass
+
+
+def copy_one(tree_fd: int, rel: str, seen: tuple, seat_fd: int, name: str) -> str:
+    """Copy one source into the seat folder: "copied", or "same" when a target of that name
+    already holds its bytes. Skip when the open source is not a regular file, is not the file
+    the snapshot `seen` recorded before the lint (another size first, then inode or times),
+    changes during the copy, or when the target name holds anything else. It reads at most the
+    checked size plus one byte of the source, and never writes more than the checked size."""
+    src = open_source(tree_fd, rel)
+    try:
+        before = os.fstat(src)
+        if not stat.S_ISREG(before.st_mode):
+            raise Skip("not a regular file")
+        if before.st_size != seen[1]:
+            raise Skip("its size is not the size it had when the lint ran")
+        if seen_of(before) != seen:
+            raise Skip("it is not the file the lint passed (inode or times differ)")
+        try:
+            dst = os.open(name, DST_FLAGS, FILE_MODE, dir_fd=seat_fd)
+        except FileExistsError:
+            same_as_existing(src, before, seen, seat_fd, name)
+            return "same"
+        except OSError as e:
+            raise Skip(f"cannot create the target ({e.strerror})") from None
+        done = False
+        try:
+            copied = 0
+            for chunk in read_upto(src, before.st_size):
+                copied += len(chunk)
+                if copied > before.st_size:  # longer than checked: stop before writing more
+                    raise Skip("it changed while it was copied; the partial copy is removed")
+                view = memoryview(chunk)
+                while view:
+                    view = view[os.write(dst, view):]
+            if copied != before.st_size or not pulllib.steady(before, os.fstat(src), seen):
+                raise Skip("it changed while it was copied; the partial copy is removed")
+            os.fsync(dst)
+            done = True
+        except OSError as e:
+            raise Skip(f"the copy failed ({e.strerror}); the partial copy is removed") from None
+        finally:
+            if not done:
+                remove_own(seat_fd, name, dst)
+            os.close(dst)
+        return "copied"
+    finally:
+        os.close(src)
+
+
+def no_link(path: str, what: str) -> str:
+    """`path` without its trailing slashes (`/` stays `/`); refused when the rest is not in
+    normal form or names a link (ruling 1146).
+
+    O_NOFOLLOW binds only the last part of a path. A trailing slash, or a last `.` or `..`, makes
+    the kernel resolve the part before it as a middle part: `open("link/", O_DIRECTORY |
+    O_NOFOLLOW)` and `open("link/.", ...)` both open the folder the link names. So a path that
+    still holds a `.`, `..` or `//` part once its trailing slashes are gone is refused, and the
+    comm folder and the tree, both given from outside, are opened, judged and re-checked by
+    this bare form only."""
+    bare = path.rstrip("/") or "/"
+    if bare != os.path.normpath(bare):
+        raise CannotRun(f"the {what} path is not in normal form (a `.`, `..` or `//` part); "
+                        f"name the folder directly")
+    try:
+        st = os.lstat(bare)
+    except OSError as e:
+        raise CannotRun(f"the {what} is missing, a link or unreadable ({e.strerror})") from None
+    if stat.S_ISLNK(st.st_mode):
+        raise CannotRun(f"the {what} is a link")
+    return bare
+
+
+def held_path(fd: int) -> str:
+    """The path the kernel gives for an open folder: the seam the held-root tests replace."""
+    return os.readlink(f"/proc/self/fd/{fd}")
+
+
+def held_root(root: str, root_fd: int) -> str:
+    """The real path of the comm folder this run holds open. It must be the path's resolved form
+    now, and name the same folder (device and inode), else CannotRun: the wall check would
+    judge one folder while the copy writes to another."""
+    try:
+        held = held_path(root_fd)
+        here = os.path.realpath(root, strict=True)
+        there, mine = os.stat(held, follow_symlinks=False), os.fstat(root_fd)
+    except (OSError, ValueError):
+        raise CannotRun("cannot read the real path of the comm folder held open") from None
+    if not os.path.isabs(held) or held != here or (
+            (there.st_dev, there.st_ino) != (mine.st_dev, mine.st_ino)):
+        raise CannotRun("the comm folder's path no longer names the folder held open")
+    return held
+
+
+def same_seat(held: str, seat: str, seat_fd: int) -> None:
+    """The seat folder held open is still the entry `seat` in the held comm folder (device and
+    inode, the name not followed), else CannotRun: a copy through it would land elsewhere than
+    the path the line prints."""
+    try:
+        mine = os.fstat(seat_fd)
+        there = os.stat(os.path.join(held, seat), follow_symlinks=False)
+    except (OSError, ValueError):
+        raise CannotRun("cannot read the seat folder held open, or its path") from None
+    if (there.st_dev, there.st_ino) != (mine.st_dev, mine.st_ino):
+        raise CannotRun("the seat folder's path no longer names the folder held open")
+
+
+def in_place(root: str, root_fd: int, held: str, seat: str, seat_fd: int) -> None:
+    """The comm folder held open is still at `held`, the real path the walls were judged on,
+    and the seat folder held open is still its entry `seat`; else CannotRun."""
+    if held_root(root, root_fd) != held:
+        raise CannotRun("the comm folder's real path changed during the run")
+    same_seat(held, seat, seat_fd)
+
+
+def open_seat(root_fd: int, seat: str) -> int:
+    """The seat folder in the comm folder, made when missing, never through a link."""
+    try:
+        os.mkdir(seat, DIR_MODE, dir_fd=root_fd)
+    except FileExistsError:
+        pass
+    except OSError as e:
+        raise Skip(f"cannot make the seat folder ({e.strerror})") from None
+    try:
+        return os.open(seat, DIR_FLAGS, dir_fd=root_fd)
+    except OSError as e:
+        raise Skip(f"the seat folder is a link or unreadable ({e.strerror})") from None
+
+
+def under_comm(rel: str) -> bool:
+    """Whether a path in the tree lies below some `to-hl/artifacts/<plane>/comm/`."""
+    parts = rel.split("/")
+    return (len(parts) > 4 and parts[:2] == [f"to-{xl.HUB}", "artifacts"]
+            and parts[3] == xl.COMM)
+
+
+def collect(take: list[str], before: dict[str, tuple], tree_fd: int, root: str, held: str,
+            root_fd: int, walls: list[tuple[str, str]], out) -> int:
+    """Copy each comm file the check let in; the exit code (0, 1, or 2 when the comm folder's
+    path stops naming the folder held open, or a seat folder's path the seat folder held open).
+    `root` is the comm folder's path as given, `held` the real path of the folder `root_fd`
+    holds (held_root). Before each copy, held_root is judged again and the walls read on it;
+    then, before and after the copy, in_place checks the comm folder and the seat folder."""
+    code = 0
+    seats: dict[str, int] = {}
+    taken = set(take)
+    try:
+        for rel in take:
+            if not under_comm(rel):
+                continue  # another kind of file; the hub takes it in by other means
+            shown = xl.escape_path(rel)
+            try:
+                item = xl.comm_item(rel)
+                if item is None:
+                    raise Skip("not a comm file in the shape the lint accepts")
+                _plane, seat, name = item
+                entry = before.get(rel)
+                if entry is None or entry[0] != stat.S_IFREG:
+                    raise Skip("not a regular file in the tree the pull check saw")
+                # The comm folder or a seat folder may be renamed while the run copies: judge
+                # the held folder again before the walls are read on it, for every file.
+                held = held_root(root, root_fd)
+                why = walled(seat, [os.path.join(held, seat), os.path.join(root, seat)], walls)
+                if why:
+                    raise Skip(why)
+                if seat not in seats:
+                    seats[seat] = open_seat(root_fd, seat)
+                in_place(root, root_fd, held, seat, seats[seat])
+                done = copy_one(tree_fd, rel, seen_in(entry), seats[seat], name)
+                # The line names the target only while that is where the copy is.
+                verb = "copied" if done == "copied" else "exists"
+                try:
+                    in_place(root, root_fd, held, seat, seats[seat])
+                except CannotRun as e:
+                    raise CannotRun(f"{e} (after {shown}: {verb} in that folder, wherever it "
+                                    f"is now)") from None
+                out.write(f"{verb}: {shown} -> "
+                          f"{xl.escape_path(os.path.join(held, seat, name))}\n")
+            except Skip as e:
+                out.write(f"skipped: {shown}: {e}\n")
+                code = 1
+            except OSError as e:
+                out.write(f"skipped: {shown}: could not copy it ({e.strerror})\n")
+                code = 1
+    except CannotRun as e:
+        print(f"{PROG}: {e}; nothing more copied", file=sys.stderr)
+        return 2
+    finally:
+        for fd in seats.values():
+            os.close(fd)
+    held = sum(1 for rel, st in before.items()
+               if under_comm(rel) and st[0] != stat.S_IFDIR and rel not in taken)
+    if held:
+        print(f"{PROG}: {held} {'entry' if held == 1 else 'entries'} under comm/ held back by "
+              f"the pull check; run exchange-pull-check for its defect lines", file=sys.stderr)
+        code = 1
+    return code
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(prog=PROG, description=__doc__.splitlines()[0])
+    ap.add_argument("tree", help="the pulled tree on HL, ~/exchange/<peer>/")
+    ap.add_argument("--peer", help="the peer's name (default: the tree's folder name)")
+    ap.add_argument("--planes", help="planes file (default: the lint's)")
+    source = ap.add_mutually_exclusive_group()
+    source.add_argument("--terms", help="term list for rule 7")
+    source.add_argument("--terms-via-push-guard", metavar="PRE_PUSH",
+                        help="push guard for rule 7 (default: the pull check's)")
+    ap.add_argument("--push-guard-timeout", help="seconds per push guard call")
+    return ap.parse_args(argv)
+
+
+def main(argv: list[str]) -> int:
+    try:
+        args = parse_args(argv)
+    except SystemExit as e:  # argparse already printed usage or help
+        if e.code:
+            print(f"{PROG}: bad arguments", file=sys.stderr)
+            return 2
+        return 0
+    tree = os.path.expanduser(args.tree)
+    tree_fd = root_fd = None
+    try:
+        walls = read_walls(os.environ.get("SESSION_LANE_WALLS") or WALLS_DEFAULT)
+        fm = xl.factory_machine()
+        try:
+            root = fm.comm_root()  # COMM_DIR, absolute when set, as artifact-dir answers on HL
+        except fm.Refused as e:
+            raise CannotRun(str(e)) from None
+        root = no_link(root, "comm folder")
+        try:
+            root_fd = os.open(root, DIR_FLAGS)
+        except OSError as e:
+            raise CannotRun(f"the comm folder is missing, a link or unreadable "
+                            f"({e.strerror})") from None
+        tree = no_link(tree, "tree")
+        try:
+            tree_fd = os.open(tree, DIR_FLAGS)
+        except OSError as e:
+            raise CannotRun(f"the tree is missing, a link or unreadable ({e.strerror})") from None
+        take, before = checked(args, Path(tree))
+        # The tree folder opened above is still the one at that path, so the paths the check
+        # passed are the ones opened below it.
+        here, held = os.stat(tree, follow_symlinks=False), os.fstat(tree_fd)
+        if (here.st_dev, here.st_ino) != (held.st_dev, held.st_ino):
+            raise CannotRun("the tree folder was replaced while the pull check ran")
+        # Judge the walls on the comm folder held open, read as late as possible before the copy.
+        held = held_root(root, root_fd)
+        code = collect(take, before, tree_fd, root, held, root_fd, walls, sys.stdout)
+    except (CannotRun, xl.CannotRun) as e:
+        print(f"{PROG}: {e}; nothing copied", file=sys.stderr)
+        return 2
+    except OSError as e:
+        print(f"{PROG}: could not run ({e.strerror})", file=sys.stderr)
+        return 2
+    finally:
+        for fd in (tree_fd, root_fd):
+            if fd is not None:
+                os.close(fd)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

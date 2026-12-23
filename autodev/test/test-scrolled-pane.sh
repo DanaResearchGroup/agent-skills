@@ -430,8 +430,8 @@ seen = []
 for p in sorted(pathlib.Path(sys.argv[2]).glob("*.txt")):
     if p.name == "post-compact-visible-idle-arbitrary-row.txt":
         continue
-    lines = m.rows(p.read_text())
-    box = m.composer_box(lines)
+    lines, heads = m.raw_rows(p.read_text())[:2]
+    box = m.composer_box(lines, heads)
     for r in (lines[box[1] + 1:] if box else []):
         if r.strip() not in seen:
             seen.append(r.strip())
@@ -460,7 +460,7 @@ while IFS= read -r row; do
   assert_eq "a real status row under the box sends: ${row:0:60}" "$out" "0  ()"
   sandbox_rm
 done <<< "$real_list"
-assert_eq "the real rows were found (12 distinct in the fixtures, 8 more)" "$n_real" 20
+assert_eq "the real rows were found (26 distinct in the fixtures, 8 more)" "$n_real" 34
 
 echo "== rework r3-2: a menu that opens after the second screen read refuses, at any offset =="
 # herdr says `blocked` on exactly one `pane get` (status-once): the one in the

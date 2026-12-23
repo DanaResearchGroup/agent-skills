@@ -270,11 +270,73 @@ wait_exit "$wpid"
 sandbox_rm
 
 echo "== the watcher never types /usage-credits (owner order 2026-11-17) =="
-# No script under bin/ sends it; the one allowed hit is the detector's pattern
-# for the banner's own hint line, which it reads and never sends.
-hits=$(grep -rniE 'usage[-_ ]?credits' "$SKILL_DIR/bin" | grep -vF "limit-banner.py:" ; \
-       grep -niE 'usage[-_ ]?credits' "$SKILL_DIR/bin/limit-banner.py" | grep -vF 're.compile(r"^/usage-credits to finish what you')
-assert_eq "no script under autodev/bin names /usage-credits outside the banner pattern" "$hits" ""
+# No script under bin/ sends it; the allowed hits are the detector's pattern
+# for the banner's own hint line and the composer guard's _CREDITS definition
+# for the status-row credits notice (I-1061): both are read, never sent.
+# ci.sh runs the same scan; the allowlist lives in usage-credits-scan.sh.
+scan() { bash "$SKILL_DIR/test/usage-credits-scan.sh" "$1"; }
+# The gate: the scan finished (a read error exits non-zero with empty output,
+# which must never read as clean, I-1069) and it found nothing.
+scan_gate() { # $1 = bin folder
+  local hits rc
+  hits=$(scan "$1"); rc=$?
+  assert_eq "the /usage-credits scan of autodev/bin finishes (exit 0)" "$rc" 0
+  assert_eq "no script under autodev/bin names /usage-credits outside the banner pattern" "$hits" ""
+}
+scan_gate "$SKILL_DIR/bin"
+plant_dir=$(mktemp -d "${TMPDIR:-/tmp}/autodev-plant.XXXXXX")
+# gate_on <bin>: the labels of the gate's checks that fail there, one per line.
+gate_on() {
+  ( scan_gate "$1" >"$plant_dir/gate.out" 2>/dev/null )
+  sed -n 's/^.*FAIL[^ ]* //p' "$plant_dir/gate.out"
+}
+mkdir -p "$plant_dir/gate/sub"; printf 'echo hello\n' > "$plant_dir/gate/ok.sh"
+assert_eq "the gate passes a clean folder" "$(gate_on "$plant_dir/gate")" ""
+printf "printf '/usage-credits'\n" > "$plant_dir/gate/planted.sh"
+assert_eq "the gate fails a planted hit, on the output check" "$(gate_on "$plant_dir/gate")" \
+  "no script under autodev/bin names /usage-credits outside the banner pattern"
+rm "$plant_dir/gate/planted.sh"
+if [ "$(id -u)" -ne 0 ]; then
+  chmod 000 "$plant_dir/gate/sub"
+  assert_eq "the gate fails an unreadable subfolder, on the exit check" "$(gate_on "$plant_dir/gate")" \
+    "the /usage-credits scan of autodev/bin finishes (exit 0)"
+  chmod 755 "$plant_dir/gate/sub"
+else
+  echo "  SKIP the gate on an unreadable subfolder (running as root reads mode 000)"
+fi
+assert_eq "the gate fails a missing folder, on the exit check" "$(gate_on "$plant_dir/no-such")" \
+  "the /usage-credits scan of autodev/bin finishes (exit 0)"
+# The scan must still catch a planted line, in a scratch copy of bin/ only.
+plant() { # $1 = file under the copy, $2 = line to append
+  rm -rf "${plant_dir:?}/bin"; cp -r "$SKILL_DIR/bin" "$plant_dir/bin"
+  mkdir -p "$(dirname "$plant_dir/bin/$1")"
+  printf '%s\n' "$2" >> "$plant_dir/bin/$1"
+  scan "$plant_dir/bin"
+}
+plant_edit() { # $1 = sed expression run on the copy's root limit-banner.py
+  rm -rf "${plant_dir:?}/bin"; cp -r "$SKILL_DIR/bin" "$plant_dir/bin"
+  sed -i "$1" "$plant_dir/bin/limit-banner.py"
+  scan "$plant_dir/bin"
+}
+assert_contains "the scan flags a planted send in a new script" \
+  "$(plant planted.sh "printf '/usage-credits'")" "planted.sh:1:printf '/usage-credits'"
+assert_contains "the scan flags a planted send in limit-banner.py" \
+  "$(plant limit-banner.py 'keys = "/usage-credits"')" 'keys = "/usage-credits"'
+assert_contains "the scan flags the notice's words outside the _CREDITS definition" \
+  "$(plant limit-banner.py 'NOTICE = "Now using usage credits"')" 'NOTICE = "Now using usage credits"'
+# The exemptions match one file by its exact path and two lines by their
+# exact text; nothing else rides on them.
+assert_contains "the scan flags a send in a script that also names limit-banner.py:" \
+  "$(plant other.sh "echo 'limit-banner.py: /usage-credits'")" "other.sh:1:echo 'limit-banner.py: /usage-credits'"
+assert_contains "the scan flags a send in a limit-banner.py below bin/" \
+  "$(plant sub/limit-banner.py 'keys = "/usage-credits"')" 'sub/limit-banner.py:1:keys = "/usage-credits"'
+assert_contains "the scan flags text appended to the _CREDITS definition" \
+  "$(plant_edit 's|^_CREDITS = .*|&; keys = "/usage-credits"|')" '; keys = "/usage-credits"'
+assert_contains "the scan flags text put before the _CREDITS definition" \
+  "$(plant_edit 's|^_CREDITS = |x = 1; &|')" 'x = 1; _CREDITS = '
+assert_contains "the scan flags text appended to the banner hint pattern" \
+  "$(plant_edit 's|^    re.compile(r"^/usage-credits to finish.*|&  # send it|')" '  # send it'
+rm -rf "$plant_dir"
 setup
 live_screen -1 3 > "$SB/herdr/screen.txt"
 bash "$BIN/session-resume-watch.sh" "$SID" </dev/null >/dev/null 2>&1 &

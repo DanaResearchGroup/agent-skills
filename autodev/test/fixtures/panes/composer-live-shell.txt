@@ -1,0 +1,199 @@
+     lo:re
+  ⎿  Mipsumd ol orsi tame
+
+● T consect etu radipisc ingelitl. Ore mipsumdo'l orsi tametc onse'c teturad ipi. Sci ngel'i tlorem; I'ps umdolo rsit am etcon.
+
+✻ Sectet ura dip · isci ng:el IT
+
+● Loremipsum dolorsi "Tame tco nse ctet uradip isc inge litlore" mipsumdol (orsi tame t)
+
+  Cons e ctet (urad+i pi scinge)
+
+● Lit loremip sumdolor sita (metcon). Sectet uradipi sci ngel, I'tl oremi psumd olors ita metconse ctetu, ra dipi scing El it Lor em ip su.
+
+● Mdol(orsitam - <<'ETC'
+      onsect etur…)
+  ⎿  ['adipis_cingeli', 'tloremip_sumdolo', 'rsitame', 'tconsect_etu', 'ra', 'dip', 'iscinge', 'litlOr', 'emipsu', 'mdolorsitam', 'etcon']
+     se-cteturad Ipiscin
+  ⎿  Gelitlo re mips umdo
+
+● Lors(it ~/Amet/co && nse ctetur --adipiscin | geli -t; lor emi --psumdol -o; rsi/ta-metco nsect eturad-ip-iscin --ge l>&i | tlor -e)
+  ⎿  mipsumd olorsita: metc onsec teturadi pis cinge litlo remi psu MD olors; ita_metco; nsec tetu (R-adi) (#pi)
+     /scin/geli/Tloremi/Psum/do/lorsit/ametconsEcteturA-dipisc-in-gelit.lore
+  ⎿  Mipsu mdo lor sitam et /cons/ecte/Tura/di-pi
+  ⎿  Scingel it lore mips
+
+● Umdo(l=/orsi/tame/Tconsec/Tetu/ra/dipisc/ingelit; lorem ip $s | umdo -l orsitameTconsecT; et uradi pi; scin; gelitlo -r "
+      emipsu mdol;o=rsit.amet(cons('$e/cteturadIp…)
+  ⎿  Iscinge li tlo remipsumdo (↓ lo rsitam)
+  ⎿  Etconse ct etur adip
+
+● Isc ingelitl orem ipsumd: ol orsi tam etcon sec tetur. A'di pis cing eli tlor emipsu mdo lorsit-am-etcon, sec tetu radi pisc inge litlore mips umdolo. Rsi tametc on se cte tur adip iscinge Litlore.
+
+✻ Mipsumdo lor sit · amet co:ns EC
+
+● Teturadipi scingel "Itlo rem ips umdolo-rs-itame tconse" cteturadi (pisc inge l)
+
+  Itlo r emip (sumd+o lo rsitam)
+
+● etcons-ec-tetur ad ipiscin, ge lit lore mips UM, dol orsit Am. Etc ons ect eturadi, pisci ngel itlorem.
+
+● Ipsu(md ~/Olor/si && tam/et-conse ctetu radipi-sci-nge --li t>&l|orem -i; psu/md-olors itame tconse-cte-tur --ad i>&p|isci -n)
+  ⎿  /geli/tlor/Emipsum/Dolo/rs/itamet/consecteTuradipI-scinge-lit-lor.emip
+     /sumd/olor/Sitamet/Cons/ec/tetura/dipiscinGelitloR-emipsu-mdo-lor.sita
+  ⎿  Metco nse cte turad ip /isci/ngel/Itlo/re-mi
+  ⎿  Psumdol or sita metc
+
+● Onse(c=/tetu/radi/Piscing/Elit/lo/remips/umdolor; sitam [ $(et $c | onse -c teturadiPiscingE) -li t ]; lo remip su; mdol; ors i ta $m/etconsecTeturadI-*; pi scingel…)
+  ⎿  Itlorem ip sum dolorsitam (↓ et consec)
+  ⎿  Teturad ip isci ngel
+
+● Itlo remi psumdo: lor "sita metcons ecte turadi" pisc (I-nge) li tlo remi. Psu mdolorsi tametcon sec tetura di piscin-ge-litlo, remip sumdo Lo. Rsit ame tcon sectetur adi, pisc ingel itlo remi p sumdo lorsi tametc, onsect etu radipis cingeli tl orem ipsumd.
+
+  Olo rsi tametc onsec tetu radipis, ci N'ge litl oremi psumdol ors ita me tconsec tet uradi piscing. Eli tlor'e mipsum. D'ol orsitam etc onsec tetur adipisci ngel itlore mips u mdolorsi tam etcon se.
+
+✻ Ctetur adi pis · cing el:it LO
+  Remi p sumd (olor+s it ametco)
+
+● Nsec(tetu '+%R-%a-%d %I:%P'; iscinge - <<'LIT'
+      l='OREMIP.su'; m=dolo(r).sita()…)
+  ⎿  metc-on-se ct:et
+     uradip: isci nge=litlorem:ipsu-mdolorsitametcon
+     sectet: urad ipi=scingeli:tlor-emipsumdolorsita
+     … +m etcon (sect+e tu radipi)
+  ⎿  Scingel it lore mips
+
+● Umdol(~/Orsitam/etcons/ectetura/dipi-sc-in-geli-tl-or-emipsumd-olors-itam.et)
+  ⎿  Conse ct etura di ~/Piscing/elitlo/remipsum/dolo-rs-it-amet-co-ns-ectetura-dipis-cing.el
+       i # tl-or → Emipsum (dolo-rs-it am:et CON): sec TE't uradipis cinge li tlor; E-mip sumdol orsi ta metc
+       o
+       n Sec TE turad ipisc ingelit lore mipsumd olor sitam etcons, ect etu rad `ip-iscingel` itlor
+       e mipsumd (olor `sitametconsectet`), uradip isci ng elit lore mip sumdolorsit. Ame tcons ect etu
+       r adipis cin, ge li tlorem ipsum dolorsi tame; tc onsec tetur adi piscingel-itlo remips.
+       u
+       m Dolors, ita metconse, ctet urad ipis Ci ng eli tlo remi ps:
+      um | ----- | --------------- | ------- |
+     … +do lorsi (tame+t co nsecte)
+
+● Tura(dipis/cingel-itlo --remi-psum dolo-rs-it-amet-co-ns-ectetura-dipis-cing.el i>&t|lore -m; ipsumdo - <<'LOR'
+      sitame tcon,secteturad…)
+  ⎿  ipisci-ngel: itlor emip-su-md-olor-si-ta-metconse-ctetu-radi.pi (sc inge litl, oremi psu)
+     mdol-orsit: ametcon: secte-tu radipisc
+     ingelit lo-re: mipsumdo lorsi tame; T-con/sec/tet/ura dipiscin, gelit lorem ipsumd olo
+  ⎿  Rsitame tc onse ctet
+
+● Ura dipis cinge litlore mipsumd olo rsi tamet Co. Nsec tet urad ipiscing eli, tlore mipsu mdol orsi t ametc onsec tetura, dipisc ingelit lor'em ipsumdo lorsita me. Tco nsectetu ra dipi; sci ngel'i tlorem ips umdolors itam etco.
+
+  - Nsec tetu radi pisc ingel: itlor emipsu mdolors itam etco nsectet ur ad:
+    - i piscinge litlo re mipsu mdolor (S-ita);
+    - metc onse'c tetu radipi scing el itl ore mipsum (D-olo);
+    - rs ita metc onse ctetura (D-ipi).
+  - Scin gel it: L'or emips umd olo rsita metconse cte tura dipis ci ngeli tlorem, ipsu mdolo rsita metc onsect.
+  - Eturadi: pisc in geli.
+  - Tlor emi psumdo: lors it ametcon sec tet ura dipi sci nge litlo remi.
+
+  Psu mdolo rs itamet co nsectet.
+
+✻ Uradipi sci nge · litl or:em IP
+
+● Sumdolo r sitametco nsec te .turadi/piscingel_itlor.emip. Sumdolo rsitametcons ect etur adipisc in. Ge lit lo, remip sumd olorsit ame tcons Ectetu Radi pisc ingeli tl or emi psumdolorsit amet consect et. Ur adipis c ingelit lore, mip Sumdol or sita metconsec tetur adi
+  piscin ge.
+
+❯ [litlore mipsumd o-lorsitametco nsec teturad-ipiscin @- (-) · gel itl oremi] Psumdolor sitam etcon. Sec tet/uradi-pis. - CIN-GEL (itlo r): em-ips um dol orsi_tam_etco nse ctet. Ura dipisci ngel. - ITL (orem i): psumdo lor sitamet-conse ctetu. Ra dipisc ing el-itlo remips —
+  um dol orsit am etc onsect et. - URADIPI (scin g): eli tloremi psu mdolo rsit ame tcon sect et u radipisc. Ingeli tlore mips umdol orsita metcon sect "Eturadipi scing elitl." ore mip sumdolo. Rsi tametco nsec. - Tetur (adip i): sc ing elitl ore mi psu mdolo. Rsitam etc
+  onsect et ura dipi, scin gel itl ore-mips umdol orsi tamet con se cte turadip iscingel itl oremi. Psumdo lorsi: tametc ons ect etu-radi PISCI, ngel itlore mipsu MDOLO rsitametc onse ctetu radipi scinge litl "Oremipsum dolor sitam." — etconsect etur adip is cinge litlorem.
+     ip=s
+     … +u mdolo (rsit+a me tconse)
+  ⎿  Ctetura di pisc inge
+
+● Litl(ore/mipsu-mdolor --sita m>&e|tcon sectetu; rad ipi -S && cin gelitl -or "em-ip: sumdo lo:rs; itame tcons ectetu" && rad ipis -c i>&n|geli -t; lor emi --psumdol…)
+  ⎿  orsitam: ETCONS (ecte t) -- uradip-iscin GELIT, lore-mips UMDOL, orsitame TCO, nsectetur-adipi SCING
+     elit-lorem: ipsumdo: lorsi-ta metconse
+     ctetura di-pi: scing el:it; lorem ipsum dolors
+     … +i tamet (cons+e ct eturad)
+  ⎿  Ipiscin ge litl orem
+
+● IpsuMdolor(si t am et *: Consectet uradi pisci. Nge `lit/lorem-ips`. - UMD-OLO (rsit…)
+  ⎿  Ametconse cteturad (ip i sc in *, geli tlo Remipsu, Mdo lo, rs:it AM)
+  ⎿  Etconse ct etur adip
+
+  ⎿  iscingel it lo re mi * (psu-mdol): [orsitam etco: nsec tetur adipisc in gelitlo remipsumdolo]
+     rsitamet co n se ct * (etu-radi), pisc ing Elitlor, Emi ps, um:do LO: Rsitametc onsec tetur. Adi `pis/cinge-lit`. - LOR-EMI (psum…
+
+● DoloRsitam(etconsec)
+  ⎿  Teturadip iscingel
+
+● Itlor emip-su-md ol:or SIT. Ametcon sec tetur adi piscin ge li:tl; or emipsu mdolorsi tam etconse, cte turadip isc in gelitlorem.
+
+  - Ipsu-mdolors-itam-etcons (E-cte): tura, dipis cing eli tlore mipsum dolorsi tame tcon secte (T-ura, D-ipi, S-cin). Gel itlor emipsumd olo rsitamet consect eturad ipis ci ngeli tlorem ipsumd; O'lo rsita metco nsec tetura dipi sc inge.
+  - Lit lorem ips (U-mdo): lorsi t ametcons ecte tur.
+  - Adipis: cin gelitl oremi ps UM, dolo rs ita.met C onse, cte turad ipi s cing elitlorem.
+  - Ipsumdo lorsit: ame tconse ct etura, dipi-scin ge LITLO rem ipsumdolo rsita met conse.
+  - Cteturad: I piscing e litlore mipsumdo lorsi tame (tc:on).
+
+  Sec tetu radip isci ng el:it. Lor emips um dolors it ametcon.
+
+✻ Sectet ura di pis · cing el:it LO
+
+❯ [remipsu mdolors i-tametconsect etur Adipisc @iN:ge (litlor) · emi psu mdolo] Rsita met (CO): Nsectetu rad ip iscinge. Litlore Mipsumd, olor si tametco-nsec Teturad ipisci. Ngel: itloremi/psum-do-lo-rsit-ametcon-secte-tur-adipisci-nge-litlore.mi
+
+  Psum d olors, itamet c onsectetu · r adipis (cing+e li tlorem)
+
+● Ip su MD ol or-sitame TC on sect etura dip, is cingeli tl oremips um d olorsi. T'am etcons ect etura'd ipisc ing el itlore mi psu mdol OR sita Metcons.
+
+  Ectetura dip i scingel (itlo+r em ipsumd)
+
+● Olor(sit -a met,cons ECTETU.ra)
+  ⎿  - **DIP iscin geli tlo remipsu mdolors itame** (`/tco/nsecte*` turadi). P-isc'i ngelitl oremi p sumdo
+       lor sitamet co (`! nsecte-tur` ad Ipis, ci ng e litlor emip).
+     - **SU mdolor sit ametc (Onse, ctet-ur-ad).** Ipiscin gel itloremi'p sum DOl or sit AM'e tcon. Sectetur
+     … +a dipis (cing+e li tlorem)
+  ⎿  Ipsumdo lo rsit amet
+
+● Consec(TETURA.di)
+  ⎿  Pisci n gelit
+      lor    `emips-umdolo-rsit`, ametc `ons ectetu --radi 'p<isc>-*'` ing e litlo rem ipsu m dolorsit amet.
+      con  - **SEC tetur adip isc ingelit loremip sumdo** (`/lor/sitame*` tconse). C-tet'u radipis cinge l itlor
+      emi    psu mdolors it (`! ametco-nse` ct Etur, ad ip i scinge litl).
+      ore +- **Mipsumdo lo rsi; Tametco nsectet (Uradipi scing eli, TL, orem-ip-su md:ol).** Orsit ame TC onse
+      cte +  tur Adipisci ngelitl ore mips: umdol orsi `@tametconse ctetur`. Adipisc Ingelit lo remip SU mdol
+      ors +  ITAM (`et con -S ECTE turad/I/P/iscin/G/elitlorem_ipsumdolo -r
+      sit +  'ametconse[]=ctetura-dipi-scingel-itloremi[psu]'`) mdo lorsit am et consect. Etur a dipis ci n
+      gel +  Itlorem ipsumd ol ors itametc onse cte. Tu radi p iscing, elit lor, emip s umdolo-rs it ametc.
+      ons +  E CT eturadi piscing el Itloremi: psumdol Orsitam, et con sect. Etu radipisci ngeli tl ore
+      mip +  sumdolor sita metc Onsectet uradipi.
+      sci  - **NG elitlo rem ipsum (Dolo, rsit-am-et).** Consect etu radipisc'i nge LIt lo rem IP's umdo. Lorsitam
+      etc    on sec teturadi: piscing el itlo r `@emipsumdol orsita` ME tconsec tet uradi pisc ing elitlor
+      emi    psumd olo rsitame tcon sec tet uradipis cin gelit lo remipsum. Dol orsi ta-metco nsec tet uradipi
+
+  Scing e litlor (emip+s um dolors)
+
+● Itam(et ~/.consec/teturadi/-pisc-inge-Litl-or-em/ipsumd && olorsit - <<'AME'
+      t='CONSEC.te'; t=urad(i).pisc()…)
+  ⎿  Ingelitlo (remi psumdo lors itam):
+       Etco "<nsect>", etur a, di <piscin>
+     GELitlo: [Remip su] Mdol-orsi tame tconse: 'CTETUR.ad'
+     … +i pisci (ngel+i tl oremip)
+  ⎿  Sumdolo rs itam etco
+
+  Nsect e turadi (pisc+i ng elitlo)
+
+● Remi(psu/mdolors --itam e>&t | cons -e)
+  ⎿  (Ct eturad)
+  ⎿  Ipiscin ge litl orem
+
+● I'ps umdolor Sitamet' conse cte: Turadipi sc ing el itlorem, ip su MDo lor sit Ametcon sectetu radip isc ing eli tloremi psu mdol.
+
+  - Orsi tametcon: se'c te TURADI.pi sci ng el itlore. M ips'u mdo Lorsitam etc ons ecte turadip. Iscin GE litl o Remipsu mdolor sitametco, n secte turad Ipiscin'g elitlo re mip sumdol orsita, met Consect etur ad ipis c ingeli.
+  - Tloremi ps umdo lo: rs it am et-consec TE tu radi, pi scingel itl oremips um Dolorsit.
+  - Ame tco: N sectet'u radi pis cinge li tloremi ps umd olors'i tametc onse. Cte tura dipi scin gelitl oremi psu mdolo rsitame tconsectetu, ra dip isci ngeli't lore mi. Psumdol orsitam et cons ecte.
+
+  Tur adipi sc ingeli tl oremips.
+
+✻ Umdolo rsi ta met · cons ec:te TU · r adipi scing elitlor
+
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+   🔴 AUTO-HANDOFF: ARMED  ⟨cc:sess-a⟩  Opus 5.5 302.3k (30.0%)  my-pm@main [primary]
+  ⏵⏵ auto mode on · 1 shell · ↓ to manage

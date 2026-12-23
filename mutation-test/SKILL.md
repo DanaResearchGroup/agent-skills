@@ -1,6 +1,7 @@
 ---
 name: mutation-test
 description: Mutation-test the Python lines a diff touched with cosmic-ray, and fail on any surviving mutant — a line the tests execute but never check. Use when hardening agent-written code before a PR, when a contract Verifier needs proof the tests actually assert something, when asked whether tests are meaningful rather than just covering, or when running a "hardener" stage.
+disable-model-invocation: true
 ---
 
 # Mutation test

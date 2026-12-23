@@ -1,0 +1,11 @@
+# Starts exchange-pull@<peer>.service 5 min after boot, then 10 min after each run starts.
+[Unit]
+Description=exchange-pull for peer %i every 10 min
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=10min
+Persistent=false
+
+[Install]
+WantedBy=timers.target

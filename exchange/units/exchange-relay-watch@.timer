@@ -1,0 +1,11 @@
+# Starts exchange-relay-watch@<peer>.service 7 min after boot, then 5 min after each run starts.
+[Unit]
+Description=exchange-relay-watch for peer %i every 5 min
+
+[Timer]
+OnBootSec=7min
+OnUnitActiveSec=5min
+Persistent=false
+
+[Install]
+WantedBy=timers.target

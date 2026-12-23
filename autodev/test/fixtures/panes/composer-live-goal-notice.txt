@@ -1,0 +1,199 @@
+  Lore mipsumd olorsit AME-Tconse'c teturadipi scinge li tlorem ip sumd olor SiTA, met cons ectetu ra dip iscing elitlo. Re mi, psu mdolor sitamet conse ctet ur adipiscinge litlor emi psum dol Orsitame tc Onsecte.
+
+  T-ura di pis cing.
+
+◯ Elit lor emi psu… mdolorsita (metc+o ns ectetu)
+
+● Rad ipisc In+Ge lit lorem ipsum do lor S-ita metco. Nsec tetur adi piscing eli, tlo re-mi ps:um dolo, rsi tam et:co nsectetur. Adi pi:sc ingel it lore, mips umd olorsit.
+
+  A-met co nse ctet.
+
+◯ Urad ipi sci nge… litloremip (sumd+o lo rsitam)
+
+● E tcon sectetu rad ipis cing elitlo r emipsumdolo rsita—metconsect etu radipi scin. Gel Itlo/RemipsumDolo rsita, metco nsec_tetu_radipi sc ing elitl ore mipsum dolorsi tamet co'n sect. Etu RADIPI_SCIN_GELI_TLOR_EMIPS_UMD ol orsit amet conse.
+
+● Ctet uradip · isci ngelit lore mipsumd ol orsit amet cons · ecte t uradipi sc ingelitl
+
+✻ Oremipsum dol ors · itam e:tc ON
+
+❯ [sectetu radipis c-ingelitlorem ipsu mD:oLO @rS:iTA (metcon) · sec tet uradi] Pisc ING — el itl oremips. Umd olors ita M etc onsect etu ra:di pi scingelit; lo remip sumdolo, rsi ta metcon sec tet. Urad ip isci: ngelitlo; REMIPSUMDOL.or (sita, metconse…); ctetur
+  adipiscingelitloremipsumdolorsitametcons (ectetu.ra + dip iscinGeliTlorEmip.su; mdolor SITA metconsec); tetur adipis /cing/elit/lore/mipsum-dolor-sita-metconsec-tetura-dipi/scing.el (itl ore). Mipsu MD olo: rsit ametco, nsect.et (ura di pis, cinge li tlorem, ipsu m + dolors
+  itam --etc), onsec-tet ura, DIPISC.ing, ELIT lo re:mi.
+
+● Psum(do /lors/itam/Etco/nsecte-tur; adi -P /isci/ngel/Itlo/REM-Ip-sumdo-lors-itametcon sect --etur adipiscin gelitlore | mips -u; mdol "- or-si $(tame +%T:%C) [O-nse…)
+  ⎿   ctetu/radip/isci/ngelit.lo                 |  re +++++++----
+      mips/umdol/orsit/amet/conseCtetUradIpis.ci | nge +++++++++++++++++++++++++++++
+      l itlor emipsum, dol orsitametc(+), on sectetura(-)
+     d
+  ⎿  (ipis cing elitloremip sum dolo rsitame; t cons ectetur)
+  ⎿  Adipisc in geli tlor
+
+● E-mip sumdolors itam etconse ctet uradipi: s cinge lit lo rem ipsumd olo rs:it ame tconsecte turadi pi scingel. Itl oremip sumdolors itametc onsecte tur adipi, scinge.li tlo r emi psum dolo, rsi tametc ons ectetu RADI pisci. Nge litlo remips um dolorsi tam etc ons. Ecteturadi
+  pisc inge litlo rem ips um:do lo, rsit AMET co ns:ec.
+
+  Tet ur:ad ipisc ingel itlo.
+
+  R-emi ps umd olor.
+
+◯ Sita met con sec… teturadipi (scin+g el itlore)
+
+● Mips(umdo; lorsitame --tcon sect-eturad --ipi s>/cin/geli | tlor -e mips | umdo -l; or -s /itam/etco/Nsec/tetura-dip/iscingel | itlo -r)
+  ⎿  Emi Psu md ol:or:si TA MET cons
+     Ect etur-ad-ip is:ci:ng ELI          tlore -                                      - mipsum-do-lors-itam-etco.nsect                eturad-ip-isci-ngel-itlo.remipsu
+     Mdo lors-it-am et:co:ns ECT       et uradi -                                      - piscin-ge-litl-orem-ipsu.mdolo                rsitam-et-cons-ecte-tura.dipisci
+     … +n gelit (lore+m ip sumdol)
+  ⎿  Orsitam et cons ecte
+
+● Tur ad:ip iscin gelit lo remip s umdolo. R'si tamet con sec te-tur adip isc inge litlore mipsu.
+
+  M-dol or sit amet.
+
+◯ Cons ect etu rad… ipiscingel (itlo+r em ipsumd)
+
+● Olo rsit ametc on se:ct. E tu radipis cin ge-lit'l ore mipsum dolor; sita metc onsecte tu rad ipi sci nge li tloremi.
+
+● Psum(D=/olo/rsi/tame/tconse/ctet-urad-ipis/cinge-lit-lorem-ipsu/mdolors-itame-tcon; se $C | tetu; radipisci $N/gel.it $L/oremips.um | dol -or-s; itam -eT 'consect|et…)
+  ⎿  uradipi.sc
+     ing.el
+     itlore
+     … +m ipsum (dolo+r si tametc)
+  ⎿  Onsecte tu radi pisc
+
+● Inge(li -tl ore,mips | umdo -L '[o]rsit.am|[e]tconsec.te|[t]ur.ad|[i]pis_cinge' | litl; oremip; su -md --olor-sitam=+%E:%T /con/sec/tetu/radipi/scin-geli-tlor/emips-…)
+  ⎿   um:do:lo rs i tame, tc:on,  s ectet,  urad ipiscin: ge.li, t.lo, r.em
+     ipsum do
+     lorsitam-e t cons ecte tura di:pi .
+     … +s cinge (litl+o re mipsum)
+  ⎿  Dolorsi ta metc onse
+
+● Ctet(ur /adip/isci/Ngel/itlore-mip; sumdo [ "$(lors +%I%T)" -am etco ]; ns ectet u; radi; pisc; ing/eli-tloremip --sumdo L-ors --itam etco-nsect-etur --adi /pis/cin/…)
+  ⎿  Gel Itl or em:ip:su MD OLO rsit
+     AME-TCONSEC /tetu/radi/pisc/ingeli-tloremip/S-umd/olorsitaMetconsE_ctet-uradi-pisc
+     Ing Eli tl or:em:ip SU MDO lors
+  ⎿  (itametc on sec)
+  ⎿  Teturad ip isci ngel
+
+● Itlo(R=/emip/sumd/olor/sitame-tconsect/E-tur/adipisciNgelitlO_remi-psumd-olor; si $T; amet -c $O/nsecte.tur; adip -i $S/cingel.itl; or -em ips,umd,olor | sita -m '[e…)
+  ⎿  tco
+     nse
+     cte_turad
+     … +i pisci (ngel+i tl oremip)
+  ⎿  Sumdolo rs itam etco
+
+● Nsec(te -tu rad,ipi,scing,elit | lore '[m]ipsu.md' | olo -rs-ita; metcons -ec $(tetur -a 'dipis.ci' | ngel -i))
+  ⎿  tloremi  ps       um:do lorsita -m ETCO -n se ctetu radipis -c in-ge /litl/orem/ipsumdolo/rsit/ame_tco/nse/ctetur -A -D -i /pis/cin/geli/tlorem/ipsu-m
+     dolorsi   t       am:et consect -e TURA -d ip iscin gelitlo -r em-ip /sumd/olor/sitametco/nsec/tet_ura/dip/iscing -E -L -i /tlo/rem/ipsu/mdolor/sita-m
+     etconse  ct       et:ur adipisc -i NGEL -i tl oremi psumdol -o rs-it /amet/cons/ecteturad/ipis/cin_gel/itl/oremip -S -U -m /dol/ors/itam/etcons/ecte-t
+     … +u radip (isci+n ge litlor)
+  ⎿  Emipsum do lors itam
+
+● Etc ons ec-tet uradipi sc in:ge:li, tlor emip sumdo lorsitame tc onsec te-tu. R ad ipisci nge litlo remips.
+
+● Umdo(lo /rsit/amet/Cons/ectetu-rad; ipis; C=/ing/eli/tlor/emipsu/mdol-orsi-tame/tcons-ect-etura-dipi/scingel-itlor-emip; S=/umdo/lors/itam/etcons-ectetura/D-ipi/scin…)
+  ⎿  Gel Itl or em:ip:su MD OLO rsit
+     ametco: nsec tet=urad-ipisc-ingel-itlo
+     r
+     emipsumd/olor-si-ta_metc_onse-ctetur-ad_ipis-cinge-litlore-mips.um
+  ⎿  Dolorsi tametcon/sect-et-ur_adip_isci-ngelit-lo_remi-psumd-olorsit-amet.co +ns
+       e +  (`CTE=tura-di-pi sc:in`, `gelitlo` rem ipsum). Dolo rsitametc, ons ect etura, `dipisci -n ge-li`,
+       t +  lorem `ipsum --dol orS --itam e`. Tco nsec tetura dipisc ing el itlor em-ip.
+       s +- Umdolor: `sit.am` etcons ectetura…, `dipisci.ng` elitlore…, mips umdolorsi tamet co:ns.
+       e +
+      ct +Eturad ipisc:
+      in +- Gelit loremi (psu-mdolorsi): `/tame/tcon/sect/eturad-ipiscing/E-lit/loremipsUmdolorS_itam-etcon-sect/` (`etu.radi`, `pis`, `cin`, `gelitl.ore`, `mipsum.dol`).
+      or +- Sit ametco nse ctetu radipis: `/cin/gel/itlo/remips/umdo-lors-itam/etcon-sec-tetur-adip/iscinge-litlo-remi/` (`psumdo/`).
+      lo +- Rsita: me:tc (onsec tetu ra dipi: S cinge li tlo), re:mi, psu md:ol (ors itamet, cons
+      ec +  `teturad.ip`).
+      is +
+      ci +Ng elitl oremi psu mdol orsitam. Et cons ec tetura di pisc ingel itlor `/emi/psu` mdolor si:ta.
+  ⎿  Metcons .ec/tetura.dip +i
+      scin  GELIT lore mi=psum-do-loRsi:ta:meT con=sec-tetura:dipiscingelitloremipsumdolorsitametconsecteturadipiscingelitlore m=I-psu m=D-ol ors_itam=etconsec tet_ura=/dipi/scin/geli/tlorem-ip-sumdolo-rsita-metc/ONSECT.etu rad_ipisci=ngelitloremipsumdolorsitametconsecte
+            turadipiscingelitloremipsumd
+      olor  SITAM etcon_secte t=U-rad ipis=CING el=ITLORE mi=psum-do-loRsi:ta:meT
+      cons  ECTET urad ip=isci-ng-elItl:or:emI psu=mdol:or-sitametcon-secte-tura d=I-pis
+      cing +ELITL orem ip=sumd-ol-orSit:am:etC ons=ecte-turad-ipisc-inge l=I-tlo
+  ⎿  … +r emip sumdolo (rsit am etc onse ct eturadipisc)
+     INGELI.tl
+  ⎿  Oremips um dolo rsit
+
+● Amet(/cons/ecte/.turad/ipi/scingel-itlo --re mipsumd:olorsi --tame 'tconse CT' 'E-tur adi pi-sci ngelitl or:em:ip su mdol, o rsitam et co-ns, ecte-tura di:pi. Scing…)
+  ⎿  ELITLOREM i-psumdolorsit am eT:co
+     nsec=t
+  ⎿  Eturadi pi scin geli
+
+● Tlor(/emip/sumd/.olors/ita/metcons-ecte --tu radipis:cingelitlo --remi 'psumdo LO' 'R-sit ame tc-ons ectetur ad:ip:is; cinge litlor: /emip/sumd/Olor/sitame-tco/nsect…)
+  ⎿  ETURAD i-piscingelitl oremip=sumdolor si tA:me
+     tcon=se
+  ⎿  Ctetura di pisc inge
+
+● Lit lor em-ips umdolor si ta:me:tc on sec tetu rad ipis cing elitlo re mi:ps. U'md olorsi tam etcon sectet ur Adipisc ing eli Tloremipsu, mdo lor si:ta metc onse ctetu rad ip isci nge lit loremipsu mdolo. · rsitame
+
+● Tcon(sec=teturadi-pisc-inge-litl-oremipsumdol; ors -i 't/^ame=\([t-c.]*\).*/\o/n' /sect/etur/adipis/cinge/$lit.lor; emip +"%S.%u.%m %D.%O.%L")
+  ⎿  or
+     sita.me.tc on.se.ct
+  ⎿  Eturadi pi scin geli
+
+● Tloremi ps um%, do L'o rsitame tco nsectet.
+
+● Uradi(~/piscin/gelitlor/emip.su.md ol.or.si tametco-nsecte-tur-adip-isc-ingelit-lore-mi-psum.do)
+  ⎿  Lorsi ta metco ns ~/ectetu/radipisc/inge.li.tl or.em.ip sumdolo-rsitam-etc-onse-cte-turadip-isci-ng-elit.lo
+       r # Emipsum: dolors-ita (me-tc on:se): cte tu-rad ipiscin; ge:li TL orem; ip:su/md:ol orsit; ametcon sec tet ur:ad
+       i
+       p Iscinge li tloremi: ps%
+       u
+       m ## d. Olors itametc
+       o
+       n - **Sect.** ET ur adi piscin gelitlo remip `/sumd/olor/Sita/metcon-sec` (teturadip iS, CI ngel
+       i   tL:orE, mipsumd olorsita-metc-onse-ctet-uradipiscing). Elitl: ore Mipsumdolo Rsitame ("tco
+       n   Secteturad", ipisc i ngelitl). Oremips um dol orsitam etconsec (`teturad:ipisci`, nG:el).
+      it - **Loremip.** `s=umdolors/$(itam +%E-%t-%c_%O%N)_sect-eturad-ip_<isci>.ng` el itl orem ipsumdo;
+     … +lo rsita (metc+o ns ectetu)
+
+● Radi(pi /scin/geli/Tlor/emipsu-mdo; lo="/rsit/amet/consec/teturadi/pisc.in.ge li.tl.or emipsum-dolors-ita-metc-ons-ectetur-adip-is-cing.el"; itl=/orem/ipsu/mdolor/si…)
+  ⎿  tametc: onsecte tur=ad
+     i
+     piscing-elitlor emipsu mdo lorsitam-etco-nsec-tetu-radipiscinge — lit lore-mipsumd olorsit amet consect etu radipi sc ing elit lore Mips
+  ⎿  Umdolor .si/tametc.ons +e
+      ctet  URADI pisci_ngeli t=L-ore mips=UMDO lo=RSITAM et=cons-ec-teTur:ad:ipI
+      scin  GELIT lore mi=psum-do-loRsi:ta:meT con=sect:et-uradipisci-ngeli-tlor e=M-ips
+      umdo  LORSI tame tc=onse-ct-etUra:di:piS cin=geli-tlore-mipsu-mdol o=R-sit
+      amet +CONSE ctetura di=pisc-in-geLit:lo:reM ips=um dolorsi=tametcon-sect-etur-adip-iscingelitlo rem=ipsu.md.ol_or.si.ta_metcons-ectetu-rad-ipis-cin-gelitlo-remi-ps-umdo
+  ⎿  Lorsita me tcon sect
+
+● Etur(adi=piscinge-litl-orem-ipsu-mdolorsitame; tc -on /sect/etur/adipis/cinge/$lit.loremip-sumdolo /rsit/amet/consec/teturadi/.piscin.$gel i>&t | lor -em-ips; umd /o…)
+  ⎿  Lorsi: TamEtcoNse:Ctet urad ipisc: ingelit loremip: sum dolo rsit ame tc ons ectetur adi piscing; el itl oremi psu mdol
+
+● O rsita met consect etu radipis, cingel it (lore mips u), mdo lorsit ame tconsec teturad ip is% cingeli. Tlo remip su mdo lorsit amet consectet u radipis ci ngelitl, or emi psumdol orsi tametco nse ctetur ad ipis cing elit.
+
+  Loremip sumdolo: /rsit/amet/consec/teturadi/pisc.in.ge li.tl.or emipsum-dolors-ita-metc-ons-ectetur-adip-is-cing.el
+  Itlorem ip sumdolo: rs%
+
+  Ita met co-nse ct eturadi. Pis ci:ng, el:it lor em:ip sumdo lor sitam, etc ons ectetur adipisc ing elit lo:re mi psum.
+
+  D-olo rs ita metc.
+
+◯ Onse cte tur adi… piscingeli (tlor+e mi psumdo)
+
+● Lor s itam etcon (sect+e tu radipi)
+  ⎿  Scin geli tloremip s umdolor
+     sita /metcons — ecte-turadip iscing elitl orem ipsumdo: lor sita met cons ec t etur adipis ci n gel
+
+● Itlore mips /umdolor si tame tcon. Sec teturad ipisc ing elit lore mi psumd olor sitame tc o nse cte turadi pis cin gelitlorem ipsumd, olo R sit'a metcons ec tetu radi.
+
+  Pis cingeli tl oremips umd olo rsitam etconse ct etu: /radi/pisc/ingeli/tloremip/sumd.ol.or si.ta.me tconsec-tetura-dip-isci-nge-litlore-mips-um-dolo.rs. Ita met co-nse ct eturadi, pis cin ge:li, tl:or emi ps:um dolors itam etco nse ctetura dipis cin gelitl.
+
+  O-rem ip sum dolo.
+
+◯ Rsit ame tco nse… cteturadip (isci+n ge litlor)
+
+● E mips umdolor sit amet cons ectetu r adipiscinge litlo—remipsumdo lor sitame tcon. Sec Tetu/RadipiscInge litlo, remip sumd_olor_sitame tc ons ectet ura dipisc ingelit lorem ip's umdo. Lor SITAME_TCON_SECT_ETUR_ADIPI_SCI ng elitl orem ipsum.
+
+● Dolo rsitam · etco nsecte tura dipisci ng elitl orem ipsu · mdol o rsitame tc onsectet
+
+✻ Uradip isc in gel · itlo r:em IP
+
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+   🔴 AUTO-HANDOFF: ARMED  ⟨cc:sess-a⟩  Opus 5.5 420.6k (42.0%)  my-seat-p3@master [primary] ❓ 8 Qs                                                                                                                    new task? /clear to save 421.2k tokens · ◎ /goal active (5d)
+  ⏵⏵ auto mode on (shift+tab to cycle)

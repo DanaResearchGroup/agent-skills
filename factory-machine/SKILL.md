@@ -27,7 +27,8 @@ FM=~/.claude/skills/factory-machine/bin/factory-machine
 | `get KEY`                          | the value; a key outside the contract, or one not set here, is exit 2 |
 | `show`                             | every value, `KEY=value`, one per line                                |
 | `may-open-browser`                 | 0 only when `MACHINE=HL` and `HAS_DISPLAY=1`                          |
-| `artifact-dir PLANE [KIND]`        | where a file for the owner goes (below)                               |
+| `artifact-dir PLANE [KIND]`        | where an HTML page for the owner goes (below)                         |
+| `artifact-dir PLANE comm SEAT`     | where a Markdown file for the owner goes (below)                      |
 | `hl-path PATH`                     | peer only: a path under `EXCHANGE_ROOT`, as HL sees the same file     |
 | `exchange-dir PEER`                | HL only: `$EXCHANGE_ROOT/PEER`; `PEER` must be in `PEERS`             |
 | `has vault\|slack\|herdr\|display` | 0 when the flag is 1                                                  |
@@ -38,6 +39,31 @@ FM=~/.claude/skills/factory-machine/bin/factory-machine
 `${SHOW_ME_DIR:-~/Dropbox/remote-work/show-me}`, whatever the kind. On a peer it prints
 `$EXCHANGE_ROOT/to-hl/artifacts/PLANE/KIND` (`KIND` defaults to `show-me`), and refuses a plane
 whose zone is `hl-only`, because that plane's files never leave HL.
+
+### Markdown for the owner: the comm folder
+
+Every Markdown file a seat writes for the owner (a guide, a decision sheet, a brief, a report) goes
+to the comm folder; an HTML page stays in show-me. Ask for it with the kind `comm` and a `SEAT`:
+
+```bash
+dir=$("$FM" artifact-dir alpha comm alpha-pm) || exit
+```
+
+- **`SEAT`** is the writing seat's tab label or role name: a Persona's name (`Ada`) or a
+  plane manager's plane name (`alpha-pm`). It is one path segment, by the same rule as a plane
+  slug. A Persona names a plane it owns as `PLANE`.
+- **On HL** the answer is `${COMM_DIR:-~/Dropbox/remote-work/comm}/SEAT`. `COMM_DIR`, when set,
+  must be an absolute path. **On a peer** it is `$EXCHANGE_ROOT/to-hl/artifacts/PLANE/comm/SEAT`,
+  and an `hl-only` plane is refused, as above.
+- **The seat creates the folder** on first use (`mkdir -p "$dir"`). The helper only prints it.
+- **The seat names the file**, by `Vault/CLAUDE.md` § A5:
+  `YYYY.MM.DD <a|b|c> <Title Case Name>.md`. The letter counts documents per date and restarts
+  at `a` each date.
+- **The message names the full path** of the file in the comm folder, never a path inside a
+  repository.
+- **A peer's file reaches HL** by the pull, then by hand: `exchange-collect-comm ~/exchange/<peer>`
+  copies each file the hub check lets in to the HL comm folder (exchange SKILL § Collect a peer's
+  comm files).
 
 ## The files
 

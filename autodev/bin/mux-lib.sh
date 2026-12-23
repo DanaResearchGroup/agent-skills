@@ -1154,22 +1154,39 @@ _mux_view_held(){ # $1 = the view both reads agreed on
 
 # One read of the composer: 0 when it is empty (or holds exactly $1), with the
 # composer region left in MUX_COMPOSER_REGION and the view in MUX_COMPOSER_VIEW;
-# MUX_COMPOSER_WHY says why not.
+# MUX_COMPOSER_WHY says why not. On a `text` refusal MUX_COMPOSER_CLASS holds
+# limit-banner.py's "class=<kind> len=<n>": what it read as text, for the log,
+# never the text itself (I-1046), and MUX_COMPOSER_SAW the same in words, for
+# a person reading the log or a notice. Both empty after any other outcome.
 _mux_composer_read(){ # [$1 = expected text]
-  local screen exact=()
+  local screen out line exact=()
+  local re='^composer-clear: refused (class=[a-z-]+ len=[0-9]+)(: ([a-z0-9 ,:;()-]+))?$'
   # herdr's read carries no row padding: a space past the one after ❯ was typed.
   [ "$MUX" = herdr ] && exact=(--exact-spaces)
   MUX_COMPOSER_REGION=""
+  MUX_COMPOSER_CLASS="" MUX_COMPOSER_SAW=""
   MUX_COMPOSER_WHY=unreadable
   mux_read_screen 200 screen || return 1
   [ -n "$(printf '%s' "$screen" | tr -d '[:space:]')" ] || return 1
   MUX_COMPOSER_WHY=scrolled
   _mux_composer_view || return 1
   MUX_COMPOSER_WHY=text
-  MUX_COMPOSER_REGION=$(printf '%s\n' "$screen" |
-    python3 "$MUX_BANNER_PY" --composer-clear --region --harness "$(_mux_harness)" \
-      ${1:+--expect "$1"} "${exact[@]}" 2>/dev/null) || return 1
-  MUX_COMPOSER_WHY=""
+  # The region goes to stdout only when clear, the class line to stderr only
+  # on a refusal, so one capture holds either. Of a refusal's output only a
+  # line of exactly that shape is kept: a traceback never reaches the log.
+  if out=$(printf '%s\n' "$screen" |
+      python3 "$MUX_BANNER_PY" --composer-clear --region --harness "$(_mux_harness)" \
+        ${1:+--expect "$1"} "${exact[@]}" 2>&1); then
+    MUX_COMPOSER_REGION=$out
+    MUX_COMPOSER_WHY=""
+    return 0
+  fi
+  while IFS= read -r line; do
+    [[ $line =~ $re ]] || continue
+    MUX_COMPOSER_CLASS=${BASH_REMATCH[1]} MUX_COMPOSER_SAW=${BASH_REMATCH[3]}
+    break
+  done <<< "$out"
+  return 1
 }
 
 # The whole composer guard. Run last, just before the keystroke: two reads with
@@ -1215,7 +1232,8 @@ _mux_refuse_composer_changed(){ # $1 = our staged text, $2 = what is sent
 
 _mux_composer_refused(){ # $1 = what is sent
   MUX_REFUSAL_REASON=composer-busy
-  printf 'mux: refused: pane %s composer is not clear and quiet (%s)\n' "$PANE" "$MUX_COMPOSER_WHY" >&2
+  printf 'mux: refused: pane %s composer is not clear and quiet (%s)%s%s\n' "$PANE" "$MUX_COMPOSER_WHY" \
+    "${MUX_COMPOSER_CLASS:+ $MUX_COMPOSER_CLASS}" "${MUX_COMPOSER_SAW:+: $MUX_COMPOSER_SAW}" >&2
   _mux_defer_note "${1:-}"
   return 1
 }
@@ -1324,10 +1342,13 @@ _mux_defer_write(){ # $1 file, $2 first, $3 last, $4 notified, $5 what
   return 1
 }
 
+# ": <words>" of the last refusal (MUX_COMPOSER_SAW), for a notice; else nothing.
+_mux_saw_words(){ printf '%s' "${MUX_COMPOSER_SAW:+: $MUX_COMPOSER_SAW}"; }
+
 _mux_defer_notice(){ # $1 what, $2 minutes waited, $3 first refusal epoch
   local text
   text="autodev: $(_mux_sender) has waited $2 min to type [$1] into this seat; every try was refused:"
-  text="$text ${MUX_REFUSAL_REASON:-composer-busy} (${MUX_COMPOSER_WHY:-unknown}). It types only"
+  text="$text ${MUX_REFUSAL_REASON:-composer-busy} (${MUX_COMPOSER_WHY:-unknown})$(_mux_saw_words). It types only"
   text="$text when the input line is empty and no key arrived for ${MUX_QUIET_S} s."
   mux_lane_notice "$3" "$text"
 }
@@ -1408,7 +1429,7 @@ _mux_defer_owner_notice(){ # $1 what, $2 minutes waited, $3 first refusal epoch
   fi
   text="autodev: $(_mux_sender) has waited $2 min to type [$1] into the seat in pane $PANE"
   text="$text (tab \"${label:-unknown}\"); every try was refused:"
-  text="$text ${MUX_REFUSAL_REASON:-composer-busy} (${MUX_COMPOSER_WHY:-unknown}). It types only"
+  text="$text ${MUX_REFUSAL_REASON:-composer-busy} (${MUX_COMPOSER_WHY:-unknown})$(_mux_saw_words). It types only"
   text="$text when the input line is empty and no key arrived for ${MUX_QUIET_S} s; the seat's"
   text="$text own lane has the same notice."
   mux_lane_notice "$3" "$text" "$to"
@@ -1459,6 +1480,38 @@ _mux_refused_reset(){
   _mux_still_reset || true
 }
 
+# A caller with a hard deadline sets MUX_SEND_DEADLINE (epoch seconds): the
+# watcher's post-compaction redraw retry (I-1090), whose keys must not land
+# past its span. The quiet wait and the screen reads before the keys run long,
+# and the caller cannot see them, so the bound is checked here, after them and
+# just before the keys: refuse, typing nothing, unless the keys land before the
+# deadline. `date +%s` drops the fraction, so a whole second equal to the
+# deadline already refuses. tmux types Enter one stage settle after the
+# literal and a screen read, and refusing after the literal would leave it
+# staged, so that settle plus a second for the read is counted before it.
+# Those reads are not bounded, so `late` (I-1090 r3) checks again just before
+# Enter, on the real clock with no padding: the settle and reads are spent.
+# Past it, Enter is not sent and the literal stays staged (MUX_LINE_STAGED=1,
+# so the watcher saves the staged state and locks session sends). No C-u goes
+# either: it is a key past the deadline, and could erase what a person typed.
+# Unset, or not a whole number, means no deadline: every other sender is
+# unchanged. Not a composer refusal: it neither counts toward the long-wait
+# notice nor restarts the still-offset clock.
+_mux_refuse_past_deadline(){ # [$1 = late: after the tmux literal, before Enter]
+  local d=${MUX_SEND_DEADLINE:-} now
+  case "$d" in ''|*[!0-9]*) return 0 ;; esac
+  now=$(date +%s)
+  [ "${1:-}" != late ] && [ "$MUX" = tmux ] && now=$(( now + ${MUX_STAGE_SETTLE_S%%.*} + 1 ))
+  [ "$now" -lt "$d" ] && return 0
+  MUX_REFUSAL_REASON=deadline MUX_COMPOSER_WHY=deadline
+  if [ "${1:-}" = late ]; then
+    printf 'mux: refused: pane %s deadline passed before Enter; text left staged\n' "$PANE" >&2
+  else
+    printf 'mux: refused: pane %s deadline passed during the send guard; not sending\n' "$PANE" >&2
+  fi
+  return 1
+}
+
 # Send one literal line followed by Enter (the /handoff, /compact, continue text).
 # tmux needs two commands for that operation, so re-check after staging the
 # literal text and immediately before Enter: a dialog can open, or the person
@@ -1472,16 +1525,18 @@ mux_send_line(){ # $1 = text
   # left text in the input line.
   MUX_LINE_STAGED=0
   MUX_REFUSAL_REASON=""
-  MUX_COMPOSER_WHY=""
+  MUX_COMPOSER_WHY="" MUX_COMPOSER_CLASS="" MUX_COMPOSER_SAW=""
   MUX_STAGED_PANE=""
   _mux_refuse_staged_attempt && { _mux_refused_reset; return "$MUX_REFUSED"; }
   _mux_refuse_if_awaiting || { _mux_refused_reset; return "$MUX_REFUSED"; }
   _mux_refuse_composer_busy "$1" || { _mux_refused_reset; return "$MUX_REFUSED"; }
+  _mux_refuse_past_deadline || return "$MUX_REFUSED"
   case "$MUX" in
     tmux)  MUX_LINE_STAGED=1
            tmux send-keys -t "$PANE" -l "$1" || return 1
            _mux_refuse_if_awaiting || { _mux_refused_reset; return "$MUX_REFUSED"; }
            _mux_refuse_composer_changed "$1" "$1" || { _mux_refused_reset; return "$MUX_REFUSED"; }
+           _mux_refuse_past_deadline late || return "$MUX_REFUSED"
            tmux send-keys -t "$PANE" Enter || return 1 ;;
     herdr) "$MUX_HERDR" pane run "$PANE" "$1" >/dev/null 2>&1 || return 1 ;;
     *) return 1 ;;
@@ -1495,7 +1550,7 @@ mux_send_line(){ # $1 = text
 # so the Enter that follows it expects that text, and only it, in the composer.
 mux_stage_text(){ # $1 = text
   MUX_REFUSAL_REASON=""
-  MUX_COMPOSER_WHY=""
+  MUX_COMPOSER_WHY="" MUX_COMPOSER_CLASS="" MUX_COMPOSER_SAW=""
   MUX_STAGED_PANE=""
   _mux_refuse_staged_attempt && { _mux_refused_reset; return "$MUX_REFUSED"; }
   _mux_refuse_if_awaiting || { _mux_refused_reset; return "$MUX_REFUSED"; }
@@ -1516,7 +1571,7 @@ mux_stage_text(){ # $1 = text
 mux_send_key(){ # [--own-prompt] $1 = key
   local expect="" now
   MUX_REFUSAL_REASON=""
-  MUX_COMPOSER_WHY=""
+  MUX_COMPOSER_WHY="" MUX_COMPOSER_CLASS="" MUX_COMPOSER_SAW=""
   _mux_refuse_staged_attempt && { _mux_refused_reset; return "$MUX_REFUSED"; }
   case "${1:-}" in
     --own-prompt)

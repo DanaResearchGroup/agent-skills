@@ -96,8 +96,54 @@ consumed request's age. A compact-only cycle needs no idle window: it sends `/co
 first `idle` or `done` reading (polling a busy pane up to `AUTODEV_PRECHECK`), guarded only by
 the awaiting-human check and the composer guard at the keystroke. A full cycle still confirms
 idle twice. After the compaction lands, the reload line goes at once: no idle wait and no
-`/rename` stands between them. `<sid>.last-abort` holds the latest reason a cycle stopped short
-of its compaction.
+`/rename` stands between them. If the guard refuses it as a redraw (`why=changed`) within 120 s of
+the compaction, the cycle retries once the pane settles (idle, two equal reads), up to 6 tries,
+with no retry's keys later than 60 s after the refusal (the guard's 30 s quiet wait counts, and
+the guard checks that deadline again just before the keys), before it leaves the reload to the
+sweep; typed text still refuses (I-1090). A turn completed after `<sid>.compact-handoff` was
+written retires a refused reload only when that record shows the SessionStart hook gave the turn
+the same handoff. `<sid>.last-abort` holds the latest
+reason a cycle stopped short of its compaction.
+
+**Reload markers.** `<sid>.reload-pending` holds one line, the reload line: the compaction ended
+and the line is not typed yet. The sweep wakes the watcher for it at once, past the cooldown and
+the abort limit. `<sid>.reload-owed` (I-1201) says the reload is owed once a compaction ends: the
+watcher sent `/compact`, but its wait (`AUTODEV_WAIT_COMPACT`, 900 s) ended first. It is a regular
+file beside the other markers, written through a temp file and a rename, and its format is a
+contract with another tool:
+
+```
+<epoch seconds when /compact was sent, the clock of <sid>.compacted>
+<the reload line, exactly as reload-pending holds it>
+```
+
+It is valid for 3600 s from the smallest of line 1 (when it is a whole number of at most 12
+digits), the file's mtime and its ctime. When that time lies in the future, the marker is not valid
+and counts as expired. So no stamp in the future keeps it alive, and a marker past its limit does
+not come back. The watcher judges it only under the cycle lock (`reload_owed_status` in
+`request-lib.sh`); the sweep only reads it.
+
+- `<sid>.compacted` holds a time after line 1 (after the smallest time, when line 1 is not a number
+  or is later than the ctime), inside the window: the watcher writes
+  `reload-pending` (with the owed marker's mtime), then removes `reload-owed`, so there is never a
+  moment with neither, and serves the reload with every check the pending path has. If both are
+  present, a watcher died between the two steps: the owed marker is dropped and the pending one
+  served once.
+- No compaction yet: the seat gets no `/handoff` and no `/compact`, from the watcher or the sweep.
+- Past its limit with no compaction, or not valid: it is removed, logged and counted as an abort.
+  That run sends nothing more; the requests go through the sweep's gates next time, the abort limit
+  among them.
+- Retired like `reload-pending`: by a newer handoff request or handoff, or a pane that another
+  session now owns. The dead-session reaper archives it with the other markers.
+
+The wait's timeout is not counted as an abort: the seat is slow, not wedged, and a count that
+reached `MAX_ABORTS` would stop the sweep driving the seat that owes the reload. The expiry is
+counted instead, once, since that compaction never ended. Only a marker that still owes the reload
+(no compaction yet, or a compaction that ended inside the window) takes the seat past the cooldown
+and the abort limit; an expired or superseded one takes it past neither. So a seat whose
+compactions never end gets `MAX_ABORTS` of them and is then flagged stuck. A watcher that the
+marker took past the cooldown and that has no reload to send (another watcher served the marker
+first, or it was superseded) checks the cooldown again under the lock.
 
 **Overshoot and compact-wait alarms.** A seat more than 100,000 tokens past its handoff line
 (300,000 on a 1M-context seat), on a reading under an hour old with the watcher armed, gets one
@@ -214,8 +260,9 @@ withheld record shows its counts only.
 - `threshold-lib.sh`: the handoff line for the watcher, the sweep and the Stop hook —
   `AUTODEV_PCT_LINE=35`, and `AUTODEV_PERSONA_TOKENS=200000` for a Persona seat (working folder
   under `~/Persona/<name>/`; `compact_at_tokens` in its `PI/model.toml` overrides).
-- `auto-handoff-watch.sh`: `COOLDOWN=900`, `WAIT_IDLE/WAIT_COMPACT`, `SETTLE`,
-  `COMPACT_IDLE_WAIT=60` (idle wait before `/compact`), `COMPACT_POLL=0.2` (compaction stamp poll).
+- `auto-handoff-watch.sh`: `COOLDOWN=900`, `WAIT_IDLE=420`, `WAIT_COMPACT=900` (a legacy cycle
+  lock goes stale at their sum, 1320 s), `SETTLE`, `COMPACT_IDLE_WAIT=60` (idle wait before
+  `/compact`), `COMPACT_POLL=0.2` (compaction stamp poll).
 - `auto-handoff-sweep.sh`: `OVERSHOOT_TOKENS=100000`, `OVERSHOOT_TOKENS_1M=300000`,
   `OVERSHOOT_FRESH=3600` (the overshoot alarm), `COMPACT_WAIT_ALERT=1800` (the compact-wait
   alarm).
@@ -475,6 +522,14 @@ thinks at all (~$0.169/call measured here) against ~$0.0005 for a bare Haiku cal
 
 `--dry-prompt` renders the exact prompt without a key or a token, so it can be reviewed and diffed.
 
+The key comes from `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` in the environment when either is
+set. Otherwise the composer reads the `ANTHROPIC_API_KEY` line of a key file: `$PM_NUDGE_KEY_FILE`,
+else `~/.config/anthropic/env`. Launchers strip secret-named variables, so the composer must not
+depend on inheriting one. The file holds `export ANTHROPIC_API_KEY=...` or
+`ANTHROPIC_API_KEY=...` (quotes allowed, last line wins); it is parsed, never sourced. A file that
+is not a regular file, not owned by the user, or open to group or others is refused. No key and
+no file exits 1 and names the places it looked. No message carries the key or a line of the file.
+
 Facts fed to it: the campaign label, the PM's working directory and how long it has been quiet, the
 labels of workers still present, the labels of workers whose panes have closed *since the quiet
 window opened* (tracked in `pm-nudge/<ws>.seen`, so "all five finished" stays sayable after the
@@ -528,7 +583,7 @@ never `python3`. Two traps the installer works around, both live on this machine
 Env tunables: `PM_NUDGE_DEBOUNCE=300`, `PM_NUDGE_COOLDOWN=7200`, `PM_NUDGE_MAX_CHARS=240`,
 `PM_NUDGE_COMPOSE_TIMEOUT=30`, `PM_NUDGE_PM_RE`, `PM_NUDGE_WORKER_RE`,
 `PM_NUDGE_HERDR`, `PM_NUDGE_VENV`, `PM_NUDGE_PY`, `PM_NUDGE_PY_ARGS`, `PM_NUDGE_COMPOSER`,
-`PM_NUDGE_DIGEST`, `PM_NUDGE_DIGEST_MAX_AGE`. Log: `$AUTODEV_HOME/logs/pm-nudge.log`.
+`PM_NUDGE_DIGEST`, `PM_NUDGE_DIGEST_MAX_AGE`, `PM_NUDGE_KEY_FILE`. Log: `$AUTODEV_HOME/logs/pm-nudge.log`.
 
 ### What the rule actually selects here
 
@@ -626,7 +681,14 @@ its panes sit in `.../scm-pm2`, and the ticket label on `wH:p28` is what makes `
   A status row's location takes any folder name `cc_location` renders on one row (`my [repo]`,
   `trial  1`; I-1023 r7). One more limit is named: `cc_location` prints names through `printf %b`,
   so a folder name holding `\n`, `\r`, `\b` or `\c` does not render on one row, and that status row
-  is refused. The guard then holds the send; it never types.
+  is refused. The guard then holds the send; it never types. The status line's model place takes
+  the display name (`Opus 5.5`) or, for a model the harness has no name for, its raw id
+  (`claude-opus-5-6[1m]`: `claude-`, then lower-case letters, digits, `-` and `.`, and an optional
+  bracketed suffix); the rest of the row keeps its whole shape. A refusal says what it saw, in
+  words with its length, on the refusal line, the watcher's `DEFER` line and both notices: no
+  composer found; a row under the composer that is not a known status row (the composer itself
+  may be empty: an unknown status row is the likely cause); text in the composer; blank text in
+  the composer. It never carries the text.
   Nothing pages: a send that one tool has deferred this way for 10 min leaves the seat one line in
   its lane inbox through `session-send`, naming the
   tool, the command and the reason, and sends the same line to the seat's owner: the plane's

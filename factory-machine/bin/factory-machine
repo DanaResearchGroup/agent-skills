@@ -24,6 +24,8 @@ PROG = "factory-machine"
 MACHINES = ("HL", "LMF", "OL")
 HUB = "HL"
 ZONES = ("any", "hl-only")
+# The artifact kind for a Markdown file written for the owner; it takes a SEAT.
+COMM = "comm"
 CAPS = {"vault": "HAS_VAULT", "slack": "HAS_SLACK", "herdr": "HAS_HERDR",
         "display": "HAS_DISPLAY"}
 # Contract order; `show` prints in this order.
@@ -33,7 +35,7 @@ OPTIONAL_FLAGS = ("HAS_VAULT", "HAS_SLACK", "HAS_HERDR")
 PATH_KEYS = ("EXCHANGE_ROOT", "HL_EXCHANGE_ROOT")
 
 KEY_RE = re.compile(r"[A-Z_][A-Z0-9_]*")
-# One plane slug or artifact kind: a single safe path segment.
+# One plane slug, artifact kind or seat name: a single safe path segment.
 SEGMENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 # Unquoted shell words we accept: no whitespace, quotes, $, `, ;, |, &, #, \.
 UNQUOTED_RE = re.compile(r"[A-Za-z0-9_./:@%+,=~-]*")
@@ -244,21 +246,43 @@ def cmd_may_open_browser(args: list[str]) -> int:
     return 0 if env["MACHINE"] == HUB and env["HAS_DISPLAY"] == "1" else 1
 
 
+def comm_root() -> str:
+    """The owner's Markdown folder on HL; COMM_DIR overrides it for tests."""
+    value = os.environ.get("COMM_DIR", "")
+    if not value:
+        return os.path.join(home(), "Dropbox", "remote-work", "comm")
+    if not os.path.isabs(value):
+        raise Refused(f"COMM_DIR={value!r} is not an absolute path")
+    return value
+
+
 def cmd_artifact_dir(args: list[str]) -> int:
-    if len(args) not in (1, 2):
-        raise Refused("usage: factory-machine artifact-dir PLANE [KIND]")
+    usage = "usage: factory-machine artifact-dir PLANE [KIND] | artifact-dir PLANE comm SEAT"
+    if len(args) not in (1, 2, 3):
+        raise Refused(usage)
     plane = segment("plane", args[0])
-    kind = segment("kind", args[1]) if len(args) == 2 else "show-me"
+    kind = segment("kind", args[1]) if len(args) >= 2 else "show-me"
+    seat = None
+    if kind == COMM:
+        if len(args) != 3:
+            raise Refused(f"kind {COMM} needs a SEAT; {usage}")
+        seat = segment("seat", args[2])
+    elif len(args) == 3:
+        raise Refused(f"only kind {COMM} takes a SEAT; {usage}")
     _path, env = machine_env()
     row = plane_row(plane)
     if env["MACHINE"] == HUB:
+        if seat is not None:
+            print(os.path.join(comm_root(), seat))
+            return 0
         show_me = os.environ.get("SHOW_ME_DIR", "")
         print(show_me if show_me else os.path.join(home(), "Dropbox", "remote-work", "show-me"))
         return 0
     if row[3] == "hl-only":
         raise Refused(f"{planes_path()}: plane {plane} is hl-only; its files never leave HL "
                       f"(this is {env['MACHINE']})")
-    print(os.path.join(env["EXCHANGE_ROOT"], "to-hl", "artifacts", plane, kind))
+    parts = [kind] if seat is None else [kind, seat]
+    print(os.path.join(env["EXCHANGE_ROOT"], "to-hl", "artifacts", plane, *parts))
     return 0
 
 

@@ -12,13 +12,16 @@ ${tree}
 ```
 
 `<plane>` is a plane slug. `<item>` is one file, or one data folder under `data/`.
+`<seat>` is the writing seat's name, one path segment (`factory-machine artifact-dir PLANE
+comm SEAT` prints the folder).
 `.last-transfer` is the time of the last inbound transfer. A tool writes it. Do not touch it.
 
 ## Rules
 
 1. **Depth is fixed.** Direction, kind, plane, then the item. Create nothing above the item. Put
-   no folder in `instructions/<plane>/` or `gates/<plane>/`, and none in `artifacts/<plane>/`
-   except `show-me/`. Use only plain files and folders, no links.
+   no folder in `instructions/<plane>/` or `gates/<plane>/`. In `artifacts/<plane>/` put only
+   `show-me/` and `comm/<seat>/`. `comm/<seat>/` holds only `.md` files with a dated name
+   (rule 4). Use only plain files and folders, no links.
 2. **One writer per direction.** HL writes `to-${peer}/`. ${PEER} writes `to-hl/`. Never write
    in the folder of the other direction. A file there that is newer than the last transfer is a
    defect.

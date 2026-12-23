@@ -62,6 +62,11 @@ Other modes:
                      padding) also refuses a space beyond the one after "❯".
                      Under Codex's prompt row, a blank row beyond its one gap
                      row above the footer is a typed newline (I-1023 r6).
+                     A refusal writes one stderr line, "composer-clear: refused
+                     class=<no-box|status-row|box-text|box-space> len=<n>:
+                     <words>": the kind of row read as text, its length, and
+                     the same in words (CLASS_WORDS), never the text (I-1046).
+                     The send guard logs it.
   --describe         print "key=<Escape|Ctrl-C> screen=<one line>": what the
                      bottom of the screen shows and the key that would clear it
   --evidence         after the one line above, a second line for the log-only
@@ -78,6 +83,7 @@ import re
 import shlex
 import sys
 import time
+import unicodedata
 
 MAX_STATUS = 6        # non-empty status rows allowed under the composer box
 MAX_COMPOSER = 12     # prompt rows allowed inside the composer box
@@ -136,10 +142,42 @@ _BRANCH = r"(?:" + _REF_CHAR + r"+|\?)"
 # (`\n`, `\r`, `\b`, `\c`) does not render on one row, so its status row is
 # refused (the guard holds the send; it never types).
 _NAME = r".+"
+# Claude Code's own /goal marker, drawn at the right end of the status row
+# (I-495).
+_GOAL = r"◎ /goal (?:active|paused)(?: \(\d+[smhdw]\))?"
+# Claude Code's credits notice (the words in _CREDITS), drawn at the right end
+# of the status row once the account runs on credits; the exact words only
+# (I-1061). It is read, never sent. Like the "new task?" notice (I-1046), a
+# running /goal marker follows it, joined by " · ".
+_CREDITS = r"Now using usage credits(?: · " + _GOAL + r")?"
+# Claude Code's context notices, drawn at the right end of the status row the
+# same way (I-1198), each in its exact words. From 2.1.332's bundle: `mee`
+# writes the token warning, a notification that a /goal marker follows with
+# " · "; its hint is `v8e("warning")`, a /model command for a 1M-context model,
+# or "/compact to free up space" after "Context low". `sut` writes the uncached
+# notice, at 50k tokens or more. A percent is a whole number from 0 to 100.
+_PCT = r"(?:100|[1-9]?\d)%"
+_MODEL_1M = r"/model (?:opus|sonnet)\[1m\]"
+_MODEL_HINT = r"(?: · " + _MODEL_1M + r")?"
+_CONTEXT_WARNING = r"(?:" + r"|".join((
+    _PCT + r" context used",
+    r"(?:100|[1-9]\d?)% until auto-compact",
+    r"auto-compact next",
+)) + r")" + _MODEL_HINT
+_CONTEXT_LOW = (r"Context low \(" + _PCT + r" remaining\)"
+                r"(?: · (?:" + _MODEL_1M + r"|/compact to free up space))?")
+_GOAL_JOINT = r"(?: · " + _GOAL + r")?"
+_UNCACHED = r"~(?:[5-9]\d|[1-9]\d{2,3})k uncached · /clear to start fresh"
+_CONTEXT_NOTICE = (r"(?:(?:" + _CONTEXT_WARNING + r"|" + _CONTEXT_LOW + r")" + _GOAL_JOINT
+                   + r"|" + _UNCACHED + r")")
 # cc-statusline.sh: badge, session tag, AUTODEV, model and tokens, (pct%),
 # cache⌛hh:mm:ss, cc_location's "repo@branch[*] [wt:name]|[primary]|[!primary]",
 # spar:N%, the PM questions badge. A model name is capitalised words with an
-# optional version ("Opus 4.8", "Claude").
+# optional version ("Opus 4.8", "Claude"), or the raw model id the harness
+# shows for a model it has no display name for: "claude-", a lower-case letter,
+# then lower-case letters, digits, "-" and ".", at most 64 characters in all,
+# with an optional bracketed suffix ("[1m]") (I-1198).
+_MODEL_ID = r"claude-[a-z][a-z0-9.-]{0,56}(?:\[[0-9]+[a-z]+\])?"
 _STATUS_LINE = (
     r"[^\w\s❯]{1,3}\s+"
     r"(?:AUTO-HANDOFF: (?:ARMED|DRY-RUN|OFF|NO PANE|UNREACHABLE)"
@@ -147,12 +185,15 @@ _STATUS_LINE = (
     r"|AUTO-RESUME @ (?:reset|(?:[A-Z][a-z]{2}\d{1,2} )?\d{1,2}(?::\d{2})?[ap]m))"
     r"(?:\s+⟨cc:[A-Za-z0-9._-]+⟩)?"
     r"(?:\s+AUTODEV)?"
-    r"\s+[A-Z][A-Za-z]*(?: [A-Z][A-Za-z]*)?(?: \d+(?:\.\d+)*)? " + _TOK +
+    r"\s+(?:[A-Z][A-Za-z]*(?: [A-Z][A-Za-z]*)?(?: \d+(?:\.\d+)*)?|" + _MODEL_ID + r") " + _TOK +
     r"(?: \(\d+(?:\.\d+)?%\))?"
     r"(?:\s+cache⌛\d{2}:\d{2}:\d{2})?"
     r"(?:\s+" + _NAME + r"@" + _BRANCH + r"\*? \[(?:wt:" + _NAME + r"|primary|!primary)\])?"
     r"(?:\s+spar:\d+(?:\.\d+)?%)?"
-    r"(?:\s+❓ \d+ Qs(?: — WAITING ON YOU)?)?")
+    r"(?:\s+❓ \d+ Qs(?: — WAITING ON YOU)?)?"
+    # the /goal marker, the credits notice or a context notice, right-aligned
+    # on the same row (I-495, I-1061, I-1198)
+    r"(?:\s+(?:" + _GOAL + r"|" + _CREDITS + r"|" + _CONTEXT_NOTICE + r"))?")
 # cc-context-bar.sh: the bar (colour cells read as spaces; NO_COLOR letters,
 # "." free, "#"/"╱" buffer), then up to four "■ name size" legend items (with an
 # ellipsis after them), "used/window" and the no-snapshot hint. It draws a
@@ -163,16 +204,92 @@ _CONTEXT_BAR = (
     r"(?:(?:[MmSTPIAO.#]+|╱+)\s+)?"
     r"(?:" + _BAR_ITEM + r"(?: · " + _BAR_ITEM + r"){0,3}(?: …)?\s+)?"
     + _TOK + "/" + _TOK + r"(?: · run /context for categories)?")
+# The mode row while work runs in the background (I-495, I-1198): the mode, the
+# work's label, then the hint. Taken from Claude Code 2.1.332's bundle, where
+# `ron` and `Kkt` write the label, `$ee` adds "needs your input" or, for one
+# ultraplan, "↓ to view", and the footer `zpt` puts the row together; check
+# them again at each harness update. A count and its noun agree in number.
+_PLURAL = r"(?:[2-9]|[1-9]\d+)"
+
+
+def _count(noun):
+    """'1 <noun>' or '<N> <noun>s' for N of 2 or more."""
+    return r"(?:1 " + noun + r"|" + _PLURAL + r" " + noun + r"s)"
+
+
+_NEEDS_INPUT = r"(?: · needs your input)?"
+_BG_LABEL = r"(?:" + r"|".join((
+    _count("shell") + r"(?:, " + _count("monitor") + r")?",
+    _count("monitor"),
+    _count("background agent"),
+    _count("background task"),
+    _count("scheduled task"),
+    _count("team"),
+    _count("background dynamic workflow"),
+    _count("Artifact comment monitor"),
+    _count("MCP task"),
+    r"◇ " + _count("cloud session"),
+    r"◇ " + _count("cloud dynamic workflow"),
+    r"dreaming",
+    r"auto-mode scan",
+    r"saving memories",
+)) + r")" + _NEEDS_INPUT
+_ULTRAPLAN = r"(?:◆ ultraplan ready|◇ ultraplan needs your input|◇ ultraplan)" + _NEEDS_INPUT
+# The segments that can stand between the mode and the label, or after the plain
+# mode row's key hint (I-1204). From the same bundle, 2.1.332: `zpt` draws, in
+# this order, the mode, the agents hint of a background session, the
+# pull-request segment, the label and the hint; a session in the foreground has
+# the agents hint after the pull-request segment. `TQs` writes the badge (a
+# GitHub "PR #N" or a GitLab "MR !N"; its review state is only a colour), `Evr`
+# the two notices drawn in the badge's place, `VG` the agents hint. On a narrow
+# pane `zpt` leaves out "(shift+tab to cycle)" beside a badge. Not here, because
+# their words are not fixed: footerLinksRegexes links, the footer indicator and
+# an artifact's title.
+_PR_SEG = r"(?:" + r"|".join((
+    r"PR #[1-9]\d*",
+    r"MR ![1-9]\d*",
+    r"gh auth login for PR status",
+    r"install gh for PR status",
+)) + r")"
+_AGENTS = r"← (?:" + r"|".join((
+    r"for agents",
+    r"1 agent",
+    r"(?:[2-9]|[1-9]\d|99\+) agents",
+    r"(?:[1-9]\d?|99\+) done",
+)) + r")"
+_CYCLE = r" \(shift\+tab to cycle\)"
+_PLAIN_TAIL = r"(?:" + r"|".join((
+    _CYCLE + r"(?: · " + _AGENTS + r")?",
+    r"(?:" + _CYCLE + r")?(?: · " + _AGENTS + r")? · " + _PR_SEG,
+    r"(?:" + _CYCLE + r")? · " + _PR_SEG + r" · " + _AGENTS,
+)) + r")"
+_BG_ROW = (
+    r"(?:[⏵⏸]{1,2} )?"
+    r"(?:auto mode|accept edits|plan mode|bypass permissions|don't ask|manual mode) on · "
+    r"(?:" + _AGENTS + r" · )?"
+    r"(?:" + _PR_SEG + r" · )?"
+    r"(?:" + _BG_LABEL + r"|" + _ULTRAPLAN + r"(?: · ↓ to view)?)"
+    r" · ↓ to (?:manage|resume subagent)")
+_PLAIN_ROW = r"(?:[⏵⏸]{1,2} )?(?:auto mode|accept edits|plan mode|bypass permissions) on" + _PLAIN_TAIL
+MODE_ROW = re.compile(_PLAIN_ROW + r"|" + _BG_ROW)
 CLAUDE_STATUS = tuple(re.compile(p) for p in (
     _STATUS_LINE,
     _CONTEXT_BAR,
-    r"(?:[⏵⏸]{1,2} )?(?:auto mode|accept edits|plan mode|bypass permissions) on"
-    r" \(shift\+tab to cycle\)(?: · ← for agents)?",
+    _PLAIN_ROW,
+    _BG_ROW,
     r"\? for shortcuts",
     r"✔ Update installed · Restart to apply",
-    r"new task\? /clear to save \d+(?:\.\d+)?k tokens",
+    # the notice, split off the status row; with a /goal running, the marker
+    # follows it on the same split-off row, joined by " · " (I-1046)
+    r"new task\? /clear to save \d+(?:\.\d+)?k tokens(?: · " + _GOAL + r")?",
     r"Context: (?:\[[█░]+\] )?" + _TOK + r" / " + _TOK,
     r"Background tasks: \d+ running",
+    # the /goal marker split off its status row by a long padding run (I-495)
+    _GOAL,
+    # the credits notice split off the same way (I-1061)
+    _CREDITS,
+    # a context notice split off the same way (I-1198)
+    _CONTEXT_NOTICE,
 ))
 
 # herdr's unwrapped read can glue a full-width row to the next one, so the
@@ -208,75 +325,226 @@ WEEKDAYS = {"mon": 0, "tues": 1, "wednes": 2, "thurs": 3, "fri": 4, "satur": 5, 
 
 
 # The multiplexer's unwrapped read glues a full-width row to the row after it:
-# a rule runs straight into the prompt ("────❯ "), and a padded row into the
-# next one's text. Split those back apart before reading the structure.
+# a rule runs straight into the prompt ("────❯ ") or into the indented status or
+# mode row under the box ("────   <status row>"), and a padded row into the next
+# one's text. Split those back apart before reading the structure.
+# INDENT_RULE reads only the head of a raw row, from column 0, where the box's
+# rules start (composer_box, I-1208).
 GLUE_SPACES = re.compile(r"(\s{24,})")
 LEAD_RULE = re.compile(r"^(\s*─{20,})(?=[^─\s])")
+# A rule, plain spaces (they stay with the row after it), then that row. Not a
+# titled rule, which ends in "─".
+INDENT_RULE = re.compile(r"^(─{20,})(?= +[^─\s])(?!.*─\s*$)")
+# A titled upper rule run into the prompt row ("──── my-seat ─❯ "), split at the
+# first prompt glyph, so that a glyph in a draft after it stays in the draft.
+TITLE_PROMPT = re.compile(r"^(\s*─{20,} .*?─)(?=❯(?:\s|$))")
+# A row of the conversation: its bullet at column 0. A tool result's mark is no
+# sign of one: it is indented, as a draft's rows are (I-1208).
+TALK = re.compile(r"[●·✢✳✶✻✽]\s")
+# An earlier slash command, and the first row of its result, which stands under the
+# command's last row. The harness draws a plain space after an earlier prompt's
+# glyph; the no-break space is the live prompt's (PROMPT_SEP), so not a command's.
+COMMAND = re.compile(r"❯ /\S")
+RESULT = re.compile(r"\s*⎿")
+# The upper rule run into the first row of a draft: the prompt glyph, the shell
+# mode's "!", or the draft's indent, right after a rule sign. When that row ends in
+# a rule sign too, the two read as one titled rule. A title may hold the same signs:
+# upper_edge tells the two apart (I-1208).
+RULE_DRAFT = re.compile(r"─(?:[❯!]\s|\s\s)")
+RULE_RUN = re.compile(r"─{20,}")
 TAIL_RULE = re.compile(r"(?<=[^─\s])(─{20,}\s*)$")
 # Whitespace other than a plain space (a tab, U+3000, a no-break space): the
 # harness draws none inside its composer box, so it is typed (I-1023 r5).
 ODD_SPACE = re.compile(r"[^\S ]")
+# The one exception: the separator Claude Code draws right after the prompt
+# glyph. It was a plain space; Claude Code 2.1.332 draws a no-break space
+# (U+00A0) there, on the empty prompt row and under a draft alike, and herdr
+# returns it as drawn (I-1046). That one character is chrome and reads as the
+# plain space; any whitespace after it is still typed.
+PROMPT_SEP = re.compile(r"^( *❯)\u00a0")
+
+
+def columns(text):
+    """(fewest, most) terminal columns `text` takes. They differ where terminals do:
+    at a sign made of several code points (joined signs, a skin tone, U+FE0F), a
+    combining letter, a code point this Python does not know (I-1208)."""
+    fewest = most = 0
+    joined = False
+    for c in unicodedata.normalize("NFC", text):
+        kind = unicodedata.category(c)
+        width = 2 if unicodedata.east_asian_width(c) in "WF" or kind == "Cn" else 1
+        if kind in ("Mn", "Me", "Cf"):
+            most += c == "\ufe0f"
+        else:
+            most += width
+            if not (joined or kind in ("Mc", "Cn") or "\u1160" <= c <= "\u11ff"
+                    or "\U0001f3fb" <= c <= "\U0001f3ff"):
+                fewest += width
+        joined = c == "\u200d" or unicodedata.combining(c) == 9   # a joiner, a virama
+    return fewest, most
+
+
+def at_column_0(head, width):
+    """Whether what follows `head` in its raw row can start at column 0 of a pane
+    `width` columns wide: a whole number of panes fits what `head` takes."""
+    fewest, most = columns(head)
+    return most // width * width >= fewest
+
+
+def pane_rule_starts(text, width):
+    """The indexes in `text` of a rule sign from which the rest can take exactly
+    `width` columns, as the upper rule does, with its title or without (I-1208)."""
+    for start in range(len(text) - 1, -1, -1):
+        if text[start] == "─":
+            fewest, most = columns(text[start:])
+            if fewest > width:
+                return
+            if most >= width:
+                yield start
+
+
+def may_start_row(head, width):
+    """Whether what follows `head` in its raw row may start at column 0, where
+    at_column_0 is too narrow. Only signs of one column each give a sure width: at a
+    wide one a terminal can leave the last column of a row empty, and the read does
+    not show it (I-1208)."""
+    return columns(head) != (len(head), len(head)) or len(head) % width == 0
+
+
+def upper_edge(head, row, width):
+    """Whether `row`, a TITLED_RULE that follows `head` in its raw row, is or ends in
+    a rule at column 0. It is not where the upper rule can end at a RULE_DRAFT: a
+    draft's row is glued on there. In a title that sign stands before the pane's edge,
+    and the whole rule takes one pane. Else a rule that starts the raw row is an edge,
+    whatever its width. Any other is glued to the text
+    before it, so it needs proof: no row of a draft is a pane wide, for the harness
+    wraps it 4 columns before the pane's edge. The rule must be able to be one pane,
+    and with the text since the last rule sign before it, it must take a pane at the
+    fewest. The width of the text before it is not needed (I-1208)."""
+    text = head + row
+    for m in RULE_DRAFT.finditer(text, len(head)):
+        starts = pane_rule_starts(text[:m.start() + 1], width)
+        if any(may_start_row(text[:start], width) for start in starts):
+            return False
+    if not head and row[0] == "─":
+        return not RULE_DRAFT.search(row) or 0 in pane_rule_starts(row, width)
+    if next(pane_rule_starts(row, width), None) is None:
+        return False
+    for m in RULE_RUN.finditer(row):
+        before, rule = head + row[:m.start()], row[m.start():]
+        # Only an indent before it: the run then holds a full row and the edge.
+        glued = before.strip() or columns(before + rule)[1] >= 2 * width
+        if glued and columns(before[before.rfind("─") + 1:] + rule)[0] >= width:
+            return True
+    return False
 
 
 def segments(text):
-    """Every row as rows() splits it, raw: the whitespace rows() trims is kept
-    (each glue run stays on the row before it) and blank rows are kept too."""
+    """(piece, the text before it in its raw row) for every row split into the
+    screen's rows, raw: trailing whitespace is kept (each glue run stays on the row
+    before it) and blank rows are kept too."""
     out = []
     for raw in text.splitlines():
         body = raw.rstrip()
         pieces = GLUE_SPACES.split(body)
         seps = pieces[1::2] + [raw[len(body):]]
-        for part in (p + s for p, s in zip(pieces[0::2], seps)):
+        head = ""
+        for i, part in enumerate(p + s for p, s in zip(pieces[0::2], seps)):
             m = LEAD_RULE.match(part)
+            if not m and i == 0:
+                m = TITLE_PROMPT.match(part) or INDENT_RULE.match(part)
             if m:
-                out += [m.group(1), part[m.end():]]
-                continue
-            m = TAIL_RULE.search(part)
-            if m:
-                out += [part[:m.start()], m.group(1)]
-                continue
-            out.append(part)
+                cut = m.end()
+            else:
+                m = TAIL_RULE.search(part)
+                cut = m.start() if m else 0
+            if cut:
+                out.append((part[:cut], head))
+            out.append((part[cut:], head + part[:cut]))
+            head += part
     return out
 
 
-def rows(text):
-    return [r.rstrip() for r in segments(text) if r.strip()]
-
-
 def raw_rows(text):
-    """(rows(text), raw segments, index of each row in the segments)."""
+    """(rows, their heads (segments), raw segments, index of each row in the segments).
+    The rows are the segments that are not blank, without trailing whitespace."""
     segs = segments(text)
-    idx = [i for i, r in enumerate(segs) if r.strip()]
-    return [segs[i].rstrip() for i in idx], segs, idx
+    idx = [i for i, (r, _) in enumerate(segs) if r.strip()]
+    return ([segs[i][0].rstrip() for i in idx], [segs[i][1] for i in idx],
+            [r for r, _ in segs], idx)
 
 
-def box_raw_clear(raw, expect, exact):
-    """True when the raw rows inside Claude's composer box hold no draft made
-    of whitespace alone (I-1023 r5): no blank row (a typed newline), no tab or
-    U+3000, and, for an empty composer, the one prompt row "❯" with at most the
-    one space the harness draws after it when `exact` (herdr trims the row's
-    padding, so any further space was typed). Without `exact` (tmux, whose read
-    may keep padding) trailing plain spaces cannot be judged."""
-    if any(not r.strip() or ODD_SPACE.search(r) for r in raw):
-        return False
+def box_space_draft(raw, expect, exact):
+    """The raw row inside Claude's composer box that holds a draft made of
+    whitespace alone (I-1023 r5), else None: a blank row (a typed newline), a
+    tab or U+3000, and, for an empty composer, anything but the one prompt row
+    "❯" with at most the one separator the harness draws after it when `exact`
+    (herdr trims the row's padding, so any further space was typed). Without
+    `exact` (tmux, whose read may keep padding) trailing plain spaces cannot be
+    judged. The separator may be U+00A0 (PROMPT_SEP)."""
+    if not raw:
+        return ""
+    seen = [PROMPT_SEP.sub(r"\1 ", raw[0], count=1)] + raw[1:]
+    for r, shown in zip(raw, seen):
+        if not shown.strip() or ODD_SPACE.search(shown):
+            return r
     if expect is None:
-        return len(raw) == 1 and re.fullmatch(r" *❯ ?" if exact else r" *❯ *", raw[0]) is not None
-    return not (exact and raw[-1].endswith("  "))
+        empty = re.fullmatch(r" *❯ ?" if exact else r" *❯ *", seen[0])
+        return None if len(seen) == 1 and empty else raw[0]
+    return raw[-1] if exact and seen[-1].endswith("  ") else None
 
 
-def composer_box(lines):
-    """(upper rule, lower rule) indexes of the live composer box, or None."""
+def typed_length(rows_, glyph):
+    """Length of the text on composer rows `rows_` after the prompt glyph: the
+    size of what a refusal read as text, logged in place of the text."""
+    text = "\n".join(rows_).strip()
+    return len(text[len(glyph):].strip() if text.startswith(glyph) else text)
+
+
+def composer_box(lines, heads):
+    """(upper rule, lower rule) indexes of the live composer box, or None. `heads`
+    holds the text before each row in its raw row (raw_rows).
+
+    An edge is a rule at column 0 of the pane. The harness indents every row of a
+    draft, so an indented rule is a draft's or the conversation's, never an edge
+    (I-1208). The lower rule is one pane wide, which tells where a row glued to
+    the one before it starts (at_column_0, upper_edge).
+
+    Should a draft hold a rule at column 0 with a prompt row under it, that pair
+    reads as an empty box inside the real one. So of the edges in range with a
+    prompt row under them the farthest wins, and the draft refuses. The search ends
+    at the conversation: a bullet, or an older box, whose lower rule has a status row
+    under it. An earlier command with its result is not the end, for a draft can hold
+    a copy of one: its rule is passed over, and from there the search has no range,
+    so that it meets the real upper rule of a long draft."""
     n = len(lines)
     for lo in range(n - 1, max(-1, n - 2 - MAX_STATUS), -1):
-        if not RULE.match(lines[lo]):
+        width = len(lines[lo])
+        if lines[lo][0] != "─" or not RULE.match(lines[lo]) or not at_column_0(heads[lo], width):
             continue
-        for hi in range(lo - 1, max(-1, lo - 2 - MAX_COMPOSER), -1):
-            if TITLED_RULE.match(lines[hi]):
-                first = lines[hi + 1] if hi + 1 < lo else ""
-                if PROMPT.match(first) and not OPTION.match(first):
-                    return hi, lo
+        hi, below, passed = None, lo, False   # `below`: the edge met last
+        for k in range(lo - 1, -1, -1):
+            if k < lo - 1 - MAX_COMPOSER and not passed:
+                break
+            if hi is not None and TALK.match(lines[k]) and at_column_0(heads[k], width):
+                break
+            if not TITLED_RULE.match(lines[k]) or not upper_edge(heads[k], lines[k], width):
+                continue
+            first = lines[k + 1]
+            if PROMPT.match(first) and not OPTION.match(first):
+                if (hi is not None and COMMAND.match(first)
+                        and any(map(RESULT.match, lines[k + 2:below]))):
+                    passed = True
+                else:
+                    hi = k
+            elif hi is None:
                 return None
-        return None
+            elif claude_status_row(first):
+                break
+            elif passed:
+                return None   # a draft in shell mode, or one scrolled in its box
+            below = k
+        return None if hi is None else (hi, lo)
     return None
 
 
@@ -306,60 +574,94 @@ def codex_composer(lines):
 
 
 def claude_status_row(row):
-    """True when `row`, a row under Claude's composer box, is one of its status rows."""
+    """True when `row`, a row under Claude's composer box, is one of its status rows,
+    or one of them glued to the mode row after it: a status or notice row, the
+    mode row's indent (two plain spaces or more), then the mode row, each whole
+    (I-1208)."""
     s = row.strip()
-    return not PROMPT.match(s) and any(r.fullmatch(s) for r in CLAUDE_STATUS)
+    if PROMPT.match(s):
+        return False
+    if any(r.fullmatch(s) for r in CLAUDE_STATUS):
+        return True
+    return any(MODE_ROW.fullmatch(s, m.end()) and not MODE_ROW.fullmatch(s, 0, m.start())
+               and any(r.fullmatch(s, 0, m.start()) for r in CLAUDE_STATUS)
+               for m in re.finditer(r" {2,}", s))
+
+
+# What each refusal class saw, in words, for every line that reports one (the
+# send guard's log and stderr, the lane notices). Never the text itself: it may
+# be a person's draft. Lower-case ASCII words and ",:;()" only, so a reader can
+# take the words by their shape (mux-lib.sh's _mux_composer_read).
+CLASS_WORDS = {
+    "no-box": "no composer found (length %d)",
+    "status-row": "a row under the composer that is not a known status row (length %d);"
+                  " the composer itself may be empty: an unknown status row is the likely cause",
+    "box-text": "text in the composer (length %d)",
+    "box-space": "blank text in the composer (length %d)",
+}
 
 
 def squeeze(text):
     return re.sub(r"\s+", "", text)
 
 
-def composer(lines, harness, expect=None, segs=None, idx=None, exact=False):
-    """The composer region rows when the composer is empty (or holds exactly
-    `expect`), else None. An unreadable layout is None too. `segs` and `idx`
-    (raw_rows) add the whitespace-only draft checks of box_raw_clear and, for
-    Codex, of its prompt row."""
+def composer(lines, heads, harness, expect=None, segs=None, idx=None, exact=False):
+    """(region, None): the composer region rows when the composer is empty (or
+    holds exactly `expect`). Else (None, (class, length)), naming what was read
+    as text, for the log, which never gets the text itself:
+      no-box      no composer of the harness found (an unknown layout, a dialog)
+      status-row  a row under Claude's box that is none of its status rows
+      box-text    text in the composer (not `expect`)
+      box-space   a draft of whitespace alone (box_space_draft; Codex's rows)
+    with the length of that row, or of the text (0 for no-box). `segs` and
+    `idx` (raw_rows) add the whitespace-only draft checks."""
     if harness in ("claude", "any"):
-        box = composer_box(lines)
+        box = composer_box(lines, heads)
         if box:
-            if not all(claude_status_row(r) for r in lines[box[1] + 1:]):
-                return None
-            if segs is not None and not box_raw_clear(
-                    segs[idx[box[0]] + 1:idx[box[1]]], expect, exact):
-                return None
-            body = squeeze("".join(lines[box[0] + 1:box[1]]))
-            if body.startswith("❯") and body[1:] == squeeze(expect or ""):
-                return lines[box[0]:]
-            return None
+            bad = next((r for r in lines[box[1] + 1:] if not claude_status_row(r)), None)
+            if bad is not None:
+                return None, ("status-row", len(bad.strip()))
+            inside = lines[box[0] + 1:box[1]]
+            body = squeeze("".join(inside))
+            if not (body.startswith("❯") and body[1:] == squeeze(expect or "")):
+                return None, ("box-text", typed_length(inside, "❯"))
+            if segs is not None:
+                r = box_space_draft(segs[idx[box[0]] + 1:idx[box[1]]], expect, exact)
+                if r is not None:
+                    return None, ("box-space", len(r))
+            return lines[box[0]:], None
         if harness == "claude":
-            return None
+            return None, ("no-box", 0)
     found = codex_composer(lines)
     if not found:
-        return None
-    body = squeeze("".join(lines[found[0]:found[1]]))[1:]
+        return None, ("no-box", 0)
+    inside = lines[found[0]:found[1]]
+    body = squeeze("".join(inside))[1:]
+    if expect is None:
+        empty = body == "" or body in (squeeze(p) for p in CODEX_PLACEHOLDERS)
+    else:
+        empty = body == squeeze(expect)
+    if not empty:
+        return None, ("box-text", typed_length(inside, "›"))
     if segs is not None:
         raw = [segs[i] for i in idx[found[0]:found[1]]]
         # Every raw row from the prompt row down to the footer, blank ones too:
         # Codex draws ONE blank gap row above its footer, so a second blank
         # row is a newline typed into the composer (I-1023 r6).
         span = segs[idx[found[0]]:idx[found[1]]]
-        if any(ODD_SPACE.search(r) for r in span):
-            return None
+        odd = next((r for r in span if ODD_SPACE.search(r)), None)
+        if odd is not None:
+            return None, ("box-space", len(odd))
         if sum(1 for r in span if not r.strip()) > 1:
-            return None
+            return None, ("box-space", 0)
         if exact and expect is None and body == "" and not re.fullmatch(r" *› ?", raw[0]):
-            return None
-    if expect is None:
-        empty = body == "" or body in (squeeze(p) for p in CODEX_PLACEHOLDERS)
-    else:
-        empty = body == squeeze(expect)
-    return lines[found[0]:] if empty else None
+            return None, ("box-space", len(raw[0]))
+    return lines[found[0]:], None
 
 
-def live_banner(lines, extra=()):
+def live_banner(lines, heads, extra=()):
     """(banner match, trailer rows) when the newest content is a banner, else (None, reason)."""
-    box = composer_box(lines)
+    box = composer_box(lines, heads)
     if box is None:
         return None, "no-composer"
     trailer = []
@@ -485,15 +787,16 @@ def main(argv=None):
     a = ap.parse_args(argv)
     now = a.now if a.now is not None else time.time()
     text = sys.stdin.read()
-    lines = rows(text)
+    lines, heads, segs, idx = raw_rows(text)
 
     if a.describe:
         print(describe(lines))
         return 0
     if a.composer_clear:
-        lines, segs, idx = raw_rows(text)
-        region = composer(lines, a.harness, a.expect, segs, idx, a.exact_spaces)
+        region, why = composer(lines, heads, a.harness, a.expect, segs, idx, a.exact_spaces)
         if region is None:
+            print("composer-clear: refused class=%s len=%d: %s"
+                  % (why + (CLASS_WORDS[why[0]] % why[1],)), file=sys.stderr)
             return 1
         if a.region:
             # Blank rows stay in: the guard compares two reads by this text,
@@ -502,7 +805,7 @@ def main(argv=None):
             print("\n".join(r.rstrip() for r in segs[start:]).rstrip("\n"))
         return 0
 
-    m, rest = live_banner(lines)
+    m, rest = live_banner(lines, heads)
     if m is None:
         reason = rest if any(ANY_BANNER.search(s) for s in lines) else "no-banner"
         print("none reason=%s" % reason)
