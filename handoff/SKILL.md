@@ -15,11 +15,13 @@ identity exactly as the writer does: `${CLAUDE_CODE_SESSION_ID}` for Claude Code
 `${AUTODEV_HOME:-$HOME/agents}/handoffs/.latest.<resolved-session-id>`, then read and present that
 handoff document. Do not infer a Codex identity from a scratchpad path.
 
-If that pointer is missing, do NOT silently fall back to
-`${AUTODEV_HOME:-$HOME/agents}/handoffs/.latest` or to "the newest file in the directory". Both are
-machine-wide and last-writer-wins: on a box with several concurrent sessions they usually name
-somebody else's mission. Instead, list the newest timestamped handoffs and ask the user which one to
-load.
+If that pointer is missing, never list `${AUTODEV_HOME:-$HOME/agents}/handoffs/`, and never fall
+back to its `.latest` or its newest file: the folder is machine-wide and holds other sessions'
+documents. Instead:
+
+1. If this session manages a repository, look in that repository's own files for its newest handoff
+   line. If one names a handoff, read and present that document.
+2. Otherwise, ask the user for the path of the handoff, then read and present it.
 
 ## Write
 
