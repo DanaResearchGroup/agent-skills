@@ -23,7 +23,9 @@ guards". It also stays when no seat owns it and the choice is the user's, and wh
 it, even if it can be undone: a wrong cut hides a real request.
 
 An item that needs none of the seven leaves the list, and §5 counts it. Do or decide your own, log
-it, then remove its saved question. Leave another seat's item and its saved question to that seat.
+it, then remove its saved question. A question filed in a plane's record goes to the Persona that
+owns the plane; with no such Persona, it stays on the list. Leave another seat's item and its saved
+question to that seat.
 
 Check each item's state now. An item you find done leaves the list in this reply.
 
@@ -70,12 +72,13 @@ the last list you gave. With no earlier list, skip `NEW` and `CHANGED`.
 Within each owner's group: `TODAY` items first, then the rest; in each part, the item that unblocks
 the most goes first.
 
-When the test in §2 took items off the list, end with one line, also under an empty list:
+When the test in §2 took items off the list, end with one line, also with an empty list (§6):
 `<N> items the seats decide · <seat>, <seat>`.
 
 ## 6. Empty list
 
-One line, `Nothing is waiting on you from this seat.`, then what you do next.
+One line, `Nothing is waiting on you from this seat.`, then one line on what you do next. The
+count line of §5, if there is one, comes last.
 
 ## Example
 

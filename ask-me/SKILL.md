@@ -31,8 +31,8 @@ Drop anything that fails one of these — asking it spends the user's attention 
 - **They already answered it.** Search back before asking; a re-ask reads as not listening.
 - **It is the seat's own.** Only in a seat (a PM manager or a Persona): run [the mandate
   test](../framing-decisions/SKILL.md#the-mandate-test) on every item. An item that needs nothing
-  only the owner has is yours: decide it, log it, and name it in the report (§4). In any other
-  session, the user's choices are asked as before.
+  only the owner has, and is not filed in the plane's record, is yours: decide it, log it, and name
+  it in the report (§4). In any other session, the user's choices are asked as before.
 
 ## 3. Order
 
@@ -55,7 +55,7 @@ Remove each asked entry as soon as it is asked, whatever the answer:
 `open-questions --remove <id>`. Without the tool, read the file and delete the asked entry's
 block, from `<!-- open-question <id> -->` through `<!-- /open-question <id> -->`.
 
-Then, if the cwd is inside a PM control plane (`$PM_ROOT`, else the nearest ancestor holding `.pm/config.json`), also clear its deferred user questions, whatever the block state: run `bin/user-questions --list` from that PM root (`cd <pm-root> && bin/user-questions --list`, never from a subdirectory), then run the mandate test (§2) on each, decide and log the seat's own, and ask the rest by the procedure in the `review-gates` skill (it batches at most 4 per `AskUserQuestion`). Do not restate that procedure here.
+Then, if the cwd is inside a PM control plane (`$PM_ROOT`, else the nearest ancestor holding `.pm/config.json`), also clear its deferred user questions, whatever the block state: run `bin/user-questions --list` from that PM root (`cd <pm-root> && bin/user-questions --list`, never from a subdirectory), then run the mandate test (§2) on each. These are filed, so never decide one yourself, however obvious: one that needs none of the seven goes to the Persona that owns the plane, and its confirmed answer settles it. Ask the owner the rest, sign-offs included, and every one when no Persona owns the plane, by the procedure in the `review-gates` skill (it batches at most 4 per `AskUserQuestion`). Do not restate that procedure here.
 
 ## 4. Run, then report
 

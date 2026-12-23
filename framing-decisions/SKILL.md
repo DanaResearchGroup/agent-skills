@@ -9,31 +9,38 @@ The option set is the failure surface. A menu can be well-explained, well-recomm
 
 ## The mandate test
 
-This test binds a session that holds a **seat**: the manager of a PM control plane, or a Persona. It
-binds no other session: where the user works in the conversation, a choice that is the user's is
-asked, as below. In a seat, the user's own request to be questioned on a subject (`grilling`, "ask
-me about this plan") also wins over the test. `/ask-me` by name is a sweep: there the test still
-runs.
+This test binds a session that holds a **seat**: the manager of a PM control plane, or a Persona. In
+any other session, a choice that is the user's is asked, as below. In a seat, the user's request to
+be questioned (`grilling`, "ask me about this plan") wins over the test. `/ask-me` by name still
+runs it.
+
+**Already filed.** A manager never decides a question or gate filed in its plane's record, however
+obvious. If it needs none of the seven, the confirmed answer of the plane's owning Persona settles
+it; with no owning Persona, ask the owner.
 
 **Does this question need something that only the owner has?**
 
 1. **Money**: a purchase, a contract, spend above an approved total.
-2. **The owner's name outside**: a post, a letter, a promise.
+2. **The owner's name outside**: a post, a letter, a submission, a promise, the first public
+   release of a number.
 3. **Confidentiality**: anything that crosses a wall.
 4. **Access and guards**: sudo, keys, harness settings, a refused step, a command the sandbox cannot
    run.
-5. **Loss for good**: no proven copy.
-6. **Direction**: goals, claims, sign-off, an earlier word of the owner.
+5. **Loss for good**: results or originals with no proven copy; public history rewritten.
+6. **Direction**: goals, claims, sign-off, order between areas that the Persona seats could not
+   settle, an earlier word of the owner.
 7. **Facts and hands**: the owner's calendar, taste, memory, body at a machine.
 
-- **None of the seven:** the seat decides now and logs it. No menu.
+- **None of the seven, and not filed:** the seat decides now and logs it. No menu.
 - **One of the seven:** it is the owner's. Go on with step 2.
-- **Not sure, and it can be undone:** the seat decides.
-- **Not sure, and it cannot be undone, or you cannot find out if it can:** it is the owner's.
+- **Not sure if it is one of the seven, and it can be undone:** the seat decides.
+- **Not sure if it is one of the seven, and it cannot be undone, or you cannot find out:** it is the
+  owner's.
 
-Before you act on the result, read [the table and the rest of the rule](references/mandate-test.md):
-what is *not* one of the seven, who decides instead, how to ask, what a refused menu means, the
-limits.
+Money spent, and a thing sent outside or shown across a wall, never count as undone, even if taken
+back later.
+
+Before you act, read [the table and full rule](references/mandate-test.md).
 
 ## The protocol
 
