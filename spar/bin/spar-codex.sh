@@ -2,6 +2,8 @@
 # Launch Codex with an optional model-ladder choice. Each call runs in the read-only sandbox and
 # never asks for an approval. A caller argument that would loosen either one is refused with exit 2;
 # the other arguments reach Codex as they are.
+# The tests prove which arguments Codex gets, fresh and resumed. They do not prove that Codex obeys
+# them: only a real call that tries to write shows that.
 set -euo pipefail
 
 refuse() {
@@ -18,20 +20,28 @@ judge_flag() {
   esac
 }
 
+# names_profile <key> -- the key is `profile`, `profiles` or `profiles.<anything>`, with any bytes
+# around the name that a key cannot hold. In the C locale each byte of a Unicode space is one of
+# those; [[:space:]] misses some of these spaces, and which ones depends on the caller's locale.
+names_profile() {
+  local LC_ALL=C
+  [[ $1 =~ ^[^A-Za-z0-9_.-]*profiles?[^A-Za-z0-9_.-]*(\.|$) ]]
+}
+
 # judge_setting <key=value> -- the same for the value of a -c. Codex trims the key, also of Unicode
 # spaces, so match the name anywhere in it.
 judge_setting() {
   local key=${1%%=*} value=${1#*=} pin
+  # First, as a profile can hold a right pin: profiles.<name>.sandbox_mode="read-only".
+  ! names_profile "$key" || refuse "-c $1"
   case "$key" in
     *sandbox_mode*) pin=read-only ;;
     *approval_policy*) pin=never ;;
     # Codex has more names for a sandbox choice: a permission profile, and a config profile.
     *default_permissions*) refuse "-c $1" ;;
-    *)
-      [[ ! $key =~ ^[[:space:]]*profiles?[[:space:]]*(\.|$) ]] || refuse "-c $1"
-      return 0
-      ;;
+    *) return 0 ;;
   esac
+  # A space that [[:space:]] does not know makes the value differ from the pin: refused.
   [[ $value =~ ^[[:space:]]*(\"$pin\"|\'$pin\'|$pin)[[:space:]]*$ ]] || refuse "-c $1"
 }
 

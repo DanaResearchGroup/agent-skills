@@ -150,6 +150,51 @@ for setting in \
   refused prompt "--config=$setting"
 done
 
+# Codex trims Unicode spaces from a key. None of them hides a profile, in any locale of the caller.
+nbsp=$'\xc2\xa0' em=$'\xe2\x80\x83' ideographic=$'\xe3\x80\x80'
+for locale in C C.UTF-8; do
+  (
+    export LC_ALL=$locale
+    for name in profile profiles profiles.loose.model; do
+      for key in "$nbsp$name" "$em$name" "$ideographic$name" "$name$nbsp" "$name$em" \
+        "$name$ideographic" "$nbsp$ideographic$name" "$name$em$nbsp" "$em$nbsp$name$ideographic"; do
+        refused prompt -c "$key=\"loose\""
+        refused prompt "-c$key=\"loose\""
+        refused prompt --config "$key=\"loose\""
+        refused prompt "--config=$key=\"loose\""
+      done
+    done
+    refused prompt -c "profiles$nbsp.loose.model=x"
+    # A right pin inside a profile is still a profile.
+    refused prompt -c 'profiles.loose.sandbox_mode="read-only"'
+    refused prompt -c 'profiles.loose.approval_policy="never"'
+    # Such a space around the value of a pin never lets a loose value through.
+    for space in "$nbsp" "$em" "$ideographic"; do
+      refused prompt -c "sandbox_mode=$space\"danger-full-access\"$space"
+      refused prompt -c "approval_policy=$space\"on-request\"$space"
+    done
+
+    # A key that only holds the word is no profile, and prompt text after -- is not judged.
+    for setting in model_profile=x my.profile_name=x "${nbsp}model_profile=x"; do
+      for start in '' 'resume id '; do
+        read -ra args <<< "${start}prompt"
+        for form in -c --config; do
+          json=$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1:]))' \
+            "${args[@]}" "$form" "$setting" "$form=$setting")
+          passes "$locale: ${start}$form $setting" "$json" "${args[@]}" "$form" "$setting" "$form=$setting"
+        done
+        json=$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1:]))' "${args[@]}" "-c$setting")
+        passes "$locale: ${start}-c$setting" "$json" "${args[@]}" "-c$setting"
+      done
+    done
+    json=$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1:]))' -- -c "${nbsp}profile=loose")
+    passes "$locale: profile after --" "$json" -- -c "${nbsp}profile=loose"
+    json=$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1:]))' \
+      resume id -- -c "${nbsp}profile=loose")
+    passes "$locale: profile after -- (resume)" "$json" resume id -- -c "${nbsp}profile=loose"
+  )
+done
+
 # A loose value after a right one, and a -c whose value shows only once the repeated pin is dropped.
 refused prompt -s read-only -s danger-full-access
 refused prompt -c 'sandbox_mode="read-only"' -c 'sandbox_mode="workspace-write"'
