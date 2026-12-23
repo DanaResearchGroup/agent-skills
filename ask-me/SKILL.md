@@ -9,7 +9,7 @@ Division of labour: [`framing-decisions`](../framing-decisions/SKILL.md) builds 
 
 **Seat questions first.** Invoked by name in a PM manager seat or a Persona seat, run
 [PM control plane and Persona seat](#pm-control-plane-and-persona-seat) before §1: its open
-questions are listed and asked before anything else.
+questions are listed, cut and asked before anything else.
 
 ## 1. Harvest
 
@@ -29,6 +29,11 @@ Drop anything that fails one of these — asking it spends the user's attention 
 - **It changes nothing.** Both answers lead to the same next action. State the assumption in a line and move on.
 - **You can settle it yourself.** Reachable by reading the code, checking the file, or running the cheap check — go settle it (see [`probe`](../probe/SKILL.md)) and ask only what survives.
 - **They already answered it.** Search back before asking; a re-ask reads as not listening.
+- **It is the seat's own.** Only in a seat (a PM manager or a Persona): run [the mandate
+  test](../framing-decisions/SKILL.md#the-mandate-test) on every item. An item that needs nothing
+  only the owner has, and is not filed in the plane's record, is yours: decide it, log it, and name
+  it in the report (§4). An item from a `needs-me` list is asked, unless a new fact takes it off, as
+  the test says. In any other session, the user's choices are asked as before.
 
 ## 3. Order
 
@@ -43,13 +48,16 @@ answer is withdrawn by the session lane and written to the seat's open-questions
 `<pm-root>/.pm/open-questions.md` in a PM plane, `<seat root>/messages/open-questions.md` in
 a Persona seat (cwd under `~/Persona/<name>/`). Before anything else, list it:
 `~/.claude/skills/session-lane/bin/open-questions --list` (it finds the seat's file from the
-cwd; `--file <path>` names it). Ask each entry through `framing-decisions`, with the options
-it records. A recommendation in it is the seat's own: it may be the recommended option, it is
-never an answer. Remove each entry as soon as it is asked, whatever the answer:
+cwd; `--file <path>` names it). Run the mandate test (§2), with its rule for a listed item, on
+each entry. An entry that is the seat's own: decide it afresh, log the decision, then remove the
+entry. Ask every other entry through `framing-decisions`, with the options it records. A
+recommendation in it is the seat's own: it may be the recommended option, it is never an answer, so
+never log it as the owner's yes.
+Remove each asked entry as soon as it is asked, whatever the answer:
 `open-questions --remove <id>`. Without the tool, read the file and delete the asked entry's
 block, from `<!-- open-question <id> -->` through `<!-- /open-question <id> -->`.
 
-Then, if the cwd is inside a PM control plane (`$PM_ROOT`, else the nearest ancestor holding `.pm/config.json`), also clear its deferred user questions, whatever the block state: run `bin/user-questions --list` from that PM root (`cd <pm-root> && bin/user-questions --list`, never from a subdirectory), then ask them by the procedure in the `review-gates` skill (it batches at most 4 per `AskUserQuestion`). Do not restate that procedure here.
+Then, if the cwd is inside a PM control plane (`$PM_ROOT`, else the nearest ancestor holding `.pm/config.json`), also clear its deferred user questions, whatever the block state: run `bin/user-questions --list` from that PM root (`cd <pm-root> && bin/user-questions --list`, never from a subdirectory), then run the mandate test (§2) on each. These are filed, so never decide one yourself, however obvious: one that needs none of the seven goes to the Persona that owns the plane, and its confirmed answer settles it. Ask the owner the rest, sign-offs included, and every one when no Persona owns the plane, by the procedure in the `review-gates` skill (it batches at most 4 per `AskUserQuestion`). Do not restate that procedure here.
 
 ## 4. Run, then report
 
@@ -57,6 +65,6 @@ One `AskUserQuestion` call per decision, composed under `framing-decisions`, eac
 
 Being invoked by name means decisions were already going unasked here, so these answers are unusually likely to correct a default you did not know you held. Log every answer that **overrode** your recommendation, per `framing-decisions`' capture rule and [`COMPOUNDING.md`](../COMPOUNDING.md) — one call per override, never a reason to pause the work.
 
-When the gates are closed, spend two lines on what you surfaced that they had not seen — the silently-settled calls — and act. Don't summarize their own answers back to them.
+When the gates are closed, spend two lines on what you surfaced that they had not seen — the silently-settled calls — and act. Don't summarize their own answers back to them. In a seat, add one line for each item the seat decided: what, and why, so that the owner can overrule it.
 
 **Done when** nothing is left that would change what you do next without guessing, and every assumption still in play has been said out loud rather than buried.
