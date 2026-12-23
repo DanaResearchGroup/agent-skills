@@ -54,12 +54,15 @@ TMPERR=$(mktemp "${TMPDIR:-/tmp}/spar-codex-err-XXXXXX.txt")
 RUN_OUT=$(mktemp "${TMPDIR:-/tmp}/spar-codex-out-XXXXXX.txt")
 ```
 
+`spar-codex.sh` pins each call, fresh or resumed, to the read-only sandbox and to
+`approval_policy="never"`. It refuses, with exit 2, an argument that would loosen either one.
+
 For the first round (this path also runs immediately after an auto-handoff rotation, since
 `.session-id` was archived — when `PENDING_HANDOFF=1`, compose `PROMPT` with the grounding prime
 and predecessor-handoff block prepended, per **Codex Context Auto-Handoff** above):
 
 ```bash
-timeout 600 ~/.claude/skills/spar/bin/spar-codex.sh "$PROMPT" -C "$REPO_ROOT" --skip-git-repo-check -s read-only --enable web_search_cached --json < /dev/null 2>"$TMPERR" \
+timeout 600 ~/.claude/skills/spar/bin/spar-codex.sh "$PROMPT" -C "$REPO_ROOT" --skip-git-repo-check --enable web_search_cached --json < /dev/null 2>"$TMPERR" \
   | PYTHONUNBUFFERED=1 "$PYTHON_CMD" -u -c '
 import json, sys
 turn_completed = 0
@@ -114,7 +117,7 @@ For later rounds:
 
 ```bash
 SESSION_ID=$(cat "$STORE/.session-id")
-(cd "$REPO_ROOT" && timeout 600 ~/.claude/skills/spar/bin/spar-codex.sh resume "$SESSION_ID" "$PROMPT" --skip-git-repo-check -c 'sandbox_mode="read-only"' --enable web_search_cached --json < /dev/null 2>"$TMPERR") \
+(cd "$REPO_ROOT" && timeout 600 ~/.claude/skills/spar/bin/spar-codex.sh resume "$SESSION_ID" "$PROMPT" --skip-git-repo-check --enable web_search_cached --json < /dev/null 2>"$TMPERR") \
   | PYTHONUNBUFFERED=1 "$PYTHON_CMD" -u -c '<same parser as above>' | tee "$RUN_OUT"
 CODEX_EXIT=${PIPESTATUS[0]}
 if [ "$CODEX_EXIT" != 0 ]; then
