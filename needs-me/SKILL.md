@@ -16,13 +16,14 @@ say that nothing is waiting before you have looked there.
 
 ## 2. Cut
 
-Before you list, do or check every item you can. An item stays only when it needs:
+Before you list, run [the mandate test](../framing-decisions/SKILL.md#the-mandate-test) on each
+item, for the seat that owns it. An item stays when it needs one of the seven things that only the
+owner has: a password, a sign-in, a secret and a command your sandbox cannot run are all "access and
+guards". It also stays when no seat owns it and the choice is the user's, and when you cannot judge
+it, even if it can be undone: a wrong cut hides a real request.
 
-- his authority;
-- `sudo`, a password or a sign-in;
-- a secret;
-- his hands at a machine;
-- a command your sandbox cannot run.
+An item that needs none of the seven leaves the list, and §5 counts it. Do or decide your own, log
+it, then remove its saved question. Leave another seat's item and its saved question to that seat.
 
 Check each item's state now. An item you find done leaves the list in this reply.
 
@@ -69,6 +70,9 @@ the last list you gave. With no earlier list, skip `NEW` and `CHANGED`.
 Within each owner's group: `TODAY` items first, then the rest; in each part, the item that unblocks
 the most goes first.
 
+When the test in §2 took items off the list, end with one line, also under an empty list:
+`<N> items the seats decide · <seat>, <seat>`.
+
 ## 6. Empty list
 
 One line, `Nothing is waiting on you from this seat.`, then what you do next.
@@ -82,6 +86,7 @@ Heron (this seat)
 Wren
 3. CHANGED · Wren · reseat the second disk in lab-2 · ~/Dropbox/remote-work/comm/Wren/2026.12.21 a Disk reseat.md · PHYSICAL · blocks the archive restore · waiting since 2026-12-21 16:40
 2 walled items · owner Finch
+3 items the seats decide · Heron, Wren
 ```
 
 Done when every item names its owner, its place and what it blocks, and no item is something you
