@@ -1,90 +1,82 @@
 #!/usr/bin/env bash
 # Launch Codex with an optional model-ladder choice. Each call runs in the read-only sandbox and
-# never asks for an approval. A caller argument that would loosen either one is refused with exit 2;
-# the other arguments reach Codex as they are.
+# never asks for an approval. Only the options listed here pass, each in this spelling:
+#   -C <folder>  --skip-git-repo-check  --enable web_search_cached  --json
+#   -c model_reasoning_effort=<value>
+#   the pins with the pinned value: -s read-only, -a never, -c sandbox_mode=read-only,
+#   -c approval_policy=never (the value of a -c may stand in quotes)
+# The prompt passes too, and after `resume` the session id and the prompt. Any other argument is
+# refused with exit 2, and Codex does not start. Text after `--` is prompt text and is not judged.
 # The tests prove which arguments Codex gets, fresh and resumed. They do not prove that Codex obeys
-# them: only a real call that tries to write shows that.
+# them: only a real call that tries to write shows that. What the user's own Codex settings start
+# (a notify command, MCP servers, hooks) is not visible here.
 set -euo pipefail
 
 refuse() {
-  printf 'spar-codex.sh: refused %s: a review call stays read-only and never asks for an approval\n' \
+  printf 'spar-codex.sh: refused %s: only the options listed in this script pass; put prompt text after --\n' \
     "${1//$'\n'/ }" >&2
   exit 2
 }
 
-# judge_flag <flag> <value> -- the caller may repeat a pin, not change it
-judge_flag() {
-  case "$1=$2" in
-    -s=read-only|--sandbox=read-only|-a=never|--ask-for-approval=never) ;;
-    *) refuse "$1 $2" ;;
-  esac
-}
-
-# names_profile <key> -- the key is `profile`, `profiles` or `profiles.<anything>`, with any bytes
-# around the name that a key cannot hold. In the C locale each byte of a Unicode space is one of
-# those; [[:space:]] misses some of these spaces, and which ones depends on the caller's locale.
-names_profile() {
-  local LC_ALL=C
-  [[ $1 =~ ^[^A-Za-z0-9_.-]*profiles?[^A-Za-z0-9_.-]*(\.|$) ]]
-}
-
-# judge_setting <key=value> -- the same for the value of a -c. Codex trims the key, also of Unicode
-# spaces, so match the name anywhere in it.
-judge_setting() {
-  local key=${1%%=*} value=${1#*=} pin
-  # First, as a profile can hold a right pin: profiles.<name>.sandbox_mode="read-only".
-  ! names_profile "$key" || refuse "-c $1"
+# setting_passes <key=value> -- a pin with its own value, or the reasoning effort as one plain word;
+# the value may stand in quotes
+setting_passes() {
+  [[ $1 = *=* ]] || return 1
+  local key=${1%%=*} value=${1#*=}
+  case "$value" in \"*\"|\'*\') value=${value:1:-1} ;; esac
   case "$key" in
-    *sandbox_mode*) pin=read-only ;;
-    *approval_policy*) pin=never ;;
-    # Codex has more names for a sandbox choice: a permission profile, and a config profile.
-    *default_permissions*) refuse "-c $1" ;;
-    *) return 0 ;;
+    sandbox_mode) [ "$value" = read-only ] ;;
+    approval_policy) [ "$value" = never ] ;;
+    model_reasoning_effort) [[ $value =~ ^[A-Za-z0-9_-]+$ ]] ;;
+    *) return 1 ;;
   esac
-  # A space that [[:space:]] does not know makes the value differ from the pin: refused.
-  [[ $value =~ ^[[:space:]]*(\"$pin\"|\'$pin\'|$pin)[[:space:]]*$ ]] || refuse "-c $1"
 }
 
 # `-s` stands before `resume`, which does not take it. It also wins over a sandbox that the user's
 # config or a resumed session carries.
 command_args=(codex exec -s read-only)
+mode=fresh
+words_left=1  # the prompt
 if [ "${1:-}" = resume ]; then
   command_args+=(resume)
+  mode=resume
+  words_left=2  # the session id and the prompt
   shift
 fi
 
 caller_args=()
-last=
 while [ $# -gt 0 ]; do
-  arg=$1
-  shift
-  case "$arg" in
+  case "$1" in
     --)  # only prompt text follows
-      caller_args+=(-- "$@")
+      caller_args+=("$@")
       break
       ;;
-    --yolo|--yolo=*|--dangerously-bypass-approvals-and-sandbox*|--full-auto*|--approve-for-me*)
-      refuse "$arg"
-      ;;
-    -p*|--profile|--profile=*) refuse "$arg" ;;
-    # A repeated pin is judged and dropped: Codex takes `-s` once, and `exec` has no `-a`.
-    -s|--sandbox|-a|--ask-for-approval)
-      judge_flag "$arg" "${1-}"
+    --skip-git-repo-check|--json) caller_args+=("$1") ;;
+    -C|--enable|-c|-s|-a)  # these take the next word as their value
+      [ $# -gt 1 ] || refuse "$1"
+      case "$1 $2" in
+        '-C -'*) refuse "$1 $2" ;;
+        '-C '*|'--enable web_search_cached') caller_args+=("$1" "$2") ;;
+        '-c '*) setting_passes "$2" || refuse "$1 $2"; caller_args+=("$1" "$2") ;;
+        # Dropped: Codex takes `-s` once, and `exec` has no `-a`.
+        '-s read-only'|'-a never') ;;
+        *) refuse "$1 $2" ;;
+      esac
       shift
-      continue
       ;;
-    --sandbox=*|--ask-for-approval=*) judge_flag "${arg%%=*}" "${arg#*=}"; continue ;;
-    -s*|-a*) value=${arg:2}; judge_flag "${arg:0:2}" "${value#=}"; continue ;;
-    --config=*) judge_setting "${arg#*=}" ;;
-    -c?*) value=${arg:2}; judge_setting "${value#=}" ;;
+    -?*) refuse "$1" ;;
     *)
-      # Judge what follows a -c in the arguments Codex gets, not in those the caller typed: a
-      # dropped pin can stand between them.
-      case "$last" in -c|--config) judge_setting "$arg" ;; esac
+      [ "$words_left" -gt 0 ] || refuse "$1"
+      # `codex exec` starts its own command of this name: the list in its --help, which a later Codex
+      # may extend. `resume` has none.
+      case "$mode $1" in
+        'fresh resume'|'fresh fork'|'fresh review'|'fresh help') refuse "$1" ;;
+      esac
+      words_left=$((words_left - 1))
+      caller_args+=("$1")
       ;;
   esac
-  caller_args+=("$arg")
-  last=$arg
+  shift
 done
 
 model_args=()

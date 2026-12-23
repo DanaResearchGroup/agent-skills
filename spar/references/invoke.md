@@ -55,7 +55,8 @@ RUN_OUT=$(mktemp "${TMPDIR:-/tmp}/spar-codex-out-XXXXXX.txt")
 ```
 
 `spar-codex.sh` pins each call, fresh or resumed, to the read-only sandbox and to
-`approval_policy="never"`. It refuses, with exit 2, an argument that would loosen either one.
+`approval_policy="never"`. Only the options listed at the head of the script pass, each in the
+spelling given there. It refuses every other option with exit 2, and Codex does not start.
 
 For the first round (this path also runs immediately after an auto-handoff rotation, since
 `.session-id` was archived — when `PENDING_HANDOFF=1`, compose `PROMPT` with the grounding prime

@@ -64,7 +64,7 @@ exit 1
 STUB
 check 'resolver failure' '' high
 
-# The two pins: the read-only sandbox, and no approval request.
+# The two pins, and the short list of options that a caller may pass.
 
 # launch <args...> -- run the launcher; sets RC and ERRTXT, and leaves CODEX_ARGV only if codex ran
 launch() {
@@ -92,145 +92,176 @@ PY
   printf 'PASS: %s\n' "$label"
 }
 
-# refused <args...> -- exit 2 with one line, and codex never starts; fresh and resumed
-refused() {
-  local mode args
-  for mode in fresh resume; do
-    args=("$@")
-    [ "$mode" = fresh ] || args=(resume 'session id' "$@")
-    launch "${args[@]}"
-    if [ "$RC" != 2 ] || [ "$(wc -l < "$WORK/err")" != 1 ] || [ -e "$CODEX_ARGV" ]; then
-      printf 'FAIL: not refused (%s): %q; exit %s: %s\n' "$mode" "$*" "$RC" "$ERRTXT"
-      exit 1
-    fi
-  done
+# as_json <args...> -- the args as one JSON list
+as_json() { python3 -c 'import json, sys; print(json.dumps(sys.argv[1:]))' "$@"; }
+
+# unchanged <label> <args...> -- codex gets the caller's args as typed; fresh and resumed
+unchanged() {
+  local label=$1
+  shift
+  passes "$label (fresh)" "$(as_json "$@")" "$@"
+  passes "$label (resume)" "$(as_json resume id "$@")" resume id "$@"
+}
+
+# refused_as_is <args...> -- exit 2 with the launcher's own single line, and codex never starts
+refused_as_is() {
+  launch "$@"
+  if [ "$RC" != 2 ] || [ "$(wc -l < "$WORK/err")" != 1 ] || [ -e "$CODEX_ARGV" ] ||
+     [[ $ERRTXT != 'spar-codex.sh: refused '* ]]; then
+    printf 'FAIL: not refused: %q; exit %s: %s\n' "$*" "$RC" "$ERRTXT"
+    exit 1
+  fi
   printf 'PASS: refused: %q\n' "$*"
 }
 
-# Another sandbox mode or approval policy, in each spelling that Codex takes.
-for flag in -s --sandbox; do
-  for value in workspace-write danger-full-access READ-ONLY 'read-only ' ''; do
-    refused prompt "$flag" "$value"
-    refused prompt "$flag=$value"
-  done
-  refused prompt "$flag"
-done
-refused prompt -sdanger-full-access
-for flag in -a --ask-for-approval; do
-  refused prompt "$flag" on-request
-  refused prompt "$flag=on-request"
-  refused prompt "$flag" NEVER
-done
-refused prompt -aon-request
+# refused <args...> -- the same, for a fresh call and for a resumed one
+refused() {
+  refused_as_is "$@"
+  refused_as_is resume 'session id' "$@"
+}
 
-# The flags that skip or replace both, and a config profile.
-for flag in --yolo --dangerously-bypass-approvals-and-sandbox --full-auto --approve-for-me; do
-  refused prompt "$flag"
-  refused "$flag" prompt
-done
-refused prompt -p loose
-refused prompt -ploose
-refused prompt -p=loose
-refused prompt --profile loose
-refused prompt --profile=loose
+# The calls in the reference files, taken from their text, reach codex in the order typed.
+# caller_line <file> <text in the line> -- sets CALL to the arguments of that spar-codex.sh call
+caller_line() {
+  local line
+  line=$(grep -F 'bin/spar-codex.sh ' "$SKILL_DIR/references/$1" | grep -F -- "$2") || true
+  [ -n "$line" ] && [ "$(wc -l <<< "$line")" = 1 ] ||
+    { printf 'FAIL: %s: not one call with %s\n' "$1" "$2"; exit 1; }
+  line=${line#*bin/spar-codex.sh }
+  eval "CALL=(${line%% < /dev/null*})"
+}
+# shellcheck disable=SC2034  # the lines from the reference files use these
+PROMPT=$'Find every "fault".\n--trust is not an option here' HANDOFF_PROMPT=$'You are\nreplaced' \
+  REPO_ROOT="$WORK/a repo" SESSION_ID=11-22 OLD_SID=33-44
+# shellcheck disable=SC2016  # the text of the reference file, not its value
+{
+  caller_line invoke.md '-C "$REPO_ROOT"'
+  passes 'caller: first round' "$(as_json "$PROMPT" -C "$WORK/a repo" --skip-git-repo-check \
+    --enable web_search_cached --json)" "${CALL[@]}"
+  caller_line invoke.md 'resume "$SESSION_ID"'
+  passes 'caller: later round' "$(as_json resume 11-22 "$PROMPT" --skip-git-repo-check \
+    --enable web_search_cached --json)" "${CALL[@]}"
+  caller_line auto-handoff.md 'resume "$OLD_SID"'
+  passes 'caller: handoff' "$(as_json resume 33-44 "$HANDOFF_PROMPT" --skip-git-repo-check \
+    --json)" "${CALL[@]}"
+}
 
-# A second -c for one of the two keys, or for a key that sets them another way.
-for setting in \
-  'sandbox_mode="workspace-write"' 'sandbox_mode=danger-full-access' 'sandbox_mode="READ-ONLY"' \
-  'sandbox_mode = "workspace-write"' $'\tsandbox_mode\t=danger-full-access' \
-  $'\xc2\xa0sandbox_mode=danger-full-access' 'sandbox_mode' \
-  'approval_policy="on-request"' 'approval_policy=untrusted' 'approval_policy = "Never"' \
-  'approval_policy.granular.rules=true' \
-  'default_permissions=":danger-full-access"' 'default_permissions = ":workspace"' \
-  'profile="loose"' ' profile = "loose"' 'profiles.loose.sandbox_mode="danger-full-access"'; do
-  refused prompt -c "$setting"
-  refused prompt "-c$setting"
-  refused prompt "-c=$setting"
-  refused prompt --config "$setting"
-  refused prompt "--config=$setting"
-done
-
-# Codex trims Unicode spaces from a key. None of them hides a profile, in any locale of the caller.
-nbsp=$'\xc2\xa0' em=$'\xe2\x80\x83' ideographic=$'\xe3\x80\x80'
+nbsp=$'\xc2\xa0' em=$'\xe2\x80\x83'
 for locale in C C.UTF-8; do
-  (
-    export LC_ALL=$locale
-    for name in profile profiles profiles.loose.model; do
-      for key in "$nbsp$name" "$em$name" "$ideographic$name" "$name$nbsp" "$name$em" \
-        "$name$ideographic" "$nbsp$ideographic$name" "$name$em$nbsp" "$em$nbsp$name$ideographic"; do
-        refused prompt -c "$key=\"loose\""
-        refused prompt "-c$key=\"loose\""
-        refused prompt --config "$key=\"loose\""
-        refused prompt "--config=$key=\"loose\""
-      done
+  export LC_ALL=$locale
+  printf 'locale %s\n' "$locale"
+
+  # Options that let something run outside the sandbox, or that no caller uses.
+  for option in --trust --dangerously-bypass-hook-trust --cloud --oss --worktree --last \
+    --ignore-rules --yolo --dangerously-bypass-approvals-and-sandbox --full-auto --approve-for-me \
+    --not-yet-known -h; do
+    refused prompt "$option"
+    refused "$option" prompt
+  done
+  for option in --remote --disable --add-dir --config-file --profile --model --image \
+    --output-last-message -m -i -o -p; do
+    refused prompt "$option" x
+    refused prompt "$option=x"
+  done
+  refused prompt -px
+  refused prompt -mx
+
+  # One feature only, and a value where the option needs one.
+  refused prompt --enable other
+  refused prompt --enable=other
+  refused prompt --enable web_search_cached,other
+  refused prompt --enable
+  refused prompt -C
+  refused prompt -C --trust
+  # Each option passes in one spelling only.
+  refused prompt -Cx
+  refused prompt -C=x
+  refused prompt --cd x
+  refused prompt --enable=web_search_cached
+  refused prompt --json=true
+  refused prompt --skip-git
+
+  # Another sandbox mode or approval policy, and a pin in a spelling that is not listed.
+  for flag in -s --sandbox; do
+    for value in workspace-write danger-full-access READ-ONLY 'read-only ' ''; do
+      refused prompt "$flag" "$value"
+      refused prompt "$flag=$value"
     done
-    refused prompt -c "profiles$nbsp.loose.model=x"
-    # A right pin inside a profile is still a profile.
-    refused prompt -c 'profiles.loose.sandbox_mode="read-only"'
-    refused prompt -c 'profiles.loose.approval_policy="never"'
-    # Such a space around the value of a pin never lets a loose value through.
-    for space in "$nbsp" "$em" "$ideographic"; do
-      refused prompt -c "sandbox_mode=$space\"danger-full-access\"$space"
-      refused prompt -c "approval_policy=$space\"on-request\"$space"
-    done
+    refused prompt "$flag"
+  done
+  for flag in -a --ask-for-approval; do
+    refused prompt "$flag" on-request
+    refused prompt "$flag=on-request"
+    refused prompt "$flag" NEVER
+    refused prompt "$flag"
+  done
+  refused prompt -sdanger-full-access
+  refused prompt -aon-request
+  refused prompt -sread-only
+  refused prompt --sandbox read-only
+  refused prompt --ask-for-approval=never
+  refused prompt -s read-only -s danger-full-access
 
-    # A key that only holds the word is no profile, and prompt text after -- is not judged.
-    for setting in model_profile=x my.profile_name=x "${nbsp}model_profile=x"; do
-      for start in '' 'resume id '; do
-        read -ra args <<< "${start}prompt"
-        for form in -c --config; do
-          json=$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1:]))' \
-            "${args[@]}" "$form" "$setting" "$form=$setting")
-          passes "$locale: ${start}$form $setting" "$json" "${args[@]}" "$form" "$setting" "$form=$setting"
-        done
-        json=$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1:]))' "${args[@]}" "-c$setting")
-        passes "$locale: ${start}-c$setting" "$json" "${args[@]}" "-c$setting"
-      done
-    done
-    json=$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1:]))' -- -c "${nbsp}profile=loose")
-    passes "$locale: profile after --" "$json" -- -c "${nbsp}profile=loose"
-    json=$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1:]))' \
-      resume id -- -c "${nbsp}profile=loose")
-    passes "$locale: profile after -- (resume)" "$json" resume id -- -c "${nbsp}profile=loose"
-  )
+  # Every setting but the pins and the effort, in each spelling that Codex takes.
+  for setting in 'notify=["x"]' notify=x 'mcp_servers.x.command="x"' 'mcp_servers={x={command="x"}}' \
+    'projects."/x".trust_level="trusted"' 'profile="x"' 'profiles.x.sandbox_mode="read-only"' \
+    'default_permissions=":workspace"' 'model="x"' 'hooks.x=1' \
+    'sandbox_mode="workspace-write"' sandbox_mode=danger-full-access 'sandbox_mode="READ-ONLY"' \
+    'sandbox_mode = "workspace-write"' sandbox_mode 'sandbox_mode="read-only' \
+    'approval_policy="on-request"' approval_policy=untrusted 'approval_policy.granular.rules=true' \
+    "${nbsp}notify=x" "notify$em=x" "${nbsp}sandbox_mode=read-only" "sandbox_mode$em=read-only" \
+    "sandbox_mode=${nbsp}read-only" "${em}model_reasoning_effort=high" ' sandbox_mode=read-only' \
+    model_reasoning_effort model_reasoning_effort= model_reasoning_effort.x=high \
+    'model_reasoning_effort=["high"]' $'model_reasoning_effort="high"\nnotify=["x"]' \
+    $'sandbox_mode=read-only\nnotify=["x"]' ''; do
+    refused prompt -c "$setting"
+    refused prompt "-c$setting"
+    refused prompt "-c=$setting"
+    refused prompt --config "$setting"
+    refused prompt "--config=$setting"
+  done
+  refused prompt -c
+  refused prompt -c -s read-only approval_policy=on-request
+
+  # An option stands where the prompt stands, or a word too many follows the prompt.
+  refused '-explain this'
+  refused $'--- a/file\n+++ b/file'
+  refused prompt second
+
+  # A lone word that codex exec takes as its own command, before or after the prompt.
+  for word in resume fork review help; do
+    refused_as_is --json "$word"
+    refused_as_is -C "$WORK" "$word" --json
+    refused_as_is prompt "$word"
+    unchanged "command word after --: $word" --json -- "$word"
+  done
+  for word in fork review help; do refused_as_is "$word"; done
+  passes 'command word as the resumed prompt' '["resume", "id", "review"]' resume id review
+
+  # A pin repeated with its value: a flag is dropped, since codex takes `-s` once.
+  for flag in '-s read-only' '-a never'; do
+    read -ra words <<< "$flag"
+    passes "repeated pin $flag (fresh)" '["prompt", "--json"]' prompt "${words[@]}" --json
+    passes "repeated pin $flag (resume)" '["resume", "id", "prompt", "--json"]' \
+      resume id prompt "${words[@]}" --json
+  done
+  for setting in sandbox_mode=read-only 'sandbox_mode="read-only"' "sandbox_mode='read-only'" \
+    'approval_policy="never"' approval_policy=never model_reasoning_effort=low \
+    'model_reasoning_effort="xhigh"' "model_reasoning_effort='low'"; do
+    unchanged "setting $setting" prompt -c "$setting"
+  done
+
+  # Prompt text is not judged: a positional prompt, one after --, or one on stdin.
+  unchanged 'text after --' --json -- --trust -c notify=x -m x --enable other "${nbsp}profile=x" -C
+  unchanged 'prompt that names options' 'use --yolo and -c sandbox_mode=danger-full-access'
+  unchanged 'prompt that is a setting' approval_policy=on-request
+  unchanged 'prompt with line breaks and quotes' $'a "b" \'c\'\n--trust\n\n$(d) `e`\n'
+  unchanged 'empty prompt' '' --json
+  unchanged 'prompt that starts with a command word' 'review this change'
+  unchanged 'prompt on stdin' -
 done
-
-# A loose value after a right one, and a -c whose value shows only once the repeated pin is dropped.
-refused prompt -s read-only -s danger-full-access
-refused prompt -c 'sandbox_mode="read-only"' -c 'sandbox_mode="workspace-write"'
-refused prompt -c -s read-only approval_policy=on-request
-refused prompt --config --sandbox=read-only approval_policy=on-request
-
-# The refusal stays one line when the argument holds a newline.
-refused prompt -c $'sandbox_mode=\n"workspace-write"'
-
-# The right value repeated by the caller passes. A repeated -s is dropped: codex refuses two.
-for spelling in '-s read-only' '--sandbox read-only' -sread-only -s=read-only --sandbox=read-only \
-  '-a never' --ask-for-approval=never; do
-  read -ra words <<< "$spelling"
-  passes "repeated pin $spelling (fresh)" '["prompt", "--json"]' prompt "${words[@]}" --json
-  passes "repeated pin $spelling (resume)" '["resume", "id", "prompt", "--json"]' \
-    resume id prompt "${words[@]}" --json
-done
-for setting in sandbox_mode=read-only 'sandbox_mode="read-only"' "sandbox_mode = 'read-only' " \
-  'approval_policy="never"' 'approval_policy = never'; do
-  json=$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1:]))' resume id prompt -c "$setting")
-  passes "repeated setting $setting" "$json" resume id prompt -c "$setting"
-done
-
-# Prompt text is not judged: a positional prompt, one after --, or one on stdin.
-passes 'prompt that names the flags' '["use --yolo and -c sandbox_mode=danger-full-access"]' \
-  'use --yolo and -c sandbox_mode=danger-full-access'
-passes 'prompt that is a setting' '["approval_policy=on-request"]' approval_policy=on-request
-passes 'flag after --' '["--json", "--", "--yolo"]' --json -- --yolo
-passes 'sandbox flag after --' '["resume", "id", "--", "-s danger-full-access"]' \
-  resume id -- '-s danger-full-access'
-passes 'prompt on stdin' '["-"]' - <<< '--yolo -s danger-full-access'
+unset LC_ALL
 passes 'no arguments' '[]'
-
-# Other options and their values reach codex as they are.
-passes 'other settings' '["-m", "other", "-c", "model_verbosity=\"low\"", "--enable", "web_search_cached", "p"]' \
-  -m other -c 'model_verbosity="low"' --enable web_search_cached p
 
 # A path is passed on as typed; the launcher neither resolves nor expands it.
 mkdir -p "$WORK/real" "$WORK/a \"b\" 'c'" "$WORK/closed/inside"
@@ -242,6 +273,5 @@ trap 'chmod 700 "$WORK/closed"; rm -rf "$WORK"' EXIT
 # shellcheck disable=SC2088  # the unexpanded ~ is the case under test
 for path in "$WORK/dangling" "$WORK/loop-a" "$WORK/dir-link" '~/project' ../relative/dir \
   "$WORK/a \"b\" 'c'" "$WORK/closed/inside" "$WORK/none-*"; do
-  json=$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1:]))' prompt -C "$path" -o "$path")
-  passes "path as typed: ${path#"$WORK/"}" "$json" prompt -C "$path" -o "$path"
+  unchanged "path as typed: ${path#"$WORK/"}" prompt -C "$path"
 done
