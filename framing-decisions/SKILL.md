@@ -31,11 +31,16 @@ it; with no owning Persona, ask the owner.
    settle, an earlier word of the owner.
 7. **Facts and hands**: the owner's calendar, taste, memory, body at a machine.
 
-- **None of the seven, and not filed:** the seat decides now and logs it. No menu.
+- **None of the seven, and not filed:** the seat decides now and logs it. No menu. But a
+  manager unsure of the technical answer asks the plane's owning Persona, who settles it, never the
+  owner.
 - **One of the seven:** it is the owner's. Go on with step 2.
 - **Not sure if it is one of the seven, and it can be undone:** the seat decides.
 - **Not sure if it is one of the seven, and it cannot be undone, or you cannot find out:** it is the
   owner's.
+- **It stood on a `needs-me` list the owner got:** doubt never takes it back; ask it. It leaves only
+  when done, or when a new fact shows clearly that it needs none of the seven. Tell the owner in one
+  line; if not done, decide it, or follow "Already filed".
 
 Money spent, and a thing sent outside or shown across a wall, never count as undone, even if taken
 back later.

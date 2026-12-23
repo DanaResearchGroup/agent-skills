@@ -51,7 +51,8 @@ Walled work (a confidential area): write only the count and the owning seat, as
   for the hub. On any other refusal (for example, a plane whose files never leave the hub), write
   no file anywhere else; the line's **Where** is `guide not placed: <the refusal line>`.
 - A decision goes to [`ask-me`](../ask-me/SKILL.md). Its line says `menu in this tab`, and you ask
-  the menu in this same reply, after the list.
+  the menu in this same reply, after the list, also for an item that you kept because you could not
+  judge it.
 
 ## 5. Write each line
 

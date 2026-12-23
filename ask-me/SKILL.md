@@ -32,7 +32,8 @@ Drop anything that fails one of these — asking it spends the user's attention 
 - **It is the seat's own.** Only in a seat (a PM manager or a Persona): run [the mandate
   test](../framing-decisions/SKILL.md#the-mandate-test) on every item. An item that needs nothing
   only the owner has, and is not filed in the plane's record, is yours: decide it, log it, and name
-  it in the report (§4). In any other session, the user's choices are asked as before.
+  it in the report (§4). An item from a `needs-me` list is asked, unless a new fact takes it off, as
+  the test says. In any other session, the user's choices are asked as before.
 
 ## 3. Order
 
@@ -47,10 +48,11 @@ answer is withdrawn by the session lane and written to the seat's open-questions
 `<pm-root>/.pm/open-questions.md` in a PM plane, `<seat root>/messages/open-questions.md` in
 a Persona seat (cwd under `~/Persona/<name>/`). Before anything else, list it:
 `~/.claude/skills/session-lane/bin/open-questions --list` (it finds the seat's file from the
-cwd; `--file <path>` names it). Run the mandate test (§2) on each entry. An entry that is the
-seat's own: decide it afresh, log the decision, then remove the entry. Ask every other entry
-through `framing-decisions`, with the options it records. A recommendation in it is the seat's own:
-it may be the recommended option, it is never an answer, so never log it as the owner's yes.
+cwd; `--file <path>` names it). Run the mandate test (§2), with its rule for a listed item, on
+each entry. An entry that is the seat's own: decide it afresh, log the decision, then remove the
+entry. Ask every other entry through `framing-decisions`, with the options it records. A
+recommendation in it is the seat's own: it may be the recommended option, it is never an answer, so
+never log it as the owner's yes.
 Remove each asked entry as soon as it is asked, whatever the answer:
 `open-questions --remove <id>`. Without the tool, read the file and delete the asked entry's
 block, from `<!-- open-question <id> -->` through `<!-- /open-question <id> -->`.
