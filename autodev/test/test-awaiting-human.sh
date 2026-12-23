@@ -162,6 +162,39 @@ assert_eq "footer text quoted higher up in the transcript is not" \
   "$( . "$BIN/mux-lib.sh"; mux_text_awaiting_human < "$FX/idle-after-answer.txt"; echo $?)" 1
 sandbox_rm
 
+echo "== the cursor row: a plain space or U+00A0 after ❯ (I-1047) =="
+# menu-cursor-space.txt is the option rows of a real single-select, cut below
+# option 3 and with no footer, so the cursor row alone marks it open (as on
+# the "Review your answers" screen). Its twin has U+00A0 after ❯, as Claude
+# Code draws after the composer's ❯ (I-1046). Neither grep nor mawk counts
+# U+00A0 as [[:space:]], in any locale, so the twin once read as no menu.
+NBSP=$(printf '\302\240')
+DRAFT="❯${NBSP}retry 3 times then stop"
+setup
+# Each check runs with LC_ALL=$1 as a prefix assignment, which bash exports to
+# the grep and awk that mux-lib.sh runs inside the function.
+awaiting_in() { ( . "$BIN/mux-lib.sh"; LC_ALL=$1 mux_text_awaiting_human; echo $? ); }
+cursor_rows_in() {
+  ( . "$BIN/mux-lib.sh"
+    LC_ALL=$1 MUX_AWAIT_CURSOR_RE="$MUX_AWAIT_CURSOR_RE" \
+      awk '$0 ~ ENVIRON["MUX_AWAIT_CURSOR_RE"] { n++ } END { print n + 0 }' )
+}
+for loc in C C.UTF-8 "${LANG:-C}"; do
+  for fx in menu-cursor-space menu-cursor-nbsp; do
+    assert_eq "$fx is awaiting the human (LC_ALL=$loc)" "$(awaiting_in "$loc" < "$FX/$fx.txt")" 0
+  done
+  assert_eq "a typed draft after ❯ and U+00A0, no N. row, is not (LC_ALL=$loc)" \
+    "$(sed "s/^❯ .*/$DRAFT/" "$FX/composer-typed.txt" | awaiting_in "$loc")" 1
+  # The awk path (terminal_footer) reads the same pattern from ENVIRON.
+  assert_eq "awk matches the U+00A0 cursor row (LC_ALL=$loc)" \
+    "$(cursor_rows_in "$loc" < "$FX/menu-cursor-nbsp.txt")" 1
+  assert_eq "awk does not match the U+00A0 draft (LC_ALL=$loc)" \
+    "$(printf '%s\n' "$DRAFT" | cursor_rows_in "$loc")" 0
+done
+assert_eq "the twin differs from the capture only in U+00A0 after ❯" \
+  "$(sed "s/^❯${NBSP}/❯ /" "$FX/menu-cursor-nbsp.txt" | cmp -s - "$FX/menu-cursor-space.txt"; echo $?)" 0
+sandbox_rm
+
 echo "== the gate: herdr status + screen, failing safe =="
 # The incident shape: herdr calls the pane idle (or blocked) while a menu is open.
 setup; screen single-select
