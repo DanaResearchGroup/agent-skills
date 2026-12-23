@@ -23,7 +23,7 @@ refuse() {
 setting_passes() {
   [[ $1 = *=* ]] || return 1
   local key=${1%%=*} value=${1#*=}
-  case "$value" in \"*\"|\'*\') value=${value:1:-1} ;; esac
+  case "$value" in \"*\"|\'*\') value=${value#?}; value=${value%?} ;; esac
   case "$key" in
     sandbox_mode) [ "$value" = read-only ] ;;
     approval_policy) [ "$value" = never ] ;;
@@ -95,5 +95,9 @@ if [ -x "$ladder" ] && resolved=$("$ladder" resolve "${SPAR_TIER:-review}" 2>/de
     esac
   fi
 fi
-exec "${command_args[@]}" "${model_args[@]}" -c "model_reasoning_effort=\"$effort\"" \
-  -c 'approval_policy="never"' "${caller_args[@]}"
+# Bash before 4.4 (macOS has 3.2) calls an empty array unbound under `set -u`: join it only when it
+# holds a word.
+[ ${#model_args[@]} -eq 0 ] || command_args+=("${model_args[@]}")
+command_args+=(-c "model_reasoning_effort=\"$effort\"" -c 'approval_policy="never"')
+[ ${#caller_args[@]} -eq 0 ] || command_args+=("${caller_args[@]}")
+exec "${command_args[@]}"

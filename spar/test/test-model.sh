@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Exercise the real launcher with isolated resolver and Codex stubs.
+# The checks for Bash 3.2 (macOS) read the text of the launcher; they do not run the old shell.
 set -euo pipefail
 SKILL_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 WORK=$(mktemp -d)
@@ -63,6 +64,39 @@ printf 'review\tcodex\tignored-model\tlow\n'
 exit 1
 STUB
 check 'resolver failure' '' high
+
+# Bash 3.2 does not know a negative substring length: "${value:1:-1}" stops the launcher there.
+negative_length='\$\{[^:}]+:((\$\{[^}]*\}|[^:{}=?+-])(\$\{[^}]*\}|[^:{}])*)?:[[:space:]]*-'
+# shellcheck disable=SC2016  # the text of an expansion, not its value
+{
+  for sample in '${value:1:-1}' '${value: 1 : -1}' '${value::-1}' '${value:${#cut}:-1}' \
+    '${words[0]:1:-1}'; do
+    grep -qE "$negative_length" <<< "$sample" ||
+      { printf 'FAIL: the check misses %s\n' "$sample"; exit 1; }
+  done
+  for sample in '${1:-}' '${TIER:-a:-b}' '${value:1:2}' '${value: -1}' '${value#?}' \
+    '${value:${cut:-1}}'; do
+    ! grep -qE "$negative_length" <<< "$sample" ||
+      { printf 'FAIL: the check wrongly finds %s\n' "$sample"; exit 1; }
+  done
+}
+if found=$(grep -nE "$negative_length" "$SKILL_DIR/bin/spar-codex.sh"); then
+  printf 'FAIL: negative substring length in spar-codex.sh: %s\n' "$found"
+  exit 1
+fi
+printf 'PASS: no negative substring length\n'
+
+# Before 4.4, Bash calls an empty array unbound under `set -u`. Only command_args always holds a
+# word; each line that expands another array checks its length first.
+# shellcheck disable=SC2016  # the text of an expansion, not its value
+if found=$(grep -nE '\$\{[a-z_]+\[@\]\}' "$SKILL_DIR/bin/spar-codex.sh" |
+  sed 's/"${command_args\[@\]}"//g' |
+  grep -E '\$\{[a-z_]+\[@\]\}' |
+  grep -vE '\[ \$\{#([a-z_]+)\[@\]\} -eq 0 \] \|\| command_args\+=\("\$\{\1\[@\]\}"\)$'); then
+  printf 'FAIL: array expanded without a length check in spar-codex.sh: %s\n' "$found"
+  exit 1
+fi
+printf 'PASS: no array expanded without a length check\n'
 
 # The two pins, and the short list of options that a caller may pass.
 
@@ -246,7 +280,8 @@ for locale in C C.UTF-8; do
       resume id prompt "${words[@]}" --json
   done
   for setting in sandbox_mode=read-only 'sandbox_mode="read-only"' "sandbox_mode='read-only'" \
-    'approval_policy="never"' approval_policy=never model_reasoning_effort=low \
+    'approval_policy="never"' "approval_policy='never'" approval_policy=never \
+    model_reasoning_effort=low \
     'model_reasoning_effort="xhigh"' "model_reasoning_effort='low'"; do
     unchanged "setting $setting" prompt -c "$setting"
   done
