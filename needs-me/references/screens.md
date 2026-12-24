@@ -7,7 +7,7 @@ Read only panes whose IDs you hold in your own records:
 - a Persona: the pane IDs of its managers in its own records, and those of their workers in each
   manager's dispatch record.
 
-Two commands of the `herdr` skill for each pane, each as its own Bash call:
+Two commands of the `herdr` skill for each pane that is not walled, each as its own Bash call:
 
 - `herdr pane get <id>`: its terminal ID (`terminal_id`), its state (`agent_status`) and the tab's
   name. When it prints no tab name, `herdr tab get <its tab_id>` prints that one tab;
@@ -34,7 +34,8 @@ cat "${AUTODEV_HOME:-$HOME/agents}/lane/registry/owned.w4%3Ap9.json"
 ```
 
 Read a record only for a pane ID that you hold, and never list that folder. In this order: the
-record, then `pane get`, then the screen. A record that already fails needs no `pane get`.
+walled test (the end of this section), the record, then `pane get`, then the screen. A record that
+already fails needs no `pane get`.
 
 - **In scope, read its screen:** the record's `owner.pane` is your pane ID (for a Persona: also that
   of a manager in its scope), and its `terminal` is the terminal ID that `pane get` prints for
@@ -48,7 +49,9 @@ record, then `pane get`, then the screen. A record that already fails needs no `
 Do this check before every screen read, with the record and `pane get` again for a second look. The
 `session-lane` skill, section "Answer a menu in a pane you own", says who writes the record.
 
-A walled session that is in your scope is a count, in `not read`: open no screen of it.
+A walled session that is in your scope (your own record says so, before any call) is a count, in
+`not read`: open no screen of it, and run no `herdr pane get` on it either, because that call prints
+the pane's folder.
 
 ## The screens
 
