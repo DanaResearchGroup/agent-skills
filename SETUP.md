@@ -192,14 +192,20 @@ must print `guard: set`.
   its place, to the same channel and thread, and tells the reader to look at the
   seat or job that waits. The helper still prints `OK` and exits `0`; one line on
   standard error says that the text was held back.
-- Any other exit code, a program that does not start, no answer in 10 seconds or
-  a broken `guard.conf` also holds the text back.
+- Any other exit code, a program that does not start, no answer in 10 seconds, no
+  place for the program's temp folder or a broken `guard.conf` also holds the
+  text back.
 - Each text held back appends one JSON line to `state/slack-held.jsonl`, beside
   the unposted log: time, calling program, reason (`hit`, `cannot-judge`) and
   message length, never the text.
 - The file is found through the user database, not `$HOME`, and the program runs
-  in `/` with only `HOME`, `LANG` and `PATH` set, so a caller cannot switch the
-  check off. Use absolute paths or `~` in the program.
+  in `/` with only `HOME`, `LANG`, `PATH` and `TMPDIR` set, so a caller cannot
+  switch the check off. Use absolute paths or `~` in the program.
+- `TMPDIR` is a folder of the program's own for the call, removed after it; the
+  program should keep its temp files there.
+- That folder is made in the caller's own `TMPDIR`, else in the system's temp
+  folder. A caller that points `TMPDIR` at a bad place gets the neutral line: the
+  check is against mistakes, not against a caller who works to hide a word.
 - With no `guard.conf`, no check runs. The check does not see a word that your
   program does not know, a program that talks to Slack without this helper, or a
   `guard.conf` that somebody removed (`--guard-status` then prints `guard: none`).
