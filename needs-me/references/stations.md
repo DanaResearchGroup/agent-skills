@@ -1,8 +1,9 @@
 # Look at a station
 
-`factory-machine get PEERS` prints the machine list. `NAME` below is one account on one machine:
-`lmf1` and `lmf2` on LMF, `ol` on OL. A listed machine that has no `NAME` here is `not read`; when
-`get PEERS` fails, all stations are.
+`factory-machine get PEERS` prints the machine list. `NAME` below is the ssh name of one account on
+one station, from this machine's own station list (the owner's file for the `factory-machine`
+skill). A station with no such row is `not read`: do not guess a name. When `get PEERS` fails, all
+are.
 
 Each call works only as ONE standalone Bash call: no pipe, `;` or `$(…)` on this side, and the
 options after the host name. Copy the text as it stands and change only `NAME`, `SESSION` and
@@ -34,22 +35,24 @@ ssh NAME -o BatchMode=yes -o ConnectTimeout=6 -o ServerAliveInterval=4 -o Server
 ssh NAME -o BatchMode=yes -o ConnectTimeout=6 'timeout 5 ~/.local/bin/herdr --session SESSION pane read PANE_ID --source visible --lines 40'
 ```
 
-- Open the screen only of a pane whose folder is in your own scope: your plane's folder or a
-  worktree of it, whatever the workspace. Every other pane is a count.
+- Scope is ownership here too, never the folder. The owner records of this machine do not cover a
+  station: its pane IDs can be the same as yours. Open the screen only of a pane that the records of
+  your plane (for a Persona, of a plane in its scope) name as their own session on that account.
+  Every other pane is a count.
 - Filter the pane list by the wall list of the machine you type on (the `session-lane` skill's). A
   walled pane is a count.
-- A pane on `ol` is a count only: no name, no screen.
+- A pane on OL is a count only: no name, no screen.
 
 Judge the screen by the table in [the screens](screens.md). You cannot free a session there: only
 the owner's hands can, which is one of the seven. So each kind that you would free first here is a
-line now, a menu that you could answer here too, and §2 keeps it. Only a usage limit that resets
-within a day is not. **Where** starts with the machine and the account.
+line now, a menu that you could answer here too, and the mandate test keeps it. Only a usage limit
+that resets within a day is not. **Where** starts with the machine and the account.
 The pane list has no tab name: write the last part of the pane's folder.
 
 ## Agent processes, also outside herdr
 
 Make this call too, whatever the pane call gave. A login on LMF sees all its accounts, so one call
-covers it. Make one more for `ol`.
+covers it. Make one more for OL.
 
 ```bash
 ssh NAME -o BatchMode=yes -o ConnectTimeout=10 'uname -n; date -u "+%FT%TZ"; ps -eo user=,pid=,etimes=,tty=,comm=,args= | awk "{a=\$6; b=\$7; sub(/.*\\//,\"\",a); sub(/.*\\//,\"\",b); if (a ~ /^(claude|codex|herdr|tmux)/ || (a==\"node\" && b ~ /^(claude|codex)/)) {n++; print \$1, \$2, \$3 \"s\", \$4, a}} END {print \"agent processes:\", n+0}"'
@@ -60,8 +63,8 @@ A good read is exit 0 AND a last line `agent processes: N`; anything else is `no
 because they can hold a prompt. The clock of a station can be wrong: use the age column, not its
 time of day.
 
-An agent process with no herdr server beside it, for the same account, runs outside herdr: one line
-for the owner, by account and age.
+An agent process with no herdr server beside it, for the same account, runs outside herdr: one item
+for the owner, by account and age, which §2 cuts as any other.
 
 ## The last line of the reply
 
@@ -69,5 +72,4 @@ For each machine, write the number of agent panes over its accounts, or `no serv
 account said so. What gave no good read goes after `not read:`, by machine, account and session. A
 machine that showed no pane and has an account with no good read stands only there, with no number.
 Panes that you counted and did not open go there too, as a count:
-`not read: 2 panes of other seats on LMF`. Only a station gets such a count: on this machine, other
-seats' sessions stay out of the reply.
+`not read: 2 panes of other seats on LMF`.
