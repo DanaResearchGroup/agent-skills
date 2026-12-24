@@ -43,16 +43,23 @@ By fan-out, not by the order you happened to write them down. First the decision
 
 Run this section ONLY when the user explicitly invoked `/ask-me` or explicitly asked to be asked the PM's questions. Never run it when the model invoked ask-me automatically (e.g. before ending a message).
 
-**Open questions file, first.** A question menu (`AskUserQuestion`) left 30 minutes with no
-answer is withdrawn by the session lane and written to the seat's open-questions file:
+**Open questions file, first.** The session lane writes a question menu (`AskUserQuestion`) that
+has no answer to the seat's open-questions file, and withdraws it from the screen after 30 minutes:
 `<pm-root>/.pm/open-questions.md` in a PM plane, `<seat root>/messages/open-questions.md` in
 a Persona seat (cwd under `~/Persona/<name>/`). Before anything else, list it:
 `~/.claude/skills/session-lane/bin/open-questions --list` (it finds the seat's file from the
-cwd; `--file <path>` names it). Run the mandate test (§2), with its rule for a listed item, on
-each entry. An entry that is the seat's own: decide it afresh, log the decision, then remove the
-entry. Ask every other entry through `framing-decisions`, with the options it records. A
-recommendation in it is the seat's own: it may be the recommended option, it is never an answer, so
-never log it as the owner's yes.
+cwd; `--file <path>` names it). The entry's status row says which of two kinds it is, and so does
+`state` in `--list --json`:
+
+- **Open** (the row starts with `Open in pane` and the pane id; `"state": "open"`): the menu still
+  stands on a screen. Ask no second menu for it and do not remove it: the lane does that after the
+  answer. Tell the owner to answer it in that tab, by the tab's name.
+- **Withdrawn** (`"state": "withdrawn"`, and any entry that is not open): the rest of this passage.
+
+Run the mandate test (§2), with its rule for a listed item, on each withdrawn entry. An entry that is
+the seat's own: decide it afresh, log the decision, then remove the entry. Ask every other withdrawn
+entry through `framing-decisions`, with the options it records. A recommendation in it is the seat's
+own: it may be the recommended option, it is never an answer, so never log it as the owner's yes.
 Remove each asked entry as soon as it is asked, whatever the answer:
 `open-questions --remove <id>`. Without the tool, read the file and delete the asked entry's
 block, from `<!-- open-question <id> -->` through `<!-- /open-question <id> -->`.
