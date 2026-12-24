@@ -1,39 +1,49 @@
 #!/usr/bin/env python3
 """Tests for bin/cc-slack-post.py: where the channel comes from, the no-channel
-exit, the unposted log, the once-a-day notice and the count (I-441).
+exit, the unposted log, the once-a-day notice and the count (I-441), and the
+text check that stands before every send (I-1296).
 
 Every run is a subprocess with a hand-built environment: a fixture HOME,
 CLAUDE_CONFIG_DIR, AUTODEV_HOME and token file, never a copy of os.environ.
 Nothing reaches Slack: CC_SLACK_API_URL points at a loopback server this test
 owns, and http(s)_proxy point at a closed loopback port, so even a poster that
 ignored CC_SLACK_API_URL (official/main does) cannot reach slack.com.
+CC_SLACK_GUARD_CONF names a fixture path in every run, so the result never
+depends on a text check that the machine under test has set.
 """
+import ast
 import datetime
 import http.server
 import importlib.util
 import json
 import os
+import pwd
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 POSTER = os.path.join(os.path.dirname(HERE), "cc-slack-post.py")
 NO_CHANNEL = 78
 DEAD = "http://127.0.0.1:9"   # discard port: nothing listens, connect fails fast
+NEUTRAL = ("⚠️ A line for you was held back by this machine's text check. "
+           "Look at the seat or job that waits for you; the local log has the time.")
 
 
 class FakeSlack(http.server.BaseHTTPRequestHandler):
-    """chat.postMessage stand-in; records each request's JSON body."""
+    """chat.postMessage stand-in; records each request's body, raw and as JSON."""
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        self.server.bodies.append(body)
         self.server.hits.append(json.loads(body or b"{}"))
         reply = json.dumps(self.server.reply).encode()
-        self.send_response(200)
+        self.send_response(*self.server.status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(reply)))
         self.end_headers()
@@ -63,9 +73,12 @@ class PosterCase(unittest.TestCase):
             f.write("xoxb-test-not-a-real-token\n")
         self.server = http.server.HTTPServer(("127.0.0.1", 0), FakeSlack)
         self.server.hits = []
+        self.server.bodies = []
+        self.server.status = (200, "OK")
         self.server.reply = {"ok": True, "ts": "1700000000.000100"}
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.api = "http://127.0.0.1:%d/api/chat.postMessage" % self.server.server_port
+        self.guard_conf = os.path.join(self.tmp, "guard.conf")   # absent: no check is set
 
     def tearDown(self):
         self.server.shutdown()
@@ -86,6 +99,7 @@ class PosterCase(unittest.TestCase):
             "AUTODEV_HOME": self.agents,
             "CC_SLACK_TOKEN_FILE": self.token,
             "CC_SLACK_API_URL": self.api,
+            "CC_SLACK_GUARD_CONF": self.guard_conf,
             "CC_SLACK_CALLER": "poster-test",
             "http_proxy": DEAD, "https_proxy": DEAD,
             "HTTP_PROXY": DEAD, "HTTPS_PROXY": DEAD,
@@ -503,6 +517,568 @@ class Count(PosterCase):
     def test_bad_since(self):
         r = self.run_poster("--unposted", "--since", "last tuesday")
         self.assertEqual(r.returncode, 2)
+
+
+# Runs the poster in a fresh interpreter through its own main(), with two things
+# a plain run cannot give: module constants set for the test (a short time
+# limit), and a list of the files opened and the programs started, as Python's
+# audit events report them.
+DRIVER = """
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("cc_slack_post", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+for name, value in json.loads(sys.argv[2]).items():
+    setattr(mod, name, value)
+seen = []
+STARTS = ("subprocess.Popen", "os.fork", "os.forkpty", "os.exec", "os.posix_spawn", "os.spawn", "os.system")
+def hook(event, args):
+    if event in STARTS:
+        seen.append(["start", event])
+    elif event == "open":
+        seen.append(["open", str(args[0])])
+sys.addaudithook(hook)
+code = mod.main(sys.argv[4:])
+events = list(seen)
+with open(sys.argv[3], "w") as f:
+    json.dump(events, f)
+sys.exit(code)
+"""
+
+
+class GuardCase(PosterCase):
+    """A check program and its setting file, both invented by the test."""
+
+    TEXT = "the quokka report is ready"
+
+    def program(self, body, name="check it", interpreter="/bin/sh"):
+        path = os.path.join(self.tmp, name)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("#!%s\n%s\n" % (interpreter, body))
+        os.chmod(path, 0o755)
+        return path
+
+    def python_program(self, body, name="check it"):
+        return self.program(body, name, sys.executable + " -I")
+
+    def set_guard(self, content):
+        with open(self.guard_conf, "wb") as f:
+            f.write(content if isinstance(content, bytes) else content.encode("utf-8"))
+
+    def use(self, path):
+        self.set_guard("# this machine's check\n\ncheck %s\n" % path)
+
+    def send(self, *args, **extra):
+        extra.setdefault("CC_SLACK_CHANNEL", "CENV")
+        return self.run_poster(*(args or (self.TEXT,)), **extra)
+
+    def drive(self, *args, constants=None, **extra):
+        extra.setdefault("CC_SLACK_CHANNEL", "CENV")
+        out = os.path.join(self.tmp, "events.json")
+        r = subprocess.run(
+            [sys.executable, "-B", "-c", DRIVER, POSTER, json.dumps(constants or {}), out, *args],
+            env=self.env(**extra), capture_output=True, text=True, timeout=60)
+        with open(out) as f:
+            return r, json.load(f)
+
+    @property
+    def held_log(self):
+        return os.path.join(self.agents, "state", "slack-held.jsonl")
+
+    def held_lines(self):
+        try:
+            with open(self.held_log, encoding="utf-8") as f:
+                return [json.loads(x) for x in f]
+        except FileNotFoundError:
+            return []
+
+    def assert_nowhere(self, word, r):
+        self.assertNotIn(word, r.stdout + r.stderr)
+        for path in (self.log, self.held_log):
+            if os.path.exists(path):
+                with open(path, encoding="utf-8") as f:
+                    self.assertNotIn(word, f.read(), path)
+        for body in self.server.bodies:
+            self.assertNotIn(word, body.decode("utf-8"))
+
+    def assert_held(self, r, reason, text=None, thread=None):
+        """The neutral line went out once in place of the text; all else as ever."""
+        text = self.TEXT if text is None else text
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout, "OK\n1700000000.000100\n")
+        said = {"hit": "hit", "cannot-judge": "cannot judge"}[reason]
+        self.assertEqual(r.stderr, "cc-slack-post: the text check held this text back (%s)\n" % said)
+        want = {"channel": "CENV", "text": NEUTRAL}
+        if thread:
+            want.update(thread_ts=thread, reply_broadcast=True)
+        self.assertEqual(self.server.hits, [want])
+        rec, = self.held_lines()
+        self.assertEqual(sorted(rec), ["caller", "message_len", "reason", "ts"])
+        self.assertRegex(rec["ts"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+        self.assertEqual((rec["caller"], rec["reason"], rec["message_len"]), ("poster-test", reason, len(text)))
+        self.assertEqual(os.stat(self.held_log).st_mode & 0o777, 0o600)
+        self.assertEqual(self.log_lines(), [])
+        self.assert_nowhere(text, r)
+
+    def forget(self):
+        """Empty the server and the logs between the subtests of one test."""
+        del self.server.hits[:], self.server.bodies[:]
+        for path in (self.held_log, self.log):
+            if os.path.exists(path):
+                os.unlink(path)
+
+
+class GuardNotSet(GuardCase):
+    def test_body_is_as_before_and_no_child_starts(self):
+        r, events = self.drive("hello é", constants={})
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "OK\n1700000000.000100\n", ""))
+        r2, events2 = self.drive("hello é", "1700000000.000001")
+        self.assertEqual((r2.returncode, r2.stderr), (0, ""))
+        self.assertEqual(self.server.bodies, [
+            b'{"channel": "CENV", "text": "hello \\u00e9"}',
+            b'{"channel": "CENV", "text": "hello \\u00e9", '
+            b'"thread_ts": "1700000000.000001", "reply_broadcast": true}'])
+        self.assertEqual([e for e in events + events2 if e[0] == "start"], [])
+        self.assertFalse(os.path.exists(self.held_log))
+        # The list does see a child when a check is set, so "none" above says something.
+        self.use(self.program("exit 0"))
+        _, events = self.drive("hello")
+        self.assertEqual([e for e in events if e[0] == "start"], [["start", "subprocess.Popen"]])
+
+
+class GuardClear(GuardCase):
+    def test_same_bytes_reach_program_and_server(self):
+        got = os.path.join(self.tmp, "got")
+        self.use(self.python_program(
+            "import sys\nopen(%r, 'wb').write(sys.stdin.buffer.read())\n"
+            "sys.exit(0 if len(sys.argv) == 1 else 3)" % got))
+        text = ("🦘 \"double\" 'single' `tick` $HOME \\n\nnext line é " + "x" * 4000)[:4000]
+        self.assertEqual(len(text), 4000)
+        for thread in (None, "1700000000.000001"):
+            with self.subTest(thread=thread):
+                self.forget()
+                r = self.send(text, *([thread] if thread else []))
+                self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "OK\n1700000000.000100\n", ""))
+                with open(got, "rb") as f:
+                    self.assertEqual(f.read(), text.encode("utf-8"))
+                want = {"channel": "CENV", "text": text}
+                if thread:
+                    want.update(thread_ts=thread, reply_broadcast=True)
+                self.assertEqual(self.server.bodies, [json.dumps(want).encode("utf-8")])
+                self.assertFalse(os.path.exists(self.held_log))
+
+    def test_program_that_reads_nothing_does_not_hang(self):
+        self.use(self.program("exit 0"))
+        text = "y" * 120000   # more than a pipe holds
+        r = self.send(text)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([h["text"] for h in self.server.hits], [text])
+        self.use(self.program("exit 1"))
+        self.forget()
+        self.assert_held(self.send(text), "hit", text=text)
+
+
+class GuardHolds(GuardCase):
+    def test_hit(self):
+        self.use(self.program("if grep -q quokka; then exit 1; fi; exit 0"))
+        for thread in (None, "1700000000.000001"):
+            with self.subTest(thread=thread):
+                self.forget()
+                r = self.send(self.TEXT, *([thread] if thread else []))
+                self.assert_held(r, "hit", thread=thread)
+                self.assert_nowhere("quokka", r)
+        self.forget()
+        r = self.send("the wombat report is ready")
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertEqual([h["text"] for h in self.server.hits], ["the wombat report is ready"])
+
+    def test_program_that_cannot_judge(self):
+        folder = os.path.join(self.tmp, "a folder")
+        os.makedirs(folder)
+        plain = self.program("exit 0", name="not executable")
+        os.chmod(plain, 0o644)
+        no_interpreter = self.program("exit 0", name="no interpreter", interpreter="/nonexistent/sh")
+        no_format = os.path.join(self.tmp, "no format")
+        with open(no_format, "w") as f:
+            f.write("exit 0\n")
+        os.chmod(no_format, 0o755)
+        cases = {
+            "exit 2": self.program("cat >/dev/null; exit 2", name="exit 2"),
+            "exit 127": self.program("exit 127", name="exit 127"),
+            "exit 255": self.program("exit 255", name="exit 255"),
+            "signal": self.program("kill -TERM $$", name="signal"),
+            "signal 1": self.program("kill -HUP $$", name="signal 1"),
+            "not executable": plain,
+            "no interpreter": no_interpreter,
+            "no format": no_format,
+            "missing": os.path.join(self.tmp, "missing"),
+            "folder": folder,
+            "a megabyte": self.python_program(
+                "import os, sys\nfor _ in range(16):\n"
+                "    os.write(1, b'z' * 65536); os.write(2, b'z' * 65536)\nsys.exit(3)", name="a megabyte"),
+        }
+        for name, path in cases.items():
+            with self.subTest(name):
+                self.forget()
+                self.use(path)
+                start = time.monotonic()
+                self.assert_held(self.send(), "cannot-judge")
+                self.assertLess(time.monotonic() - start, 8)
+
+    def test_no_answer_in_time_kills_program_and_children(self):
+        # The program and its child hold a FIFO open for writing. The reader
+        # sees its end only when both are gone, so no process table is read.
+        fifo = os.path.join(self.tmp, "alive")
+        os.mkfifo(fifo)
+        self.use(self.program("exec 9>'%s'\necho up >&9\nsleep 300 &\nwait" % fifo.replace("'", "'\\''")))
+        fd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            start = time.monotonic()
+            r, _ = self.drive(self.TEXT, constants={"GUARD_TIMEOUT": 1.0})
+            took = time.monotonic() - start
+            self.assert_held(r, "cannot-judge")
+            self.assertGreaterEqual(took, 1.0)
+            self.assertLess(took, 8, "the short limit did not apply")
+            self.assertEqual(os.read(fd, 100), b"up\n", "the program never started")
+            end = time.monotonic() + 5
+            while True:
+                try:
+                    left = os.read(fd, 100) != b""
+                except BlockingIOError:
+                    left = True
+                if not left or time.monotonic() > end:
+                    break
+                time.sleep(0.05)
+            self.assertFalse(left, "the program or its child still runs")
+        finally:
+            os.close(fd)
+
+    def test_limit_is_ten_seconds(self):
+        self.assertEqual(getattr(load_poster(), "GUARD_TIMEOUT", None), 10)
+
+    def test_output_of_the_program_goes_nowhere(self):
+        for code, reason in ((1, "hit"), (5, "cannot-judge")):
+            with self.subTest(reason):
+                self.forget()
+                self.use(self.python_program(
+                    "import sys\nt = sys.stdin.read()\nprint(t, flush=True)\n"
+                    "print(t, file=sys.stderr, flush=True)\nsys.exit(%d)" % code))
+                r = self.send()
+                self.assert_held(r, reason)
+                self.assert_nowhere("quokka", r)
+
+    def test_ignored_child_signal_is_not_clear(self):
+        # A caller that ignores SIGCHLD hands that down; the exit status of a
+        # child is then lost, and Python reads a lost status as 0.
+        self.use(self.program("exit 1"))
+        r = subprocess.run([sys.executable, POSTER, self.TEXT], env=self.env(CC_SLACK_CHANNEL="CENV"),
+                           capture_output=True, text=True, timeout=60,
+                           preexec_fn=lambda: signal.signal(signal.SIGCHLD, signal.SIG_IGN))
+        self.assert_held(r, "hit")
+
+    def test_program_does_not_get_the_callers_environment(self):
+        got = os.path.join(self.tmp, "names")
+        self.use(self.python_program(
+            "import json, os\njson.dump([sorted(os.environ), os.environ.get('HOME'), os.getcwd()],"
+            " open(%r, 'w'))" % got))
+        r = self.send(QUOKKA_LIST="/dev/null")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(os.path.exists(got), "the program did not run")
+        with open(got) as f:
+            names, home, cwd = json.load(f)
+        self.assertEqual(names, ["HOME", "LANG", "PATH"])
+        self.assertEqual(home, pwd.getpwuid(os.getuid()).pw_dir)
+        self.assertEqual(cwd, "/")
+
+    def test_text_that_is_not_utf8_is_held(self):
+        self.use(self.program("exit 0"))
+        r = subprocess.run([sys.executable.encode(), POSTER.encode(), b"quokka \xff"],
+                           env=self.env(CC_SLACK_CHANNEL="CENV", PYTHONUTF8="1"),
+                           capture_output=True, text=True, timeout=60)
+        self.assert_held(r, "cannot-judge", text="quokka ?")
+
+    def test_a_thread_that_is_no_slack_time_is_held(self):
+        # An unquoted text puts its second word in the thread's place.
+        self.use(self.program("exit 0"))
+        r = self.send("koala", "quokka")
+        self.assert_held(r, "cannot-judge", text="koala")
+        self.assert_nowhere("quokka", r)
+
+
+class GuardSetting(GuardCase):
+    def broken_forms(self):
+        good = self.program("exit 0")
+        return {
+            "empty": "",
+            "only comments": "# check %s\n\n  # more\n" % good,
+            "two check lines": "check %s\ncheck %s\n" % (good, good),
+            "unknown word": "check %s\nquokka yes\n" % good,
+            "word with a tail": "checker %s\n" % good,
+            "relative path": "check bin/quokka\n",
+            "tilde path": "check ~/quokka\n",
+            "no path": "check\n",
+            "not utf-8": b"check /quokka/\xff\n",
+        }
+
+    def test_broken_forms_are_held(self):
+        for name, content in self.broken_forms().items():
+            with self.subTest(name):
+                self.forget()
+                self.set_guard(content)
+                self.assert_held(self.send(), "cannot-judge")
+
+    def test_nul_in_path_is_held(self):
+        self.set_guard(b"check /quokka\0/x\n")
+        self.assert_held(self.send(), "cannot-judge")
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads any file")
+    def test_unreadable_is_held(self):
+        self.use(self.program("exit 0"))
+        os.chmod(self.guard_conf, 0)
+        self.assert_held(self.send(), "cannot-judge")
+
+    def test_other_things_in_its_place_are_held(self):
+        def loop(p):
+            os.symlink(p, p)
+        makers = {
+            "folder": os.mkdir,
+            "fifo": os.mkfifo,
+            "link to nothing": lambda p: os.symlink(os.path.join(self.tmp, "nowhere"), p),
+            "link loop": loop,
+        }
+        for name, make in makers.items():
+            with self.subTest(name):
+                self.forget()
+                make(self.guard_conf)
+                try:
+                    self.assert_held(self.send(), "cannot-judge")
+                finally:
+                    (os.rmdir if name == "folder" else os.unlink)(self.guard_conf)
+
+    def test_folder_that_links_to_nothing_is_held(self):
+        link = os.path.join(self.tmp, "cc-slack")
+        os.symlink(os.path.join(self.tmp, "nowhere"), link)
+        self.assert_held(self.send(CC_SLACK_GUARD_CONF=os.path.join(link, "guard.conf")), "cannot-judge")
+
+    def test_link_and_spaces_are_followed(self):
+        real = os.path.join(self.tmp, "real guard")
+        with open(real, "w") as f:
+            f.write("   \r\n  # note\n\tcheck \t %s  \r\n" % self.program("exit 1"))
+        os.symlink(real, self.guard_conf)
+        self.assert_held(self.send(), "hit")
+
+    def test_no_caller_can_move_the_setting_file(self):
+        mod = load_poster()
+        self.assertTrue(hasattr(mod, "guard_conf_path"), "no function picks the path")
+        real = os.path.join(pwd.getpwuid(os.getuid()).pw_dir, ".config", "cc-slack", "guard.conf")
+        for api in (None, "", "https://slack.com/api/chat.postMessage", "http://example.invalid/x",
+                    "http://127.0.0.1.example.invalid/", "http://127.0.0.1@example.invalid/"):
+            with self.subTest(api=api):
+                env = self.env(CC_SLACK_API_URL=api, XDG_CONFIG_HOME=self.tmp)
+                self.assertEqual(mod.guard_conf_path(env), real)
+        self.assertEqual(mod.guard_conf_path(self.env()), self.guard_conf)
+        self.assertEqual(mod.guard_conf_path(self.env(CC_SLACK_GUARD_CONF=None)), real)
+        self.assertEqual(mod.guard_conf_path(self.env(CC_SLACK_GUARD_CONF="")), real)
+
+
+class LoopbackStaysHere(GuardCase):
+    def test_no_proxy_carries_a_loopback_post_away(self):
+        # CC_SLACK_GUARD_CONF counts with a loopback URL, so such a post must
+        # reach that address and nothing else.
+        proxy = self.api.rsplit("/api", 1)[0]
+        r = self.send(CC_SLACK_API_URL=DEAD + "/api", http_proxy=proxy, HTTP_PROXY=proxy,
+                      no_proxy=None, NO_PROXY=None)
+        self.assertEqual(self.server.hits, [])
+        self.assertEqual(r.returncode, 1, r.stdout)
+
+
+class GuardAndFailures(GuardCase):
+    """Exit codes and ERR lines are those of a poster with no check set."""
+
+    def setUp(self):
+        super().setUp()
+        self.use(self.program("if grep -q quokka; then exit 1; fi; exit 0"))
+
+    def test_server_refuses_the_neutral_line(self):
+        self.server.reply = {"ok": False, "error": "channel_not_found"}
+        r = self.send()
+        self.assertEqual((r.returncode, r.stdout), (1, "ERR channel_not_found\n"))
+        self.assertEqual(r.stderr, "cc-slack-post: the text check held this text back (hit)\n")
+        self.assertEqual([h["text"] for h in self.server.hits], [NEUTRAL], "no second try with the text")
+        rec, = self.log_lines()
+        self.assertEqual((rec["reason"], rec["detail"], rec["message_len"]),
+                         ("slack-error", "channel_not_found", len(self.TEXT)))
+        self.assertEqual(len(self.held_lines()), 1)
+        self.assert_nowhere("quokka", r)
+
+    def test_network_error(self):
+        r = self.send(CC_SLACK_API_URL=DEAD + "/api")
+        self.assertEqual(r.returncode, 1)
+        self.assertTrue(r.stdout.startswith("ERR request failed: "), r.stdout)
+        self.assertEqual([x["reason"] for x in self.log_lines()], ["request-failed"])
+        self.assertEqual([x["reason"] for x in self.held_lines()], ["hit"])
+        self.assert_nowhere("quokka", r)
+
+    def test_nothing_to_send_with_no_token_or_channel(self):
+        absent = os.path.join(self.tmp, "absent")
+        r = self.send(CC_SLACK_TOKEN_FILE=absent)
+        self.assertEqual(r.returncode, 1)
+        self.assertTrue(r.stdout.startswith("ERR cannot read token file " + absent), r.stdout)
+        self.assertEqual([x["reason"] for x in self.log_lines()], ["token-unreadable"])
+        self.assert_nowhere("quokka", r)
+        self.forget()
+        r = self.send(CC_SLACK_CHANNEL=None)
+        self.assert_no_channel(r, "is missing")
+        self.assertEqual([x["reason"] for x in self.log_lines()], ["no-channel"])
+        self.assert_nowhere("quokka", r)
+
+    def test_merged_streams_keep_the_poster_lines_first(self):
+        # autodev's sender reads both streams as one and takes the first line.
+        for reply, first in (({"ok": True, "ts": "1700000000.000100"}, "OK"),
+                             ({"ok": False, "error": "channel_not_found"}, "ERR channel_not_found")):
+            with self.subTest(first):
+                self.server.reply = reply
+                r = subprocess.run([sys.executable, POSTER, self.TEXT], env=self.env(CC_SLACK_CHANNEL="CENV"),
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
+                lines = r.stdout.splitlines()
+                self.assertEqual(lines[0], first)
+                self.assertEqual(lines[-1], "cc-slack-post: the text check held this text back (hit)")
+
+    def test_no_standard_error_changes_nothing(self):
+        for name, redirect in (("closed", "2>&-"), ("full", "2>/dev/full")):
+            with self.subTest(name):
+                self.forget()
+                r = subprocess.run(["/bin/sh", "-c", 'exec "$0" "$@" ' + redirect, sys.executable, POSTER, self.TEXT],
+                                   env=self.env(CC_SLACK_CHANNEL="CENV"), capture_output=True, text=True, timeout=60)
+                self.assertEqual((r.returncode, r.stdout), (0, "OK\n1700000000.000100\n"))
+                self.assertEqual([h["text"] for h in self.server.hits], [NEUTRAL])
+
+    @unittest.skipIf(os.geteuid() == 0, "root writes any directory")
+    def test_record_folder_that_cannot_be_written(self):
+        state = os.path.join(self.agents, "state")
+        os.makedirs(state)
+        os.chmod(state, 0o555)
+        r = self.send()
+        self.assertEqual((r.returncode, r.stdout), (0, "OK\n1700000000.000100\n"))
+        self.assertEqual(r.stderr, "cc-slack-post: the text check held this text back (hit)\n")
+        self.assertEqual([h["text"] for h in self.server.hits], [NEUTRAL])
+
+    def test_fifo_in_the_records_place_does_not_hang(self):
+        os.makedirs(os.path.dirname(self.held_log))
+        os.mkfifo(self.held_log)
+        r = self.send()
+        self.assertEqual((r.returncode, r.stdout), (0, "OK\n1700000000.000100\n"))
+        self.assertEqual([h["text"] for h in self.server.hits], [NEUTRAL])
+
+    def test_two_posters_at_once_write_two_whole_lines(self):
+        procs = [subprocess.Popen([sys.executable, POSTER, self.TEXT + "!" * n],
+                                  env=self.env(CC_SLACK_CHANNEL="CENV"), stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True) for n in (1, 2)]
+        for p in procs:
+            out, err = p.communicate(timeout=60)
+            self.assertEqual((p.returncode, out), (0, "OK\n1700000000.000100\n"), err)
+        with open(self.held_log) as f:
+            raw = f.read()
+        self.assertTrue(raw.endswith("}\n"))
+        self.assertEqual(sorted(json.loads(x)["message_len"] for x in raw.splitlines()),
+                         [len(self.TEXT) + 1, len(self.TEXT) + 2])
+
+
+class NoTextInUnpostedLog(GuardCase):
+    """A server that answers with the text must not put it in the log."""
+
+    def test_slack_error_that_echoes(self):
+        for text, error in (("the quokka report", "bad text: the quokka report"),
+                            ("quokka", "quokka"), ("a quokka here", "quokka"), ("Quokka", "bad_quokka"), ("quokka", ["quokka"])):
+            with self.subTest(error=error):
+                self.forget()
+                self.server.reply = {"ok": False, "error": error}
+                r = self.send(text)
+                self.assertEqual((r.returncode, r.stdout), (1, "ERR %s\n" % (error,)))
+                rec, = self.log_lines()
+                self.assertEqual(rec["reason"], "slack-error")
+                self.assertNotIn("quokka", json.dumps(rec))
+
+    def test_http_error_that_echoes(self):
+        self.server.status = (500, "no quokka here")
+        r = self.send("quokka")
+        self.assertEqual((r.returncode, r.stdout), (1, "ERR request failed: HTTP Error 500: no quokka here\n"))
+        rec, = self.log_lines()
+        self.assertEqual((rec["reason"], rec["detail"]),
+                         ("request-failed", "request failed: HTTP Error 500: Internal Server Error"))
+
+
+class GuardStatus(GuardCase):
+    def status(self, **constants):
+        r, events = self.drive("--guard-status", constants=constants)
+        self.assertEqual(self.server.hits, [], "a look sends nothing")
+        self.assertNotIn(["open", self.token], events, "a look reads no token")
+        self.assertEqual((self.log_lines(), self.held_lines()), ([], []))
+        self.assertEqual(r.stderr, "")
+        return r.returncode, r.stdout
+
+    def test_none(self):
+        self.assertEqual(self.status(), (0, "guard: none\n"))
+        # The token file does show in the list when a line is posted.
+        _, events = self.drive("hello")
+        self.assertIn(["open", self.token], events)
+
+    def test_set(self):
+        got = os.path.join(self.tmp, "got")
+        self.use(self.python_program("import sys\nopen(%r, 'w').write(sys.stdin.read())" % got))
+        self.assertEqual(self.status(), (0, "guard: set\n"))
+        with open(got) as f:
+            self.assertEqual(f.read(), "guard status")
+
+    def test_broken_setting(self):
+        good = self.program("exit 0")
+        cases = {
+            "it has no check line": "# nothing\n",
+            "it has two check lines": "check %s\ncheck %s\n" % (good, good),
+            "it has an unknown word": "quokka %s\n" % good,
+            "the path is not absolute": "check bin/quokka\n",
+            "it cannot be read": b"check /quokka/\xff\n",
+        }
+        for why, content in cases.items():
+            with self.subTest(why):
+                self.set_guard(content)
+                self.assertEqual(self.status(), (1, "guard: broken (%s)\n" % why))
+
+    def test_broken_program(self):
+        for body, why in (("exit 1", "the program calls a harmless text a hit"),
+                          ("exit 2", "the program cannot judge a harmless text"),
+                          ("sleep 300", "the program cannot judge a harmless text")):
+            with self.subTest(body):
+                self.use(self.program(body))
+                self.assertEqual(self.status(GUARD_TIMEOUT=1.0), (1, "guard: broken (%s)\n" % why))
+
+
+class OneSendPath(unittest.TestCase):
+    """Read the source: one place sends, and the check stands before it."""
+
+    def test_source(self):
+        with open(POSTER, encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+        funcs = [n for n in tree.body if isinstance(n, ast.FunctionDef)]
+
+        def calls(node, name):
+            return [c for c in ast.walk(node) if isinstance(c, ast.Call) and
+                    getattr(c.func, "attr", getattr(c.func, "id", None)) == name]
+        self.assertEqual(calls(tree, "urlopen"), [])
+        self.assertEqual(len(calls(tree, "build_opener")), 1)
+        self.assertEqual([f.name for f in funcs if calls(f, "build_opener")], ["_send"])
+        self.assertEqual([f.name for f in funcs if calls(f, "_send")], ["post"])
+        post = next(f for f in funcs if f.name == "post")
+        send, = calls(post, "_send")
+        check, = calls(post, "check_text")
+        self.assertLess(check.lineno, send.lineno)
+        # The check is a plain statement of post(), not one under a condition.
+        self.assertTrue(any(isinstance(s, ast.Assign) and s.value is check for s in post.body))
+        names = {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
+        names |= {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
+        self.assertEqual({n for n in names if n.split(".")[0] in
+                          ("urllib", "http", "socket", "ssl", "asyncio", "requests", "ftplib", "smtplib")},
+                         {"urllib.error", "urllib.parse", "urllib.request", "http"})
 
 
 if __name__ == "__main__":

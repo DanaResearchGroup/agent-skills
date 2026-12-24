@@ -128,7 +128,7 @@ The sender (`bin/cc-slack-post.py`) reads:
 | `CLAUDE_CONFIG_DIR` | `~/.claude` | Where the settings file (`settings.json`) is. The helper opens it read-only and takes only `env.CC_SLACK_CHANNEL` |
 | `CC_SLACK_TOKEN_FILE` | `~/.claude/.slack-bot-token` | Path to the `xoxb-` token |
 | `CC_SLACK_CALLER` | the parent process's name | The calling program, as written to the unposted log |
-| `AUTODEV_HOME` | `~/agents` | Its `state/` holds the unposted log and the notice markers |
+| `AUTODEV_HOME` | `~/agents` | Its `state/` holds the unposted log, the held log and the notice markers |
 
 Exit codes: `0` posted; `1` post failed (token, network, Slack error); `2` usage
 error; `78` no channel — nothing sent, no request made, one `ERR` line that says
@@ -145,6 +145,7 @@ helpers:
 cc-slack-post.py --which-channel                    # the channel and where it came from; 78 if none
 cc-slack-post.py --unposted [--since 2026-11-01] [--json]   # count not posted, by reason, first seen
 cc-slack-post.py --no-channel-notice <caller>       # "slack: no channel", at most once a day per caller
+cc-slack-post.py --guard-status                     # the text check: none, set, or broken (exit 1)
 ```
 
 A caller that gets exit `78` keeps going (the line is already logged) and runs
@@ -154,6 +155,54 @@ call of the day through a marker `state/slack-no-channel.<caller>.<date>`.
 The `slack-ask` skill additionally reads `CC_SLACK_USER` — your own Slack member id, e.g.
 `U0123456789` (Profile → ⋮ → Copy member ID). It is how the skill tells your reply from the bot's
 or anyone else's, so a thread answer is only recognised when that id is set.
+
+### Text check (optional)
+
+A machine can have words that must never go online. Name a program of your own
+that knows them, and the helper asks it before every send. Put one line in
+`~/.config/cc-slack/guard.conf`:
+
+```
+# comments and blank lines are allowed
+check /home/USER/.config/cc-slack/check-text
+```
+
+The program gets the full text on standard input and answers with its exit code:
+`0` clear, `1` hit. An example, with one word per line in `words.txt` (such as
+`quokka` and `wombat`):
+
+```python
+#!/usr/bin/python3 -I
+import os, sys
+try:
+    with open(os.path.expanduser("~/.config/cc-slack/words.txt"), encoding="utf-8") as f:
+        words = [line.strip().casefold() for line in f if line.strip()]
+    text = sys.stdin.buffer.read().decode("utf-8").casefold()
+except (OSError, ValueError):
+    sys.exit(2)   # no list or no text: cannot judge
+if not words:
+    sys.exit(2)
+sys.exit(1 if any(word in text for word in words) else 0)
+```
+
+Make it executable (`chmod +x`), then run `cc-slack-post.py --guard-status`; it
+must print `guard: set`.
+
+- A text that is not cleared does not go out. A fixed neutral line goes out in
+  its place, to the same channel and thread, and tells the reader to look at the
+  seat or job that waits. The helper still prints `OK` and exits `0`; one line on
+  standard error says that the text was held back.
+- Any other exit code, a program that does not start, no answer in 10 seconds or
+  a broken `guard.conf` also holds the text back.
+- Each text held back appends one JSON line to `state/slack-held.jsonl`, beside
+  the unposted log: time, calling program, reason (`hit`, `cannot-judge`) and
+  message length, never the text.
+- The file is found through the user database, not `$HOME`, and the program runs
+  in `/` with only `HOME`, `LANG` and `PATH` set, so a caller cannot switch the
+  check off. Use absolute paths or `~` in the program.
+- With no `guard.conf`, no check runs. The check does not see a word that your
+  program does not know, a program that talks to Slack without this helper, or a
+  `guard.conf` that somebody removed (`--guard-status` then prints `guard: none`).
 
 ## Portability note
 
