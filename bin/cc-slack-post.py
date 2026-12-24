@@ -6,6 +6,7 @@ Usage:
     cc-slack-post.py --which-channel
     cc-slack-post.py --no-channel-notice <caller>
     cc-slack-post.py --unposted [--since <YYYY-MM-DD | ISO time>] [--json]
+    cc-slack-post.py --guard-status
 
 Posting prints "OK" then the message ts, and exits 0.
 
@@ -13,6 +14,7 @@ Exit codes:
     0   posted (or, for the read-only modes, done)
     1   post failed: token unreadable, network error, or a Slack error.
         One line is appended to the unposted log, with its reason.
+        For --guard-status: the text check is set and broken.
     2   usage error; nothing is logged.
     78  no channel (EX_CONFIG): nothing was sent and no request was made.
         Prints one "ERR" line that says where to set the channel, and appends
@@ -28,11 +30,38 @@ Channel, first match wins (resolve_channel()):
     Systemd units and plain shells never see Claude Code's settings `env`
     block, which is why the poster reads the file itself.
 
+Text check (optional): a machine can have words that must never go online. Its
+owner names a check program in .config/cc-slack/guard.conf, in the home folder
+that the user database gives (not $HOME: a caller's environment must not switch
+the check off). The file holds comments, blank lines and one line
+"check <absolute path of a program>". No file: no check, and every text goes out.
+Before each send the program gets the full text on standard input, as UTF-8,
+with no arguments, in "/" and with a small fixed environment (HOME, LANG, PATH).
+Its output is thrown away. Its exit code decides:
+    0               clear: the text goes out byte for byte.
+    1               hit: a fixed neutral line goes out in the text's place.
+    anything else   cannot judge: the neutral line. So are a signal, a program
+                    that does not start, no answer in 10 s, a broken setting
+                    file, and a thread_ts that is not a Slack time (it would go
+                    online unchecked, so it is dropped).
+Standard output and the exit code do not change. After the send, one line on
+standard error says that the text was held back. No option sends a text past a
+check that is set. Held log: state/slack-held.jsonl beside the unposted log,
+{"ts", "caller", "reason", "message_len"}, reason "hit" or "cannot-judge"; never
+the text. --guard-status prints "guard: none", "guard: set" or
+"guard: broken (<why>)" and sends nothing; "set" means that the program cleared a
+harmless text just now.
+
+What the check cannot see: a word that the machine's program does not know; a
+program that is not this poster and talks to Slack by itself; a setting file
+that somebody removed (--guard-status then says "none").
+
 Unposted log: ${AUTODEV_HOME:-$HOME/agents}/state/slack-unposted.jsonl, one JSON
 line per line not posted: {"ts", "caller", "reason", "message_len", "detail"}.
-The message text is never written. Reasons: no-channel, token-unreadable,
-request-failed, slack-error. `--unposted` counts them by reason, with the time
-each reason was first seen; a missing or empty log counts as 0.
+The message text is never written, also when the server's answer repeats it.
+Reasons: no-channel, token-unreadable, request-failed, slack-error.
+`--unposted` counts them by reason, with the time each reason was first seen; a
+missing or empty log counts as 0.
 
 `--no-channel-notice <caller>` is for callers that got exit 78: it prints
 "slack: no channel" at most once per day per caller, through a dated marker
@@ -44,15 +73,22 @@ Other environment:
                          default: the parent process's name
     CC_SLACK_API_URL     tests only: a loopback (127.0.0.1/localhost) URL that
                          replaces Slack's chat.postMessage endpoint
+    CC_SLACK_GUARD_CONF  tests only: another setting file for the text check;
+                         it counts only while CC_SLACK_API_URL is loopback
     CC_SLACK_TODAY       tests only: YYYY-MM-DD that replaces today's date
 """
 import datetime
 import glob
+import http
 import json
 import os
+import pwd
 import re
+import signal
 import stat
+import subprocess
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -62,8 +98,17 @@ EXIT_NO_CHANNEL = 78
 
 API_URL = "https://slack.com/api/chat.postMessage"
 UNPOSTED_LOG = "slack-unposted.jsonl"
+HELD_LOG = "slack-held.jsonl"
 NOTICE_PREFIX = "slack-no-channel."
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+GUARD_TIMEOUT = 10   # seconds for the check program's answer
+HIT = "hit"
+CANNOT_JUDGE = "cannot-judge"
+NEUTRAL_LINE = (
+    "⚠️ A line for you was held back by this machine's text check. "
+    "Look at the seat or job that waits for you; the local log has the time."
+)
 
 
 def _home(env):
@@ -175,22 +220,22 @@ def _now_iso():
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def append_unposted(reason, message_len, detail="", env=None):
-    """Append one line to the unposted log. Returns None, or why it failed."""
-    env = os.environ if env is None else env
+def _append_record(path, reason, message_len, env, **more):
+    """Append one JSON line to `path`. Returns None, or why it failed."""
     record = {
         "ts": _now_iso(),
         "caller": caller_name(env),
         "reason": reason,
         "message_len": message_len,
-        "detail": str(detail)[:200],
+        **more,
     }
     line = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
-    path = unposted_log_path(env)
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         # One write on an O_APPEND descriptor: concurrent posters never interleave.
-        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o600)
+        # O_NONBLOCK: a FIFO in the log's place must not hang the send.
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NONBLOCK
+                     | getattr(os, "O_CLOEXEC", 0), 0o600)
         try:
             os.write(fd, line)
         finally:
@@ -198,6 +243,18 @@ def append_unposted(reason, message_len, detail="", env=None):
     except OSError as e:
         return "%s: %s" % (path, e.strerror or type(e).__name__)
     return None
+
+
+def append_unposted(reason, message_len, detail="", env=None):
+    """Append one line to the unposted log. Returns None, or why it failed."""
+    env = os.environ if env is None else env
+    return _append_record(unposted_log_path(env), reason, message_len, env, detail=str(detail)[:200])
+
+
+def append_held(reason, message_len, env=None):
+    """Append one line to the held log. Returns None, or why it failed."""
+    env = os.environ if env is None else env
+    return _append_record(os.path.join(state_dir(env), HELD_LOG), reason, message_len, env)
 
 
 def _today(env):
@@ -331,8 +388,167 @@ def _api_url(env):
     return url if host in LOOPBACK_HOSTS else None
 
 
-def _post_failed(reason, message, detail):
-    why = append_unposted(reason, len(message), detail)
+def _database_home():
+    return pwd.getpwuid(os.getuid()).pw_dir
+
+
+def guard_conf_path(env=None):
+    """The text check's setting file. KeyError: the user database has no such user."""
+    env = os.environ if env is None else env
+    named = env.get("CC_SLACK_GUARD_CONF")
+    if named and env.get("CC_SLACK_API_URL") and _api_url(env):
+        return named   # a test: nothing it posts can leave this machine
+    return os.path.join(_database_home(), ".config", "cc-slack", "guard.conf")
+
+
+def read_guard(env=None):
+    """(program, None) when a check is set, (None, None) when none is, and
+    (None, why) when the setting is broken. `why` never quotes the file."""
+    unreadable = None, "it cannot be read"
+    try:
+        path = guard_conf_path(env)
+        # O_NONBLOCK: a FIFO in the file's place must not hang a timer.
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
+    except FileNotFoundError:
+        # A link that leads nowhere is a setting that lost its file, not no setting.
+        dangling = any(os.path.islink(p) and not os.path.exists(p) for p in (path, os.path.dirname(path)))
+        return unreadable if dangling else (None, None)
+    except (OSError, KeyError):
+        return unreadable
+    try:
+        with os.fdopen(fd, "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return unreadable
+            lines = f.read().decode("utf-8").split("\n")
+    except (OSError, ValueError):
+        return unreadable
+    programs = []
+    for line in lines:
+        words = line.split(None, 1)
+        if not words or words[0].startswith("#"):
+            continue
+        if words[0] != "check":
+            return None, "it has an unknown word"
+        programs.append(words[1].strip() if len(words) > 1 else "")
+    if not programs:
+        return None, "it has no check line"
+    if len(programs) > 1:
+        return None, "it has two check lines"
+    if not os.path.isabs(programs[0]):
+        return None, "the path is not absolute"
+    return programs[0], None
+
+
+def _kill_group(proc):
+    """Kill a check program that did not end, and its children."""
+    for kill in (lambda: os.killpg(proc.pid, signal.SIGKILL), proc.kill):
+        try:
+            kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=1)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def ask_guard(program, text):
+    """None when `program` clears `text`, else HIT or CANNOT_JUDGE."""
+    proc = code = None
+    try:
+        # A caller can hand down an ignored SIGCHLD. A child's exit status is then
+        # lost, and subprocess reports a lost status as 0, which would read as clear.
+        signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+        proc = subprocess.Popen(
+            [program],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,   # it could hold the word
+            stderr=subprocess.DEVNULL,
+            cwd="/",
+            env={"HOME": _database_home(), "LANG": "C.UTF-8", "PATH": "/usr/local/bin:/usr/bin:/bin"},
+            start_new_session=True,      # its own process group, for _kill_group
+        )
+        proc.communicate(text.encode("utf-8"), timeout=GUARD_TIMEOUT)
+        code = proc.returncode
+    except Exception:   # whatever went wrong, nobody judged the text
+        code = None
+    finally:
+        if proc is not None and proc.returncode is None:
+            _kill_group(proc)
+    if code == 0:
+        return None
+    return HIT if code == 1 else CANNOT_JUDGE
+
+
+def check_text(message, thread=None, env=None):
+    """What may go out: (text, thread, None), or the neutral line and why."""
+    program, broken = read_guard(env)
+    if program is None and broken is None:
+        return message, thread, None
+    if thread and not re.fullmatch(r"[0-9]+\.[0-9]+", thread):
+        # Not a Slack time, e.g. the second word of an unquoted text. The program
+        # judges the text only, so this value must not go online.
+        return NEUTRAL_LINE, None, CANNOT_JUDGE
+    held = CANNOT_JUDGE if broken else ask_guard(program, message)
+    return (NEUTRAL_LINE if held else message), thread, held
+
+
+def _say_held(reason):
+    """One line on standard error, after the lines on standard output: callers
+    that merge the two streams read the first line. It never fails the post."""
+    if sys.stderr is None:   # closed by the caller: 2 may be another file by now
+        return
+    try:
+        if sys.stdout is not None:
+            sys.stdout.flush()
+    except (OSError, ValueError):
+        pass
+    try:
+        os.write(2, ("cc-slack-post: the text check held this text back (%s)\n"
+                     % reason.replace("-", " ")).encode("ascii"))
+    except OSError:
+        pass
+
+
+def _cmd_guard_status():
+    program, broken = read_guard()
+    if program is None and broken is None:
+        print("guard: none")
+        return 0
+    if program is not None:
+        held = ask_guard(program, "guard status")
+        if held:
+            broken = ("the program calls a harmless text a hit" if held == HIT
+                      else "the program cannot judge a harmless text")
+    if broken:
+        print("guard: broken (%s)" % broken)
+        return EXIT_POST_FAILED
+    print("guard: set")
+    return 0
+
+
+def _logged_exception(e):
+    """The part of a failed request's error that no server can choose."""
+    if isinstance(e, urllib.error.HTTPError):
+        try:
+            return "HTTP Error %d: %s" % (e.code, http.HTTPStatus(e.code).phrase)
+        except ValueError:
+            return "HTTP Error %d" % e.code
+    return str(e) if isinstance(e, OSError) else type(e).__name__
+
+
+def _logged_error(error, message):
+    """Slack's error word, unless it is no such word, or it and the text overlap."""
+    text = message.strip().lower()
+    if (isinstance(error, str) and re.fullmatch(r"[a-z0-9_]+", error)
+            and error not in text and text not in error):
+        return error
+    return "error not repeated here"
+
+
+def _post_failed(reason, message, detail, logged=None):
+    """`logged` replaces `detail` in the log, where no part of a text may stand."""
+    why = append_unposted(reason, len(message), detail if logged is None else logged)
     print("ERR " + detail + (" (could not log it: %s)" % why if why else ""))
     return EXIT_POST_FAILED
 
@@ -363,7 +579,10 @@ def post(message, thread=None):
     except OSError as e:
         return _post_failed("token-unreadable", message, "cannot read token file %s: %s" % (token_file, e))
 
-    payload = {"channel": channel, "text": message}
+    text, thread, held = check_text(message, thread)
+    if held:
+        append_held(held, len(message))
+    payload = {"channel": channel, "text": text}
     if thread:
         payload["thread_ts"] = thread
         # Always broadcast thread replies to the channel ("Also send to channel"):
@@ -371,6 +590,14 @@ def post(message, thread=None):
         # sees that a message is pending.
         payload["reply_broadcast"] = True
 
+    code = _send(url, token, payload, message)
+    if held:
+        _say_held(held)
+    return code
+
+
+def _send(url, token, payload, message):
+    """The one place that sends; post() calls it, after check_text()."""
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
@@ -379,10 +606,13 @@ def post(message, thread=None):
             "Content-Type": "application/json; charset=utf-8",
         },
     )
+    # A test's loopback URL never goes through a proxy: it must stay on this machine.
+    handlers = [] if url == API_URL else [urllib.request.ProxyHandler({})]
     try:
-        resp = json.load(urllib.request.urlopen(req, timeout=30))
+        resp = json.load(urllib.request.build_opener(*handlers).open(req, timeout=30))
     except Exception as e:
-        return _post_failed("request-failed", message, "request failed: %s" % e)
+        return _post_failed("request-failed", message, "request failed: %s" % e,
+                            "request failed: " + _logged_exception(e))
     if not isinstance(resp, dict):
         return _post_failed("slack-error", message, "unexpected reply from Slack")
 
@@ -390,7 +620,8 @@ def post(message, thread=None):
         print("OK")
         print(resp.get("ts", ""))
         return 0
-    return _post_failed("slack-error", message, str(resp.get("error")))
+    error = resp.get("error")
+    return _post_failed("slack-error", message, str(error), _logged_error(error, message))
 
 
 def main(argv=None):
@@ -410,6 +641,8 @@ def main(argv=None):
         if line:
             print(line)
         return 0
+    if first == "--guard-status":
+        return _cmd_guard_status()
     if first in ("-h", "--help"):
         print(__doc__)
         return 0
