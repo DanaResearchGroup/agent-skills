@@ -69,4 +69,5 @@ For each machine, write the number of agent panes over its accounts, or `no serv
 account said so. What gave no good read goes after `not read:`, by machine, account and session. A
 machine that showed no pane and has an account with no good read stands only there, with no number.
 Panes that you counted and did not open go there too, as a count:
-`not read: 2 panes of other seats on LMF`.
+`not read: 2 panes of other seats on LMF`. Only a station gets such a count: on this machine, other
+seats' sessions stay out of the reply.

@@ -1,11 +1,23 @@
 # Look at the sessions here
 
-Three commands of the `herdr` skill, each as its own Bash call: `herdr pane list` (the folder of
-each pane), `herdr tab list` (the tab names), `herdr pane read <pane> --source visible --lines 40`
-(one screen). Outside herdr, or when a call fails, those sessions are `not read`.
+Three commands of the `herdr` skill, each as its own Bash call:
 
-Count a walled session from the pane list and do not open it. The wall list is the `session-lane`
-skill's.
+- `herdr pane list --workspace <id>`: the folder of each pane;
+- `herdr tab list --workspace <id>`: the tab names;
+- `herdr pane read <pane> --source visible --lines 40`: one screen.
+
+**Which `<id>`:** the part of your own pane ID (`$HERDR_PANE_ID`) before the colon. A Persona also
+takes the workspace of each manager it owns, in the same way, from the manager's pane ID in its own
+records: one call of each list per workspace.
+
+**Never read a list without `--workspace`**, and use no other herdr list: it prints the folder and
+the tab name of every session on the machine into yours, also those of a confidential area.
+
+These are `not read`: a manager with no pane ID on record, a workspace whose call fails, and,
+outside herdr, every session in your scope.
+
+A pane in these workspaces that is not in your scope (§3) stays out of the reply: no screen, no
+name, no count. A walled session that is in your scope is a count: open no screen of it.
 
 Judge by the last rows, never by the status word: `idle` and `done` prove nothing. A session at work
 is no item.
@@ -37,4 +49,4 @@ is no item.
 
 These you cannot see, here or on a station: an agent that was started outside herdr (only the
 process look of a station counts those), a session on a machine that is off, text that scrolled
-away, and a session of a walled area.
+away, and the screen of a walled session.

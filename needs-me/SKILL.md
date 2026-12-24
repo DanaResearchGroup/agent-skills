@@ -19,10 +19,9 @@ say that nothing is waiting before you have looked there.
 ### Stuck sessions
 
 A session that stands at a question or a stop writes no record. So on every run, look at the screen
-of each session in scope (§3). First read [the screens](references/screens.md): the commands, what
-you do for each kind of screen, and when it is a line. When your plane has a session or a run on
-another machine, or you cannot tell, also do [the station look](references/stations.md). This step
-only adds items; §2 cuts.
+of each session in scope (§3). First read [the screens](references/screens.md): the commands and the
+rule for each kind of screen. When your plane has a session or a run on another machine, or you
+cannot tell, also do [the station look](references/stations.md). This step only adds items; §2 cuts.
 
 ## 2. Cut
 
@@ -43,12 +42,13 @@ Check each item's state now. An item you find done leaves the list in this reply
 
 A manager session lists its own items and those of its workers: the tabs of its workspace whose
 folder is its own or one of its worktrees. A Persona session lists its own items and the items of
-the managers it owns and their workers, each group under its owner's name. A tab whose folder
-belongs to another seat is out of scope: do not open its screen. Read another owner's guide; leave
+the managers it owns and their workers, each group under its owner's name. Every other session on
+this machine is out of scope: do not list, open, name or count it. Read another owner's guide; leave
 its text as it is.
 
-Walled work (a confidential area): open no screen, and write only the count and the owning seat, as
-`<N> walled items · owner <seat>`. No walled path, project, tab name or screen text appears.
+Walled work (a confidential area): count it only when it is in your scope. Open no screen; write
+only the count and the owning seat, as `<N> walled items · owner <seat>`. No walled path, project,
+tab name or screen text appears.
 
 ## 4. Hand off
 
@@ -92,8 +92,9 @@ the most goes first.
 When the test in §2 took items off the list, add one line, also with an empty list (§6):
 `<N> items the seats decide · <seat>, <seat>`.
 
-The last line of every reply says what you looked at, a walled area as a count only:
+The last line of every reply says what you looked at:
 `looked at: <n> sessions here, <machine>: <n or "no server">, ...; not read: <what, or none>`.
+For this machine, `not read` holds only sessions in your scope, walled ones as a count.
 
 ## 6. Empty list
 
@@ -103,13 +104,14 @@ count line and the last line of §5. When something was `not read`, the first li
 
 ## Example
 
+Heron, a Persona, owns the managers Wren and Finch. Finch's work is walled.
+
 ```text
 Heron (this seat)
 1. TODAY NEW · Heron · pick which draft goes to the review board · menu in this tab · remote · blocks the board submission · waiting since 2026-12-22 09:10
-2. Heron · sign in to the cloud console · ~/Dropbox/remote-work/comm/Heron/2026.12.22 a Console sign-in.md · remote · blocks the nightly backup · waiting since: no record
 Wren
-3. CHANGED · Wren · reseat the second disk in lab-2 · ~/Dropbox/remote-work/comm/Wren/2026.12.21 a Disk reseat.md · PHYSICAL · blocks the archive restore · waiting since 2026-12-21 16:40
-4. NEW · Wren · let the paused session go on · tab "wren-2" · key 1 (Switch model; my pick) or 2 (stay) · remote · blocks the archive index · waiting since: no record
+2. CHANGED · Wren · reseat the second disk in lab-2 · ~/Dropbox/remote-work/comm/Wren/2026.12.21 a Disk reseat.md · PHYSICAL · blocks the archive restore · waiting since 2026-12-21 16:40
+3. NEW · Wren · let the paused session go on · tab "wren-2" · key 1 (Switch model; my pick) or 2 (stay) · remote · blocks the archive index · waiting since: no record
 2 walled items · owner Finch
 3 items the seats decide · Heron, Wren
 looked at: 5 sessions here, LMF: 2, OL: no server; not read: 2 walled sessions
