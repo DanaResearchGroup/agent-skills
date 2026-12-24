@@ -19,24 +19,39 @@ that nothing is waiting before you have looked there.
   [PM control plane and Persona seat](../ask-me/SKILL.md#pm-control-plane-and-persona-seat) says
   where they are and how to list them.
 - **A manager that you own.** When your own record calls its plane walled, open nothing of it (§3).
-  Else first its plane's `config.json`. Only when that says `"walled": false` (§3), its
-  `open-questions.md`. Read both with this command and in no other way. The plane's root is the one
-  that your own record names; the last word is the file:
+  Else run this command with `config.json`. Only when it prints `open`, run it again with
+  `open-questions.md` as the last word. Read both files in no other way. The plane's root is the
+  one that your own record names:
 
 ```bash
-python3 -I -c 'import os, stat, sys
-f = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-d = os.open(sys.argv[1], f | os.O_DIRECTORY)
-d = os.open(".pm", f | os.O_DIRECTORY, dir_fd=d)
-q = os.open(sys.argv[2], f, dir_fd=d)
-stat.S_ISREG(os.fstat(q).st_mode) or sys.exit("not a regular file")
-t = os.fdopen(q, "rb").read().decode("utf-8", "replace")
-print("".join(c for c in t if c == "\n" or c.isprintable()))' '<plane root>' config.json
+python3 -I -c 'import json, os, stat, sys
+root, name = sys.argv[1].rstrip("/"), sys.argv[2]
+flags, most = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, 1 << 20
+def read():
+    if os.path.realpath(root) != root: raise OSError
+    if name not in ("config.json", "open-questions.md"): raise OSError
+    d = os.open(root, flags | os.O_DIRECTORY)
+    d = os.open(".pm", flags | os.O_DIRECTORY, dir_fd=d)
+    q = os.open(name, flags, dir_fd=d)
+    s = os.fstat(q)
+    if not stat.S_ISREG(s.st_mode) or s.st_size > most: raise OSError
+    text = os.fdopen(q, "rb").read(most + 1)
+    if len(text) > most: raise OSError
+    return text
+if name == "config.json":
+    try: is_open = json.loads(read())["walled"] is False
+    except Exception: is_open = False
+    sys.exit(print("open" if is_open else "walled"))
+try: text = read().decode("utf-8", "replace")
+except FileNotFoundError: sys.exit("missing")
+except Exception: sys.exit("not read")
+print("".join(c for c in text if c == "\n" or c.isprintable()))' '<plane root>' config.json
 ```
 
-A missing questions file is no saved question. After any other error (a link, another kind of
-file, no right to read) the reply says `questions of <manager>: not read` (§5). Try no second way,
-and run no helper for another seat.
+The first run prints one word, `open` or `walled`, and nothing else of that file. The second prints
+the saved questions. `missing` means no saved question. `not read` (a link, another kind of file, no
+right to read, over 1 MiB) goes into the reply as `questions of <manager>: not read` (§5): try no
+second way. Run no helper for another seat.
 
 ## 2. Cut
 
@@ -59,10 +74,9 @@ A manager session lists its own items. A Persona session lists its own items and
 managers it owns, each group under its owner's name. Do not open another owner's guide: print its
 path as the question gives it.
 
-A plane is walled (a confidential area) unless its configuration says `"walled": false`. Missing,
-unreadable, not parsable, a link, another value or no such key: it is walled. Your own record can
-also call it walled, and nothing takes that away. Of a walled plane open nothing more. Write only
-the count (§5): no walled path, project, seat or name appears.
+A plane is walled (a confidential area) unless the command of §1 prints `open` for it. Your own
+record can also call it walled, and nothing takes that away. Of a walled plane that is not your own
+open nothing more. Write only the count (§5): no walled path, project, seat or name appears.
 
 ## 4. Hand off
 
