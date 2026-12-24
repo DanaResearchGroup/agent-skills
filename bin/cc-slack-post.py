@@ -36,14 +36,18 @@ that the user database gives (not $HOME: a caller's environment must not switch
 the check off). The file holds comments, blank lines and one line
 "check <absolute path of a program>". No file: no check, and every text goes out.
 Before each send the program gets the full text on standard input, as UTF-8,
-with no arguments, in "/" and with a small fixed environment (HOME, LANG, PATH).
-Its output is thrown away. Its exit code decides:
+with no arguments, in "/" and with a small fixed environment: HOME, LANG, PATH,
+and TMPDIR, a new empty folder (mode 700) for this one call. The poster makes it
+in the caller's own TMPDIR (an absolute path of a real folder, not a link), else
+in the system's temp folder, and removes it with all that is in it after the
+check ends. Its output is thrown away. Its exit code decides:
     0               clear: the text goes out byte for byte.
     1               hit: a fixed neutral line goes out in the text's place.
     anything else   cannot judge: the neutral line. So are a signal, a program
-                    that does not start, no answer in 10 s, a broken setting
-                    file, and a thread_ts that is not a Slack time (it would go
-                    online unchecked, so it is dropped).
+                    that does not start, no answer in 10 s, no place for the
+                    temp folder, a broken setting file, and a thread_ts that is
+                    not a Slack time (it would go online unchecked, so it is
+                    dropped).
 Standard output and the exit code do not change. After the send, one line on
 standard error says that the text was held back. No option sends a text past a
 check that is set. Held log: state/slack-held.jsonl beside the unposted log,
@@ -55,6 +59,18 @@ harmless text just now.
 What the check cannot see: a word that the machine's program does not know; a
 program that is not this poster and talks to Slack by itself; a setting file
 that somebody removed (--guard-status then says "none").
+
+The caller's TMPDIR is the caller's choice, and no other variable of the caller
+reaches the program. A caller that points it at a bad place gets the neutral
+line: the check is against mistakes, not against a caller who works to hide a
+word. What the poster cannot see or mend, and what happens then:
+    a session with no writable temp folder at all: the neutral line;
+    a program that ignores TMPDIR and writes elsewhere: its own fault; where it
+        cannot write it cannot judge, and what it leaves there stays;
+    a caller that removes the folder while the check runs: the program fails,
+        the neutral line;
+    a poster that is killed during the check, or a process that the program
+        leaves behind and that still writes: the folder can stay.
 
 Unposted log: ${AUTODEV_HOME:-$HOME/agents}/state/slack-unposted.jsonl, one JSON
 line per line not posted: {"ts", "caller", "reason", "message_len", "detail"}.
@@ -84,10 +100,13 @@ import json
 import os
 import pwd
 import re
+import shutil
 import signal
 import stat
 import subprocess
 import sys
+import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -103,6 +122,10 @@ NOTICE_PREFIX = "slack-no-channel."
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 
 GUARD_TIMEOUT = 10   # seconds for the check program's answer
+# Where Python's tempfile looks when no variable names a folder. Its own search is
+# not used: it also takes TMP and TEMP, a relative TMPDIR and, last, the current
+# folder, which can be a repository or a folder that is synced to other machines.
+DEFAULT_TEMP_PARENTS = ("/tmp", "/var/tmp", "/usr/tmp")
 HIT = "hit"
 CANNOT_JUDGE = "cannot-judge"
 NEUTRAL_LINE = (
@@ -452,7 +475,57 @@ def _kill_group(proc):
         pass
 
 
-def ask_guard(program, text):
+def _make_check_folder(env):
+    """A new private folder for one call of the check program, or None."""
+    parents = list(DEFAULT_TEMP_PARENTS)
+    named = env.get("TMPDIR") or ""
+    if os.path.isabs(named):
+        named = os.path.normpath(named)   # lstat follows a link that ends in "/"
+        try:
+            if stat.S_ISDIR(os.lstat(named).st_mode):
+                parents.insert(0, named)
+        except OSError:
+            pass
+    for parent in parents:
+        try:
+            folder = tempfile.mkdtemp(prefix="cc-slack-check.", dir=parent)
+            st = os.lstat(folder)
+        except OSError:
+            continue
+        if stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and st.st_mode & 0o777 == 0o700:
+            return folder
+        try:
+            os.rmdir(folder)   # takes an empty folder only, never a link
+        except OSError:
+            pass
+    return None
+
+
+def _remove_check_folder(folder):
+    """Remove the folder and what the program left in it; follow no link.
+
+    It says nothing and never fails: the verdict stands without it.
+    """
+    try:
+        for _ in range(3):   # a killed child can still finish one last write
+            shutil.rmtree(folder, ignore_errors=True)   # refuses a link in the folder's place
+            if not os.path.lexists(folder):
+                return
+            if not stat.S_ISDIR(os.lstat(folder).st_mode):
+                os.unlink(folder)
+                return
+            # The program can leave a folder that its owner cannot list.
+            os.chmod(folder, 0o700)
+            for root, dirs, _files in os.walk(folder):
+                for path in (os.path.join(root, d) for d in dirs):
+                    if not os.path.islink(path):
+                        os.chmod(path, 0o700)
+            time.sleep(0.05)
+    except Exception:
+        pass
+
+
+def _run_check(program, text, folder):
     """None when `program` clears `text`, else HIT or CANNOT_JUDGE."""
     proc = code = None
     try:
@@ -465,7 +538,8 @@ def ask_guard(program, text):
             stdout=subprocess.DEVNULL,   # it could hold the word
             stderr=subprocess.DEVNULL,
             cwd="/",
-            env={"HOME": _database_home(), "LANG": "C.UTF-8", "PATH": "/usr/local/bin:/usr/bin:/bin"},
+            env={"HOME": _database_home(), "LANG": "C.UTF-8", "PATH": "/usr/local/bin:/usr/bin:/bin",
+                 "TMPDIR": folder},
             start_new_session=True,      # its own process group, for _kill_group
         )
         proc.communicate(text.encode("utf-8"), timeout=GUARD_TIMEOUT)
@@ -480,6 +554,18 @@ def ask_guard(program, text):
     return HIT if code == 1 else CANNOT_JUDGE
 
 
+def ask_guard(program, text):
+    """(held, why): held is None when `program` clears `text`, else HIT or
+    CANNOT_JUDGE. `why` is None unless the program was not asked at all."""
+    folder = _make_check_folder(os.environ)
+    if folder is None:
+        return CANNOT_JUDGE, "no temp folder can be made for the program"
+    try:
+        return _run_check(program, text, folder), None
+    finally:
+        _remove_check_folder(folder)
+
+
 def check_text(message, thread=None, env=None):
     """What may go out: (text, thread, None), or the neutral line and why."""
     program, broken = read_guard(env)
@@ -489,7 +575,7 @@ def check_text(message, thread=None, env=None):
         # Not a Slack time, e.g. the second word of an unquoted text. The program
         # judges the text only, so this value must not go online.
         return NEUTRAL_LINE, None, CANNOT_JUDGE
-    held = CANNOT_JUDGE if broken else ask_guard(program, message)
+    held = CANNOT_JUDGE if broken else ask_guard(program, message)[0]
     return (NEUTRAL_LINE if held else message), thread, held
 
 
@@ -516,10 +602,10 @@ def _cmd_guard_status():
         print("guard: none")
         return 0
     if program is not None:
-        held = ask_guard(program, "guard status")
+        held, why = ask_guard(program, "guard status")
         if held:
-            broken = ("the program calls a harmless text a hit" if held == HIT
-                      else "the program cannot judge a harmless text")
+            broken = why or ("the program calls a harmless text a hit" if held == HIT
+                             else "the program cannot judge a harmless text")
     if broken:
         print("guard: broken (%s)" % broken)
         return EXIT_POST_FAILED

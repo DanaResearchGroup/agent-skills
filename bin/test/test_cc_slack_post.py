@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests for bin/cc-slack-post.py: where the channel comes from, the no-channel
-exit, the unposted log, the once-a-day notice and the count (I-441), and the
-text check that stands before every send (I-1296).
+exit, the unposted log, the once-a-day notice and the count (I-441), the text
+check that stands before every send (I-1296), and its temp folder (I-1310).
 
 Every run is a subprocess with a hand-built environment: a fixture HOME,
 CLAUDE_CONFIG_DIR, AUTODEV_HOME and token file, never a copy of os.environ.
@@ -9,7 +9,8 @@ Nothing reaches Slack: CC_SLACK_API_URL points at a loopback server this test
 owns, and http(s)_proxy point at a closed loopback port, so even a poster that
 ignored CC_SLACK_API_URL (official/main does) cannot reach slack.com.
 CC_SLACK_GUARD_CONF names a fixture path in every run, so the result never
-depends on a text check that the machine under test has set.
+depends on a text check that the machine under test has set. TMPDIR names a
+fixture folder in every run, so it does not depend on a writable /tmp either.
 """
 import ast
 import datetime
@@ -26,6 +27,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 POSTER = os.path.join(os.path.dirname(HERE), "cc-slack-post.py")
@@ -79,6 +81,8 @@ class PosterCase(unittest.TestCase):
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.api = "http://127.0.0.1:%d/api/chat.postMessage" % self.server.server_port
         self.guard_conf = os.path.join(self.tmp, "guard.conf")   # absent: no check is set
+        self.temp = os.path.join(self.tmp, "temp")   # the caller's TMPDIR
+        os.mkdir(self.temp)
 
     def tearDown(self):
         self.server.shutdown()
@@ -101,6 +105,7 @@ class PosterCase(unittest.TestCase):
             "CC_SLACK_API_URL": self.api,
             "CC_SLACK_GUARD_CONF": self.guard_conf,
             "CC_SLACK_CALLER": "poster-test",
+            "TMPDIR": self.temp,
             "http_proxy": DEAD, "https_proxy": DEAD,
             "HTTP_PROXY": DEAD, "HTTPS_PROXY": DEAD,
             "no_proxy": "127.0.0.1,localhost", "NO_PROXY": "127.0.0.1,localhost",
@@ -786,7 +791,7 @@ class GuardHolds(GuardCase):
         self.assertTrue(os.path.exists(got), "the program did not run")
         with open(got) as f:
             names, home, cwd = json.load(f)
-        self.assertEqual(names, ["HOME", "LANG", "PATH"])
+        self.assertEqual(names, ["HOME", "LANG", "PATH", "TMPDIR"])
         self.assertEqual(home, pwd.getpwuid(os.getuid()).pw_dir)
         self.assertEqual(cwd, "/")
 
@@ -1051,6 +1056,297 @@ class GuardStatus(GuardCase):
             with self.subTest(body):
                 self.use(self.program(body))
                 self.assertEqual(self.status(GUARD_TIMEOUT=1.0), (1, "guard: broken (%s)\n" % why))
+
+
+class GuardTempFolder(GuardCase):
+    """The one folder that the poster makes for the check program."""
+
+    def record_program(self, body=""):
+        """A program that writes what it sees of its folder to self.seen, then runs `body`."""
+        self.seen = os.path.join(self.tmp, "seen")
+        if os.path.exists(self.seen):
+            os.unlink(self.seen)
+        self.use(self.python_program(
+            "import json, os, stat, sys, time\n"
+            "folder = os.environ.get('TMPDIR', '')\n"
+            "st = os.lstat(folder) if folder else None\n"
+            "with open(%r, 'w') as f:\n"
+            "    json.dump({'folder': folder, 'names': sorted(os.environ),\n"
+            "               'is_dir': bool(st) and stat.S_ISDIR(st.st_mode), 'mode': st and st.st_mode & 0o777,\n"
+            "               'uid': st and st.st_uid, 'inside': os.listdir(folder) if folder else None}, f)\n"
+            "%s\n" % (self.seen, body)))
+
+    def what_it_saw(self, parent=None):
+        with open(self.seen) as f:
+            seen = json.load(f)
+        self.assertEqual(os.path.dirname(seen["folder"]), parent or self.temp)
+        return seen
+
+    def assert_sent(self, r, text=None):
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "OK\n1700000000.000100\n", ""))
+        self.assertEqual([h["text"] for h in self.server.hits], [text or self.TEXT])
+        self.assertEqual(self.held_lines(), [])
+
+    def test_a_folder_of_its_own(self):
+        self.record_program()
+        folders = set()
+        for _ in range(2):
+            self.forget()
+            self.assert_sent(self.send())
+            seen = self.what_it_saw()
+            self.assertEqual((seen["is_dir"], seen["mode"], seen["uid"], seen["inside"]),
+                             (True, 0o700, os.getuid(), []))
+            folders.add(seen["folder"])
+        self.assertEqual(len(folders), 2, "each call has a new folder")
+
+    def test_no_other_variable_of_the_caller(self):
+        self.record_program()
+        other = os.path.join(self.tmp, "other")
+        os.mkdir(other)
+        # The loader names a library that it cannot find on standard error; that is not the poster's line.
+        r = self.send(TMP=other, TEMP=other, PYTHONPATH=other, LD_PRELOAD="/nonexistent/quokka.so")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([h["text"] for h in self.server.hits], [self.TEXT])
+        self.assertEqual(self.what_it_saw()["names"], ["HOME", "LANG", "PATH", "TMPDIR"])
+
+    def test_the_folder_is_gone_after(self):
+        outside = os.path.join(self.tmp, "outside")
+        os.mkdir(outside)
+        with open(os.path.join(outside, "wombat"), "w") as f:
+            f.write("stays")
+        os.chmod(outside, 0o755)
+        files = ("os.makedirs(folder + '/sub/deeper')\n"
+                 "for p in ('/a', '/sub/b', '/sub/deeper/c'):\n"
+                 "    open(folder + p, 'w').write(sys.stdin.read() or 'quokka')\n")
+        links = "os.symlink(%r, folder + '/file'); os.symlink(%r, folder + '/dir')\n" % (
+            os.path.join(outside, "wombat"), outside)
+        cases = {
+            "clear": ("", None),
+            "hit": ("sys.exit(1)", "hit"),
+            "exit 2": ("sys.exit(2)", "cannot-judge"),
+            "signal": (files + "os.kill(os.getpid(), 9)", "cannot-judge"),
+            "time limit": (files + "time.sleep(300)", "cannot-judge"),
+            "files and a sub-folder": (files, None),
+            "a locked sub-folder": (files + "os.chmod(folder + '/sub', 0)", None),
+            "the folder itself locked": (files + "os.chmod(folder, 0)", None),
+            "links to a file and a folder outside": (links, None),
+            "a locked sub-folder with links": (
+                files + links.replace("folder + '", "folder + '/sub") + "os.chmod(folder + '/sub', 0)", None),
+            "a link in the folder's place": ("os.rmdir(folder); os.symlink(%r, folder)" % outside, None),
+            "a file in the folder's place": ("os.rmdir(folder); open(folder, 'w').close()", None),
+            "nothing in the folder's place": ("os.rmdir(folder)", None),
+        }
+        for name, (body, held) in cases.items():
+            with self.subTest(name):
+                self.forget()
+                self.record_program(body)
+                r, _ = self.drive(self.TEXT, constants={"GUARD_TIMEOUT": 4.0 if name == "time limit" else 10})
+                if held:
+                    self.assert_held(r, held)
+                else:
+                    self.assert_sent(r)
+                self.assertTrue(self.what_it_saw()["is_dir"])
+                self.assertEqual(os.listdir(self.temp), [])
+                with open(os.path.join(outside, "wombat")) as f:
+                    self.assertEqual(f.read(), "stays")
+                self.assertEqual(os.stat(outside).st_mode & 0o777, 0o755)
+
+    def test_a_program_that_loses_its_folder_cannot_judge(self):
+        self.record_program("import shutil, tempfile\nshutil.rmtree(folder)\n"
+                            "try:\n    tempfile.mkstemp(dir=folder)\nexcept OSError:\n    sys.exit(2)")
+        self.assert_held(self.send(), "cannot-judge")
+        self.what_it_saw()
+
+    @unittest.skipIf(os.geteuid() == 0, "root writes any directory")
+    def test_a_removal_that_fails_changes_nothing(self):
+        for code, held in ((0, None), (1, "hit")):
+            with self.subTest(code=code):
+                self.forget()
+                self.record_program("os.chmod(%r, 0o555)\nsys.exit(%d)" % (self.temp, code))
+                try:
+                    r = self.send()
+                finally:
+                    os.chmod(self.temp, 0o755)
+                if held:
+                    self.assert_held(r, held)
+                else:
+                    self.assert_sent(r)
+                self.assertEqual(os.listdir(self.temp), [os.path.basename(self.what_it_saw()["folder"])])
+                os.rmdir(self.what_it_saw()["folder"])
+
+    def test_the_default_parents_come_after_the_callers(self):
+        blocked = os.path.join(self.tmp, "blocked")
+        with open(blocked, "w"):
+            pass
+        spare = os.path.join(self.tmp, "spare")
+        os.mkdir(spare)
+        constants = {"DEFAULT_TEMP_PARENTS": [blocked, spare]}
+        for name, value, parent in (("caller's", self.temp, self.temp), ("caller's, with a slash", self.temp + "/", self.temp),
+                                    ("none", None, spare), ("empty", "", spare), ("a file", blocked, spare),
+                                    ("absent", os.path.join(self.tmp, "absent"), spare)):
+            with self.subTest(name):
+                self.forget()
+                self.record_program()
+                r, _ = self.drive(self.TEXT, constants=constants, TMPDIR=value)
+                self.assert_sent(r)
+                self.what_it_saw(parent)
+                self.assertEqual((os.listdir(self.temp), os.listdir(spare)), ([], []))
+
+    def test_only_a_private_folder_is_used(self):
+        # mkdtemp cannot be made to go wrong from outside, so its answer is replaced here.
+        mod = load_poster()
+        self.assertTrue(hasattr(mod, "_make_check_folder"), "no function makes the folder")
+        good, link, wide, plain = (os.path.join(self.tmp, n) for n in ("good", "link", "wide", "plain"))
+        os.mkdir(good, 0o700)
+        os.symlink(good, link)
+        os.mkdir(wide)
+        os.chmod(wide, 0o755)
+        with open(plain, "w"):
+            pass
+        env = {"TMPDIR": self.temp}
+        with mock.patch.object(mod, "DEFAULT_TEMP_PARENTS", ()):
+            for path, want in ((good, good), (link, None), (wide, None), (plain, None),
+                               (os.path.join(self.tmp, "absent"), None)):
+                with self.subTest(os.path.basename(path)), \
+                        mock.patch.object(mod.tempfile, "mkdtemp", return_value=path):
+                    self.assertEqual(mod._make_check_folder(env), want)
+            self.assertTrue(os.path.isdir(good) and os.path.islink(link) and os.path.exists(plain))
+            with mock.patch.object(mod.tempfile, "mkdtemp", return_value=good), \
+                    mock.patch.object(mod.os, "getuid", return_value=os.getuid() + 1):
+                self.assertIsNone(mod._make_check_folder(env), "another user's folder")
+
+    def test_no_check_needs_no_folder(self):
+        r, _ = self.drive(self.TEXT, constants={"DEFAULT_TEMP_PARENTS": []}, TMPDIR=None)
+        self.assert_sent(r)
+
+
+# A check program that needs a temp file: it writes the text there and reads it back.
+NEEDS_TEMP_FILE = """
+import os, sys, tempfile
+%s
+try:
+    fd, path = tempfile.mkstemp()
+    with os.fdopen(fd, "wb") as f:
+        f.write(sys.stdin.buffer.read())
+    with open(path, "rb") as f:
+        text = f.read()
+except OSError:
+    sys.exit(2)
+sys.exit(1 if b"quokka" in text else 0)
+"""
+
+
+class BoxCases:
+    """One folder can be written, self.scratch; the default temp folders cannot.
+    The two classes below say how. run_box() runs the poster there."""
+
+    CLEAN = "the wombat report is ready"
+    NO_FOLDER = "guard: broken (no temp folder can be made for the program)\n"
+    program_line = ""
+
+    def setUp(self):
+        super().setUp()
+        self.scratch = os.path.join(self.tmp, "scratch")
+        os.mkdir(self.scratch)
+        self.agents = os.path.join(self.scratch, "agents")   # the held log must have a place
+        self.use(self.python_program(NEEDS_TEMP_FILE % self.program_line))
+
+    def assert_only_logs_left(self):
+        self.assertLessEqual(set(os.listdir(self.scratch)), {"agents"})
+
+    def test_harmless_text_goes_out(self):
+        r = self.run_box(self.CLEAN, TMPDIR=self.scratch)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "OK\n1700000000.000100\n", ""))
+        self.assertEqual([h["text"] for h in self.server.hits], [self.CLEAN])
+        self.assertEqual(self.held_lines(), [])
+        self.assert_only_logs_left()
+
+    def test_word_is_a_hit(self):
+        r = self.run_box(self.TEXT, TMPDIR=self.scratch)
+        self.assert_held(r, "hit")
+        self.assert_nowhere("quokka", r)
+        self.assert_only_logs_left()
+
+    def test_status_is_set(self):
+        r = self.run_box("--guard-status", TMPDIR=self.scratch)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "guard: set\n", ""))
+        self.assertEqual((self.server.hits, self.held_lines()), ([], []))
+        self.assert_only_logs_left()
+
+    def test_no_folder_that_can_be_used(self):
+        plain = os.path.join(self.tmp, "plain")
+        with open(plain, "w"):
+            pass
+        link = os.path.join(self.tmp, "link")
+        os.symlink(self.scratch, link)
+        cases = {
+            "none": {"TMPDIR": None},
+            "none, but TMP and TEMP": {"TMPDIR": None, "TMP": self.scratch, "TEMP": self.scratch},
+            "none, in a folder that can be written": {"TMPDIR": None, "cwd": self.scratch},
+            "empty": {"TMPDIR": ""},
+            "not a folder": {"TMPDIR": plain},
+            "relative": {"TMPDIR": "scratch"},
+            "a link": {"TMPDIR": link},
+            "a link with a slash": {"TMPDIR": link + "/"},
+        }
+        for name, extra in cases.items():
+            with self.subTest(name):
+                self.forget()
+                extra.setdefault("cwd", self.tmp)
+                r = self.run_box("--guard-status", **extra)
+                self.assertEqual((r.returncode, r.stdout, r.stderr), (1, self.NO_FOLDER, ""))
+                self.assertEqual(self.held_lines(), [])
+                self.assert_held(self.run_box(self.CLEAN, **extra), "cannot-judge", text=self.CLEAN)
+                self.assert_only_logs_left()
+
+
+class InBwrapBox(BoxCases, GuardCase):
+    """A real box: the whole file system is read-only, but for self.scratch."""
+
+    BOX = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--die-with-parent"]
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        try:
+            r = subprocess.run([*cls.BOX, "true"], capture_output=True, text=True, timeout=60)
+            why = r.stderr.strip().split("\n")[0] or "exit %d" % r.returncode
+        except (OSError, subprocess.TimeoutExpired) as e:
+            r, why = None, type(e).__name__
+        if r is None or r.returncode:
+            raise unittest.SkipTest("bwrap cannot start a box here (%s); InStubBox runs the same cases" % why)
+
+    def run_box(self, *args, cwd=None, **extra):
+        extra.setdefault("CC_SLACK_CHANNEL", "CENV")
+        return subprocess.run(
+            [*self.BOX, "--bind", self.scratch, self.scratch, "--chdir", cwd or self.tmp, "--",
+             sys.executable, "-B", POSTER, *args],
+            env=self.env(**extra), capture_output=True, text=True, timeout=60)
+
+    def test_the_box_is_a_box(self):
+        script = ("import sys, tempfile\nfor d in sys.argv[1:]:\n    try:\n        tempfile.mkdtemp(dir=d)\n"
+                  "        print('yes')\n    except OSError:\n        print('no')\n")
+        r = subprocess.run([*self.BOX, "--bind", self.scratch, self.scratch, "--", sys.executable, "-c", script,
+                            "/tmp", "/var/tmp", self.tmp, self.scratch], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.stdout.split(), ["no", "no", "no", "yes"], r.stderr)
+
+
+class InStubBox(BoxCases, GuardCase):
+    """The same cases with no box: a plain file stands in the place of each
+    default temp folder, for the poster (its list) and for the program
+    (tempfile.tempdir), so neither can write there. It runs on every machine."""
+
+    def setUp(self):
+        self.program_line = "tempfile.tempdir = os.environ.get('TMPDIR') or '/dev/null'"
+        super().setUp()
+
+    def run_box(self, *args, cwd=None, **extra):
+        old = os.getcwd()
+        os.chdir(cwd or self.tmp)
+        try:
+            return self.drive(*args, constants={"DEFAULT_TEMP_PARENTS": ["/dev/null"]}, **extra)[0]
+        finally:
+            os.chdir(old)
 
 
 class OneSendPath(unittest.TestCase):
