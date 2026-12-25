@@ -118,8 +118,10 @@ After the list, also after an empty one (§6), these lines in this order:
 
 1. when the test in §2 took items off: `<N> items the seats decide · <seat>, <seat>`;
 2. for each manager whose questions file gave an error: `questions of <manager>: not read`;
-3. when there are walled planes: `<N> walled planes: not read`;
-4. always, last: `screens not read: <N> sessions on my record can wait on a menu not listed here`.
+3. when you own managers that are open: `questions filed in the records of <manager>, <manager>: not
+   read, ask them there`;
+4. when there are walled planes: `<N> walled planes: not read`;
+5. always, last: `screens not read: <N> sessions on my record can wait on a menu not listed here`.
 
 ## 6. Empty list
 
@@ -136,6 +138,7 @@ Wren
 3. CHANGED · Wren · reseat the second disk in lab-2 · ~/Dropbox/remote-work/comm/Wren/2026.12.21 a Disk reseat.md · PHYSICAL · blocks the archive restore · waiting since 2026-12-21 16:40
 3 items the seats decide · Heron, Wren
 questions of Finch: not read
+questions filed in the records of Wren, Finch: not read, ask them there
 1 walled planes: not read
 screens not read: 4 sessions on my record can wait on a menu not listed here
 ```
