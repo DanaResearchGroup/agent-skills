@@ -54,12 +54,12 @@ command -v autodev_limit_wait_active >/dev/null 2>&1 ||
 command -v request_valid >/dev/null 2>&1 || request_valid(){ [ -f "${5:-$1/$3.$4}" ]; }
 command -v remove_stale_request >/dev/null 2>&1 || remove_stale_request(){ return 1; }
 # The reload line lives in request-lib.sh, beside the code that reads it back,
-# and so does the reader of a session's own pointer. Without that lib the
+# and so do the reader and the remover of a session's own pointer. Without it the
 # watcher has no line to type after a compaction, so it exits; it logs which
 # functions are missing first, since a new watcher beside an old
 # request-lib.sh otherwise stops every handoff with no trace.
 _missing=""
-for _f in reload_line_for reload_line_none pointer_handoff; do
+for _f in reload_line_for reload_line_none pointer_handoff drop_spent_pointer; do
   command -v "$_f" >/dev/null 2>&1 || _missing="$_missing $_f"
 done
 if [ -n "$_missing" ]; then
@@ -310,7 +310,7 @@ if [ -z "$reason" ]; then
   if request_valid "$STATE" "$AUTODEV_HOME/handoffs" "$sid" compact-request; then
     reason=compact-requested; compact_only=1
   elif remove_stale_request "$STATE" "$AUTODEV_HOME/handoffs" "$sid" compact-request; then
-    log "SKIP stale compact-request (its handoff is missing or predates the last compaction) — removed (pct=$pct)"
+    log "SKIP stale compact-request (its pointer names no handoff or predates the last compaction) — removed (pct=$pct)"
   fi
 fi
 if [ -z "$reason" ]; then
@@ -1107,10 +1107,10 @@ fi
 
 # The reason was latched before the lock and the idle wait, and the session may
 # have filed its own handoff since. Look once more, under the lock: a second
-# /handoff would only repeat the first (I-1473). The pointer is read as the
-# reload will read it, so a request whose pointer counts as none does not
+# /handoff would only repeat the first (I-1473). request_valid reads the pointer
+# as the reload will read it, so a request whose pointer counts as none does not
 # replace a full cycle by a compaction with no handoff.
-if [ "$compact_only" = 0 ] && pointer_handoff "$per" >/dev/null &&
+if [ "$compact_only" = 0 ] &&
    request_valid "$STATE" "$AUTODEV_HOME/handoffs" "$sid" compact-request; then
   log "cycle ($reason) turns compact-only: this session has filed its own handoff and a compact-request"
   reason=compact-requested; compact_only=1
@@ -1141,15 +1141,6 @@ fi
 handoff_written_since(){ # $1 = epoch
   pointer_handoff "$per" >/dev/null || return 1
   [ "$(date -r "$per" +%s 2>/dev/null || echo 0)" -ge "$1" ]
-}
-
-# 0 when this session's own pointer stands for this cycle: it names a file that
-# exists, and no compaction completed after it was written (one that did has
-# used it up). Its age against our /handoff says nothing: the session may have
-# written its handoff just before. With no <sid>.compacted the session never
-# compacted; a tie keeps the pointer, as in request_valid.
-own_pointer_stands(){
-  pointer_handoff "$per" >/dev/null && ! [ "$STATE/$sid.compacted" -nt "$per" ]
 }
 
 # Keep the owed compaction as compact-only: put back a consumed compact-request,
@@ -1232,11 +1223,12 @@ else
     log "handoff turn completed"
   fi
   # The handoff skill records this session's own pointer itself. When the turn
-  # wrote none, an own pointer that still stands is as good; any other goes, and
-  # the reload says that there is no handoff. No other file is looked at: the
-  # shared .latest names whichever session handed off last (I-1473).
-  if ! own_pointer_stands; then
-    rm -f "$per" 2>/dev/null
+  # wrote none, an own pointer that still stands (own_pointer_stands) is as good:
+  # its age against our /handoff says nothing, since the session may have written
+  # its handoff just before. Any other goes, and the reload says that there is no
+  # handoff. No other file is looked at: the shared .latest names whichever
+  # session handed off last (I-1473).
+  if drop_spent_pointer "$STATE" "$AUTODEV_HOME/handoffs" "$sid"; then
     log "WARN no handoff of its own: .latest.$sid is missing, names no handoff, or is older than the last compaction — dropped"
   fi
 fi

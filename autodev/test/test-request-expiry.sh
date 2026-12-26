@@ -2,9 +2,10 @@
 # Bug: a compact/handoff request was discarded after REQUEST_MAX_AGE=3600 s by
 # age alone. A /goal session whose pane never went idle lost four valid
 # handoffs this way and redid them. A request is now stale only when the
-# handoff it points to is OLDER than the session's last compaction (or there is
-# no pointer); a handoff-request, which asks for a handoff not yet written, is
-# stale only once a compaction is newer than the request. Age never removes.
+# session's own pointer is OLDER than its last compaction (or names no handoff);
+# a handoff-request, which asks for a handoff not yet written, is stale only
+# once a compaction is newer than the request. Age never removes. Until I-1473
+# the handoff FILE was compared, so an edit of an old one revived a request.
 
 . "$(dirname "$0")/lib.sh"
 
@@ -16,7 +17,8 @@ setup() {
   export MUX_LIVE_PANES="w1:p1" MUX_BUSY=0
   HF="$AUTODEV_HOME/handoffs/2026.01.01 00.00.00 handoff-h.md"
   printf 'h\n' > "$HF"
-  printf '%s\n' "$HF" > "$AUTODEV_HOME/handoffs/.latest.$SID"
+  PER="$AUTODEV_HOME/handoffs/.latest.$SID"
+  printf '%s\n' "$HF" > "$PER"
 }
 sweep() { bash "$BIN/auto-handoff-sweep.sh" >/dev/null 2>&1; }
 LOGF() { cat "$AUTODEV_HOME/logs/auto-handoff.log" 2>/dev/null; }
@@ -24,19 +26,28 @@ LOGF() { cat "$AUTODEV_HOME/logs/auto-handoff.log" 2>/dev/null; }
 echo "== compact-request =="
 setup
 : > "$STATE/$SID.compact-request"; touch -d '3 hours ago' "$STATE/$SID.compact-request"
-touch -d '4 hours ago' "$STATE/$SID.compacted"; touch -d '2 hours ago' "$HF"
+touch -d '4 hours ago' "$STATE/$SID.compacted"; touch -d '2 hours ago' "$PER"; touch -d '5 hours ago' "$HF"
 sweep
-assert_file "an old request whose handoff is newer than the last compaction is kept" "$STATE/$SID.compact-request"
+assert_file "an old request whose pointer is newer than the last compaction is kept" "$STATE/$SID.compact-request"
 assert_launched "and the watcher is re-armed for it" "$SID"
 sandbox_rm
 
+# The handoff file itself is new here: somebody edited it after the compaction.
 setup
 : > "$STATE/$SID.compact-request"
-touch -d '1 hour ago' "$STATE/$SID.compacted"; touch -d '2 hours ago' "$HF"
+touch -d '1 hour ago' "$STATE/$SID.compacted"; touch -d '2 hours ago' "$PER"
 sweep
-assert_no_file "a request whose handoff predates the last compaction is removed" "$STATE/$SID.compact-request"
+assert_no_file "a request whose pointer predates the last compaction is removed" "$STATE/$SID.compact-request"
 assert_contains "and the removal is logged" "$(LOGF)" "SKIP stale compact-request"
 assert_not_launched "and no watcher is launched" "$SID"
+sandbox_rm
+
+# The reload would take a link as no pointer, so the request has no handoff.
+setup
+: > "$STATE/$SID.compact-request"
+mv "$PER" "$SB/elsewhere"; ln -s "$SB/elsewhere" "$PER"
+sweep
+assert_no_file "a request whose pointer is a link is removed" "$STATE/$SID.compact-request"
 sandbox_rm
 
 setup
@@ -55,7 +66,7 @@ sandbox_rm
 setup
 export MUX_LIVE_PANES="w9:pNONE"
 : > "$STATE/$SID.compact-request"
-touch -d '1 hour ago' "$STATE/$SID.compacted"; touch -d '2 hours ago' "$HF"
+touch -d '1 hour ago' "$STATE/$SID.compacted"; touch -d '2 hours ago' "$PER"
 sweep
 assert_no_file "a stale request on a dead pane is removed too" "$STATE/$SID.compact-request"
 sandbox_rm
@@ -78,16 +89,23 @@ sandbox_rm
 echo "== boundary and ownership =="
 setup
 : > "$STATE/$SID.compact-request"
-touch -d '@1000000000.100000000' "$STATE/$SID.compacted"; touch -d '@1000000000.900000000' "$HF"
+touch -d '@1000000000.100000000' "$STATE/$SID.compacted"; touch -d '@1000000000.900000000' "$PER"
 sweep
-assert_file "handoff written later in the same second as the compaction -> kept" "$STATE/$SID.compact-request"
+assert_file "pointer written later in the same second as the compaction -> kept" "$STATE/$SID.compact-request"
 sandbox_rm
 
 setup
 : > "$STATE/$SID.compact-request"
-touch -d '@1000000000.900000000' "$STATE/$SID.compacted"; touch -d '@1000000000.100000000' "$HF"
+touch -d '@1000000000.900000000' "$STATE/$SID.compacted"; touch -d '@1000000000.100000000' "$PER"
 sweep
-assert_no_file "handoff written earlier in the same second -> removed" "$STATE/$SID.compact-request"
+assert_no_file "pointer written earlier in the same second -> removed" "$STATE/$SID.compact-request"
+sandbox_rm
+
+setup
+: > "$STATE/$SID.compact-request"
+touch -d '@1000000000.100000000' "$STATE/$SID.compacted" "$PER"
+sweep
+assert_file "pointer and compaction at the same instant -> kept" "$STATE/$SID.compact-request"
 sandbox_rm
 
 setup
@@ -115,7 +133,7 @@ for variant in valid nopointer predates; do
   : > "$STATE/$SID.compact-request"
   case "$variant" in
     nopointer) rm -f "${AUTODEV_HOME:?}/handoffs/.latest.$SID" ;;
-    predates) touch -d '1 hour ago' "$STATE/$SID.compacted"; touch -d '2 hours ago' "$HF" ;;
+    predates) touch -d '1 hour ago' "$STATE/$SID.compacted"; touch -d '2 hours ago' "$PER" ;;
   esac
   AUTODEV_SETTLE=0 AUTODEV_PRECHECK=1 AUTODEV_WAIT_IDLE=1 MUX_BUSY=1 bash "$BIN/auto-handoff-watch.sh" "$SID" >/dev/null 2>&1
   [ -f "$STATE/$SID.compact-request" ] && w=kept || w=removed
@@ -132,7 +150,7 @@ echo "== removal races =="
 LIBCALL() { ( . "$SKILL_DIR/bin/request-lib.sh"; "$@" ); }
 setup
 : > "$STATE/$SID.compact-request"
-touch -d '1 hour ago' "$STATE/$SID.compacted"; touch -d '2 hours ago' "$HF"
+touch -d '1 hour ago' "$STATE/$SID.compacted"; touch -d '2 hours ago' "$PER"
 LIBCALL remove_stale_request "$STATE" "$AUTODEV_HOME/handoffs" "$SID" compact-request
 assert_eq "a genuinely stale request is removed" "$([ -f "$STATE/$SID.compact-request" ] && echo kept || echo removed)" removed
 assert_eq "and no claim file is left behind" "$(ls "$STATE" | grep -c 'compact-request\.')" 0
@@ -162,7 +180,7 @@ sandbox_rm
 # Sweep + watcher both cleaning the same stale request: it ends removed, once, with no error.
 setup; cp "$SKILL_DIR/bin/auto-handoff-watch.sh" "$BIN/"
 : > "$STATE/$SID.compact-request"
-touch -d '1 hour ago' "$STATE/$SID.compacted"; touch -d '2 hours ago' "$HF"
+touch -d '1 hour ago' "$STATE/$SID.compacted"; touch -d '2 hours ago' "$PER"
 AUTODEV_SETTLE=0 AUTODEV_PRECHECK=1 AUTODEV_WAIT_IDLE=1 MUX_BUSY=1 bash "$BIN/auto-handoff-watch.sh" "$SID" >/dev/null 2>&1 &
 stub_watcher
 sweep

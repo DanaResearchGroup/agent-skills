@@ -517,16 +517,17 @@ assert_contains "unexpanded ~: the hook's context fails closed" "$(cat "$SB/hook
 marker_for ""
 assert_true "unexpanded ~: fail-closed record matches the fail-closed reload" delivered
 
-# A relative pointer is judged from the hook's own directory; a reload naming
-# it from elsewhere does not match the record.
+# A relative pointer counts as none (I-1473), also where it does resolve, in the
+# hook's own directory: the hook, like the watcher, falls back to the fail-closed
+# text, and a reload naming the relative path is not proved by the record.
 mkdir -p "$SB/cwd/rel"; printf 'x\n' > "$SB/cwd/rel/h.md"
 printf '%s\n' 'rel/h.md' > "$AUTODEV_HOME/handoffs/.latest.$SID"
 ( cd "$SB/cwd" && hook "$SID" > /dev/null )
-assert_eq "relative path: the record holds what the hook injected" "$(cat "$STATE/$SID.compact-handoff")" "rel/h.md"
+assert_eq "relative path: the record is empty" "$(cat "$STATE/$SID.compact-handoff")" ""
 marker_for ""
-assert_false "relative path: a fail-closed reload is not proved by it" delivered
+assert_true "relative path: the fail-closed reload is proved by it" delivered
 marker_for "rel/h.md"
-assert_true "relative path: the same relative reload is" delivered
+assert_false "relative path: a reload naming the relative path is not" delivered
 
 # A handoffs directory the hook cannot read: the record is empty, so a reload
 # naming a real handoff stays owed.
@@ -579,7 +580,7 @@ WATCH="$BIN/auto-handoff-watch.sh"
 # An older lib: request_valid and reload_line_for only.
 { sed -n '/^request_valid()/,/^}/p' "$SKILL_DIR/bin/request-lib.sh"
   sed -n '/^reload_line_for()/,/^}/p' "$SKILL_DIR/bin/request-lib.sh"; } > "$BIN/request-lib.sh"
-missing_lib_case "older lib" "reload_line_none pointer_handoff"
+missing_lib_case "older lib" "reload_line_none pointer_handoff drop_spent_pointer"
 sandbox_rm
 for form in absent dangling loop dir; do
   setup
@@ -591,7 +592,7 @@ for form in absent dangling loop dir; do
     loop)     ln -s "$BIN/request-lib.sh" "$BIN/request-lib.sh" ;;
     dir)      mkdir -p "$SB/adir"; ln -s "$SB/adir" "$BIN/request-lib.sh" ;;
   esac
-  missing_lib_case "lib $form" "reload_line_for reload_line_none pointer_handoff"
+  missing_lib_case "lib $form" "reload_line_for reload_line_none pointer_handoff drop_spent_pointer"
   sandbox_rm
 done
 # A watcher run by a relative path, from a directory with spaces and quotes.
@@ -599,7 +600,7 @@ setup
 d="$SB/a dir with \"quotes\" and 'apostrophes'"
 mkdir -p "$d"; cp -r "$BIN" "$d/bin"; rm -f "$d/bin/request-lib.sh"
 WATCH="${d#"$SB"/}/bin/auto-handoff-watch.sh"
-missing_lib_case "relative path with spaces/quotes" "reload_line_for reload_line_none pointer_handoff"
+missing_lib_case "relative path with spaces/quotes" "reload_line_for reload_line_none pointer_handoff drop_spent_pointer"
 sandbox_rm
 
 # --- replay: the Grants seat on 2026-12-17 -------------------------------------

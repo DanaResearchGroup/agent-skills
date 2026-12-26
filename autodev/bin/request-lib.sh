@@ -4,9 +4,12 @@
 # Age never decides. A /goal session can run one turn for hours with the pane
 # never idle, so a perfectly good request outlives any TTL and was being deleted
 # unserved. A request is stale only when it has been SATISFIED or cannot be:
-#   compact-request  the handoff it points to (handoffs/.latest.<sid>) is missing,
-#                    or is OLDER than the session's last compaction
+#   compact-request  the session's own pointer (handoffs/.latest.<sid>) does not
+#                    stand (own_pointer_stands): it names no handoff, or the
+#                    POINTER is OLDER than the session's last compaction
 #                    (<sid>.compacted) — that compaction already consumed it.
+#                    The age of the handoff file it names never counts: a later
+#                    edit of an old handoff must not revive a spent request.
 #   handoff-request  asks for a handoff that is not written yet, so no pointer is
 #                    expected; stale only once a compaction is newer than the request.
 # Comparisons use -nt (sub-second where available); an exact tie keeps the request,
@@ -22,11 +25,7 @@ request_valid() {
     ! [ "$comp" -nt "$req" ]
     return
   fi
-  local ptr hf
-  ptr=$(head -n1 "$handoffs/.latest.$sid" 2>/dev/null) || return 1
-  [ -n "$ptr" ] && [ -f "$ptr" ] || return 1
-  [ -f "$comp" ] || return 0
-  ! [ "$comp" -nt "$ptr" ]
+  own_pointer_stands "$state" "$handoffs" "$sid"
 }
 
 # Remove a stale request without ever deleting a valid one. Judging then rm'ing is
@@ -64,6 +63,31 @@ pointer_handoff() { # $1 = pointer file
   case "$p" in *$'\n'*) return 1 ;; /*) ;; *) return 1 ;; esac
   [ -f "$p" ] || return 1
   printf '%s' "$p"
+}
+
+# 0 when a session's own pointer still stands: it names a handoff, and no
+# compaction completed after the pointer was written (one that did has used it
+# up). With no <sid>.compacted the session never compacted; a tie keeps the
+# pointer. The one freshness rule, for request_valid and for the watcher.
+own_pointer_stands() { # $1 = state dir, $2 = handoffs dir, $3 = sid, [$4 = pointer file to judge]
+  local ptr=${4:-$2/.latest.$3}
+  pointer_handoff "$ptr" >/dev/null && ! [ "$1/$3.compacted" -nt "$ptr" ]
+}
+
+# Remove a session's own pointer that does not stand, and never a good one:
+# request-handoff.sh can put a new pointer in place between the look and the
+# removal. As in remove_stale_request: claim, judge the claimed file, put it back
+# when it is good, never over a newer one. A rename keeps the mtime, so the
+# claimed file is judged by the time it was written.
+# Returns 0 when no pointer that stands is left, 1 when one stands.
+drop_spent_pointer() { # $1 = state dir, $2 = handoffs dir, $3 = sid
+  local per="$2/.latest.$3" claim="$2/.latest.$3.stale.$$"
+  own_pointer_stands "$1" "$2" "$3" && return 1
+  if mv -f "$per" "$claim" 2>/dev/null; then
+    own_pointer_stands "$1" "$2" "$3" "$claim" && mv -n "$claim" "$per" 2>/dev/null
+    rm -f "$claim" 2>/dev/null   # spent, or good but a newer pointer is there
+  fi
+  ! own_pointer_stands "$1" "$2" "$3"
 }
 
 # The reload line the watcher types after a compaction, and its fail-closed

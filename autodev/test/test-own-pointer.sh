@@ -11,7 +11,10 @@
 # the last compaction stands, whatever its age against /handoff; any other is
 # dropped and the session is told so; a compact-request filed before the cycle
 # commits makes it compact-only; a pointer that is a link, holds two lines, or
-# names a relative or missing path counts as none.
+# names a relative or missing path counts as none. The same holds at the second
+# door to a session, the SessionStart hook; the age of the pointer decides, never
+# that of the handoff file; and a pointer that lands while a spent one is being
+# removed stays.
 
 . "$(dirname "$0")/lib.sh"
 
@@ -62,12 +65,15 @@ compacted_at() { date -d "$1" +%s > "$STATE/$SID.compacted"; touch -d "$1" "$STA
 other_session() { printf 'not ours\n' > "$FOREIGN"; printf '%s\n' "$FOREIGN" > "$H/.latest"; }
 
 # Each odd form of a pointer names (or leads to) a real handoff, so only the
-# form itself can make it count as none; "missing" names no file.
-odd_pointer() { # $1 = link | two-lines | relative | missing
+# form itself can make it count as none; "missing" names no file. The link leads
+# to the shared file, and so to the other session's handoff. "blank-line" is the
+# form of two lines that a plain $(cat) takes for one.
+odd_pointer() { # $1 = link | two-lines | blank-line | relative | missing
   rm -f "$PER"
   case "$1" in
-    link) printf '%s\n' "$OURS" > "$SB/elsewhere"; ln -s "$SB/elsewhere" "$PER" ;;
+    link) other_session; ln -s "$H/.latest" "$PER" ;;
     two-lines) printf '%s\n%s\n' "$OURS" "$OURS" > "$PER" ;;
+    blank-line) printf '%s\n\n' "$OURS" > "$PER" ;;
     relative) printf '%s\n' "handoffs/${OURS##*/}" > "$PER" ;;
     missing) printf '%s\n' "$H/2026.01.04 00.00.00 handoff-gone.md" > "$PER" ;;
   esac
@@ -100,8 +106,22 @@ session_side() { # $1 = command at /handoff, $2 = command at /compact
 watch() { ( cd "$AUTODEV_HOME" && bash "$BIN/auto-handoff-watch.sh" "$SID" ) >/dev/null 2>&1; }
 cycle() { session_side "$@"; watch; : > "$SB/side-stop"; wait "$side" 2>/dev/null; }
 
-assert_reload() { # $1 = label, $2 = own | newer | none
+# What the SessionStart hook gave the session, the second door besides the reload.
+assert_hook() { # $1 = label, $2 = own | newer | none
+  local ctx
+  ctx=$(jq -r .hookSpecificOutput.additionalContext "$SB/hook.out" 2>&1)
+  case "$2" in
+    own) assert_eq "$1: the hook names this session's own handoff" "${ctx##*leaves off: }" "$OURS" ;;
+    newer) assert_eq "$1: the hook names this session's own handoff" "${ctx##*leaves off: }" "$NEWER" ;;
+    none) assert_contains "$1: the hook says there is no handoff" "$ctx" "no handoff is registered for THIS session"
+          assert_not_contains "$1: and the hook names no file" "$ctx" "leaves off: " ;;
+  esac
+  assert_not_contains "$1: another session's path is never given by the hook" "$ctx" "$FOREIGN"
+}
+
+assert_reload() { # $1 = label, $2 = own | newer | none; both doors
   local want
+  assert_hook "$1" "$2"
   case "$2" in own) want=$(reload_of "$OURS") ;; newer) want=$(reload_of "$NEWER") ;; esac
   if [ "$2" = none ]; then
     assert_contains "$1: the reload says there is no handoff" "$(sent)" "$NONE"
@@ -183,6 +203,22 @@ assert_eq "a request whose pointer is a link: /handoff is sent" "$(count_sent /h
 assert_reload "a request whose pointer is a link" none
 sandbox_rm
 
+# The compaction used the pointer up. An edit of the handoff file it names must
+# not bring the spent request back to life, or the session gets no /handoff.
+setup 20
+own_pointer '2 hours ago'; compacted_at '1 hour ago'
+: > "$STATE/$SID.compact-request"
+printf 'edited after the compaction\n' >> "$OURS"
+: > "$STATE/$SID.handoff-request"; touch -d '1 minute ago' "$STATE/$SID.handoff-request"
+writes_newer() {
+  printf 'ours\n' > "$NEWER"
+  bash "$BIN/request-handoff.sh" "$SID" --compact-only --handoff "$NEWER" >/dev/null 2>&1
+}
+cycle writes_newer
+assert_eq "an old handoff file edited after the compaction: /handoff is sent" "$(count_sent /handoff)" 1
+assert_reload "an old handoff file edited after the compaction" newer
+sandbox_rm
+
 echo "== no request: /handoff is sent, and its turn writes nothing =="
 setup 40
 compacted_at '3 hours ago'
@@ -190,7 +226,6 @@ own_pointer '10 seconds ago'
 cycle
 assert_eq "own pointer older than /handoff: /handoff was sent" "$(count_sent /handoff)" 1
 assert_reload "own pointer older than /handoff" own
-assert_contains "own pointer older than /handoff: the hook names it too" "$(cat "$SB/hook.out")" "$OURS"
 sandbox_rm
 setup 40
 own_pointer '2 hours ago'
@@ -217,16 +252,64 @@ assert_reload "pointer older than the compaction" none
 assert_no_file "pointer older than the compaction: dropped" "$PER"
 assert_eq "pointer older than the compaction: one WARN line after the handoff turn" \
   "$(LOGF | grep -c 'WARN no handoff of its own')" 1
+no_claim_left() { assert_eq "$1: no claimed pointer is left" "$(find "$H" -name '.latest.*.stale.*')" ""; }
+no_claim_left "pointer older than the compaction"
+sandbox_rm
+
+echo "== a good pointer that lands while a spent one is removed =="
+# Stand-ins for mv and rm: the first time the own pointer is about to be removed
+# or renamed away, the session's new pointer lands just before.
+landing_tools() {
+  local t
+  printf 'ours\n' > "$NEWER"
+  mkdir -p "$SB/tools"
+  for t in mv rm; do
+    { printf '#!/usr/bin/env bash\nreal=%q mv=%q per=%q newer=%q landed=%q\n' \
+        "$(command -v "$t")" "$(command -v mv)" "$PER" "$NEWER" "$SB/landed"
+      cat <<'TOOL'
+n=$#; [ "${0##*/}" = mv ] && n=$(( $# - 1 ))   # the last word of mv is where it goes
+for a in "${@:1:$n}"; do
+  if [ "$a" = "$per" ] && [ ! -e "$landed" ]; then
+    : > "$landed"
+    printf '%s\n' "$newer" > "$per.tmp.0" && "$mv" -f "$per.tmp.0" "$per"
+  fi
+done
+exec "$real" "$@"
+TOOL
+    } > "$SB/tools/$t"
+    chmod +x "$SB/tools/$t"
+  done
+}
+setup 40
+own_pointer '2 hours ago'
+compacted_at '1 hour ago'
+landing_tools
+PATH="$SB/tools:$PATH" cycle
+assert_file "lands during the removal: the new pointer did land then" "$SB/landed"
+assert_eq "lands during the removal: the new pointer stays" "$(cat "$PER" 2>/dev/null)" "$NEWER"
+assert_reload "lands during the removal" newer
+assert_not_contains "lands during the removal: no WARN that there is no handoff" "$(LOGF)" "WARN no handoff of its own"
+no_claim_left "lands during the removal"
+sandbox_rm
+# Two land: a good one just before the claim, a newer one before it is put back.
+setup 40
+own_pointer '2 hours ago'
+compacted_at '1 hour ago'
+# shellcheck disable=SC1091,SC2317,SC2329  # mv is called by the sourced lib
+( . "$BIN/request-lib.sh"
+  mv() {
+    case "$1" in -f) printf '%s\n' "$OURS" > "$PER" ;; -n) printf 'ours\n' > "$NEWER"; printf '%s\n' "$NEWER" > "$PER" ;; esac
+    command mv "$@"
+  }
+  drop_spent_pointer "$STATE" "$H" "$SID" ); rc=$?
+assert_eq "a newer one lands before the claimed one is put back: the newer one stays" "$(cat "$PER")|$rc" "$NEWER|1"
+no_claim_left "a newer one lands before the claimed one is put back"
 sandbox_rm
 
 echo "== a normal cycle: /handoff writes a new own pointer =="
 setup 40
 own_pointer '2 hours ago'
 compacted_at '1 hour ago'
-writes_newer() {
-  printf 'ours\n' > "$NEWER"
-  bash "$BIN/request-handoff.sh" "$SID" --compact-only --handoff "$NEWER" >/dev/null 2>&1
-}
 cycle writes_newer
 assert_reload "normal cycle" newer
 assert_contains "normal cycle: completed" "$(LOGF)" "CYCLE COMPLETE (threshold, dry=0)"
@@ -257,6 +340,37 @@ for form in link two-lines relative missing; do
   sandbox_rm
 done
 
+echo "== the SessionStart hook by itself =="
+run_hook() { # $1 = what the harness writes to the hook; sets rc
+  ( cd "$AUTODEV_HOME" && printf '%s' "$1" | bash "$BIN/sessionstart-compact.sh" > "$SB/hook.out" 2>/dev/null ); rc=$?
+}
+setup 40
+own_pointer now
+run_hook "{\"session_id\":\"$SID\"}"
+assert_hook "a good pointer, at the hook" own
+rm -f "$BIN/request-lib.sh"
+run_hook "{\"session_id\":\"$SID\"}"
+assert_eq "no request-lib.sh, at the hook: exit 0" "$rc" 0
+assert_hook "no request-lib.sh, at the hook" none
+sandbox_rm
+for form in link two-lines blank-line relative missing; do
+  setup 40
+  odd_pointer "$form"
+  run_hook "{\"session_id\":\"$SID\"}"
+  assert_eq "$form, at the hook: exit 0" "$rc" 0
+  assert_hook "$form, at the hook" none
+  assert_eq "$form, at the hook: the record says that no handoff was given" \
+    "$(cat "$STATE/$SID.compact-handoff")" ""
+  sandbox_rm
+done
+setup 40
+for input in '' 'no json' '[]' '{"session_id":7}' '{"session_id":"../x"}'; do
+  run_hook "$input"
+  assert_eq "input [$input], at the hook: exit 0" "$rc" 0
+  assert_hook "input [$input], at the hook" none
+done
+sandbox_rm
+
 echo "== pointer_handoff, the one reader =="
 setup 40
 # shellcheck disable=SC1091
@@ -265,7 +379,7 @@ own_pointer now
 assert_eq "one absolute path: printed" "$(pointer_handoff "$PER")" "$OURS"
 printf '%s' "$OURS" > "$PER"
 assert_eq "no newline at the end: printed" "$(pointer_handoff "$PER")" "$OURS"
-for form in link two-lines relative missing; do
+for form in link two-lines blank-line relative missing; do
   odd_pointer "$form"
   got=$(cd "$AUTODEV_HOME" && pointer_handoff "$PER"); rc=$?
   assert_eq "$form: nothing printed, status 1" "$got|$rc" "|1"
