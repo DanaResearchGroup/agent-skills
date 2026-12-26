@@ -20,7 +20,9 @@ setup_install() {
   sandbox_new
   FAKEBIN="$SB/fakebin"; mkdir -p "$FAKEBIN" "$SB/home"
   printf '#!/usr/bin/env bash\necho "systemctl $*" >> "%s/calls.log"\nexit 0\n' "$SB" > "$FAKEBIN/systemctl"
-  printf '#!/usr/bin/env bash\necho "crontab $*" >> "%s/calls.log"\ncat >/dev/null 2>&1\nexit 0\n' "$SB" > "$FAKEBIN/crontab"
+  # Like the real one, it reads stdin only for `crontab -`: on `crontab -l` a
+  # read would wait for good when the test's own stdin is open.
+  printf '#!/usr/bin/env bash\necho "crontab $*" >> "%s/calls.log"\ncase "$* " in "- "*) cat >/dev/null 2>&1 ;; esac\nexit 0\n' "$SB" > "$FAKEBIN/crontab"
   chmod +x "$FAKEBIN"/*
   : > "$SB/calls.log"
 }
