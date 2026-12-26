@@ -53,12 +53,13 @@ command -v autodev_limit_wait_active >/dev/null 2>&1 ||
 # Never let a missing lib make every request look stale: fall back to "exists".
 command -v request_valid >/dev/null 2>&1 || request_valid(){ [ -f "${5:-$1/$3.$4}" ]; }
 command -v remove_stale_request >/dev/null 2>&1 || remove_stale_request(){ return 1; }
-# The reload line lives in request-lib.sh, beside the code that reads it back.
-# Without that lib the watcher has no line to type after a compaction, so it
-# exits; it logs which functions are missing first, since a new watcher beside
-# an old request-lib.sh otherwise stops every handoff with no trace.
+# The reload line lives in request-lib.sh, beside the code that reads it back,
+# and so do the reader and the remover of a session's own pointer. Without it the
+# watcher has no line to type after a compaction, so it exits; it logs which
+# functions are missing first, since a new watcher beside an old
+# request-lib.sh otherwise stops every handoff with no trace.
 _missing=""
-for _f in reload_line_for reload_line_none; do
+for _f in reload_line_for reload_line_none pointer_handoff drop_spent_pointer; do
   command -v "$_f" >/dev/null 2>&1 || _missing="$_missing $_f"
 done
 if [ -n "$_missing" ]; then
@@ -133,10 +134,12 @@ HEARTBEAT_EVERY=600 # emit at most one HEARTBEAT log line per this many seconds
 
 log(){ printf '%s [%s] %s\n' "$(date +'%Y.%m.%d %H.%M.%S')" "$sid" "$*" >> "$LOG"; }
 
+# This session's own handoff pointer: the only pointer this watcher ever reads.
+per="$AUTODEV_HOME/handoffs/.latest.$sid"
+
 prepare_reload_line(){
-  local ptr="$AUTODEV_HOME/handoffs/.latest.$sid" hf=""
-  [ -f "$ptr" ] && hf=$(cat "$ptr" 2>/dev/null)
-  if [ -n "$hf" ] && { [ "$DRY" = 1 ] || [ -f "$hf" ]; }; then
+  local hf
+  if hf=$(pointer_handoff "$per"); then
     pending_reload_line=$(reload_line_for "$hf")
     reload_has_handoff=1
   else
@@ -301,13 +304,13 @@ elif request_valid "$STATE" "$AUTODEV_HOME/handoffs" "$sid" handoff-request; the
 elif remove_stale_request "$STATE" "$AUTODEV_HOME/handoffs" "$sid" handoff-request; then
   log "SKIP stale handoff-request (a compaction is newer than it) — removed (pct=$pct)"
 fi
-# compact-request is honored only when no full handoff-request is pending (a
-# handoff-request means "write a fresh handoff too", which supersedes it).
+# Here a handoff-request comes first; a valid compact-request still turns the
+# cycle compact-only just before the TRIGGER line (I-1473).
 if [ -z "$reason" ]; then
   if request_valid "$STATE" "$AUTODEV_HOME/handoffs" "$sid" compact-request; then
     reason=compact-requested; compact_only=1
   elif remove_stale_request "$STATE" "$AUTODEV_HOME/handoffs" "$sid" compact-request; then
-    log "SKIP stale compact-request (its handoff is missing or predates the last compaction) — removed (pct=$pct)"
+    log "SKIP stale compact-request (its pointer names no handoff or predates the last compaction) — removed (pct=$pct)"
   fi
 fi
 if [ -z "$reason" ]; then
@@ -1102,6 +1105,17 @@ if [ "$reason" = compact-requested ] && [ ! -f "$creq" ]; then
   log "ABORT compact-request withdrawn before trigger (pct=$pct)"; exit 0
 fi
 
+# The reason was latched before the lock and the idle wait, and the session may
+# have filed its own handoff since. Look once more, under the lock: a second
+# /handoff would only repeat the first (I-1473). request_valid reads the pointer
+# as the reload will read it, so a request whose pointer counts as none does not
+# replace a full cycle by a compaction with no handoff.
+if [ "$compact_only" = 0 ] &&
+   request_valid "$STATE" "$AUTODEV_HOME/handoffs" "$sid" compact-request; then
+  log "cycle ($reason) turns compact-only: this session has filed its own handoff and a compact-request"
+  reason=compact-requested; compact_only=1
+fi
+
 rm -f "$STATE/$sid.busy-deferrals" 2>/dev/null
 rm -f "$STATE/$sid.deferred" 2>/dev/null   # committed to the cycle: no longer merely deferring
 autodev_ctx_over "$STATE" "$sid" gt
@@ -1125,10 +1139,8 @@ fi
 # 0 when this session's own handoff pointer was written at or after $1 and
 # names a file that exists: the handoff of the turn we drove has landed.
 handoff_written_since(){ # $1 = epoch
-  local per="$AUTODEV_HOME/handoffs/.latest.$sid" hf
-  [ -s "$per" ] && [ "$(date -r "$per" +%s 2>/dev/null || echo 0)" -ge "$1" ] || return 1
-  hf=$(head -n1 "$per" 2>/dev/null)
-  [ -n "$hf" ] && [ -f "$hf" ]
+  pointer_handoff "$per" >/dev/null || return 1
+  [ "$(date -r "$per" +%s 2>/dev/null || echo 0)" -ge "$1" ]
 }
 
 # Keep the owed compaction as compact-only: put back a consumed compact-request,
@@ -1210,28 +1222,14 @@ else
     fi
     log "handoff turn completed"
   fi
-  # The handoff skill writes THIS session's own pointer (.latest.<sid>) directly,
-  # so there is normally nothing to do here. Copying the shared .latest — as this
-  # used to do unconditionally — is a race, not a safeguard: between our /handoff
-  # turn ending and the copy, any of the ~25 concurrent sessions on this box can
-  # clobber .latest, and we would then cache THEIR mission as ours, permanently
-  # and invisibly. So only adopt the shared pointer as a bridge for older handoff
-  # skills, and only when the file it names was written during the turn we just
-  # drove (mtime >= t0) — the one moment it is provably ours.
-  per="$AUTODEV_HOME/handoffs/.latest.$sid"
-  if [ ! -s "$per" ] || [ "$(date -r "$per" +%s 2>/dev/null || echo 0)" -lt "$t0" ]; then
-    cand=""; [ -s "$AUTODEV_HOME/handoffs/.latest" ] &&
-      cand=$(cat "$AUTODEV_HOME/handoffs/.latest" 2>/dev/null)
-    if [ -n "$cand" ] && [ -f "$cand" ] &&
-       [ "$(date -r "$cand" +%s 2>/dev/null || echo 0)" -ge "$t0" ]; then
-      ptmp="$per.tmp.$$"
-      printf '%s\n' "$cand" > "$ptmp" 2>/dev/null &&
-        mv -f "$ptmp" "$per" 2>/dev/null || rm -f "$ptmp" 2>/dev/null
-      log "legacy handoff: adopted .latest by mtime proof (written during our turn)"
-    else
-      rm -f "$per" 2>/dev/null
-      log "WARN handoff wrote no per-session pointer, and .latest is not provably ours"
-    fi
+  # The handoff skill records this session's own pointer itself. When the turn
+  # wrote none, an own pointer that still stands (own_pointer_stands) is as good:
+  # its age against our /handoff says nothing, since the session may have written
+  # its handoff just before. Any other goes, and the reload says that there is no
+  # handoff. No other file is looked at: the shared .latest names whichever
+  # session handed off last (I-1473).
+  if drop_spent_pointer "$STATE" "$AUTODEV_HOME/handoffs" "$sid"; then
+    log "WARN no handoff of its own: .latest.$sid is missing, names no handoff, or is older than the last compaction — dropped"
   fi
 fi
 

@@ -344,28 +344,44 @@ the deferral above, and therefore records it even when no marker is filed. That 
 load-bearing rather than tidy: on the threshold path the watcher invokes the handoff itself, so
 its cycle lock is *always* live while the handoff skill runs, and the deferral is the common case,
 not an edge case. A pointer written after the check would never be written on the harness's main
-route — the reload would fall back to the mtime bridge below, which a concurrent writer can
-defeat. Recording which handoff *we* wrote is bookkeeping about ourselves: idempotent, racing
-nothing, and correct whether or not a cycle gets filed.
+route — the reload would then tell the session that it has no handoff. Recording which handoff *we*
+wrote is bookkeeping about ourselves: idempotent, racing nothing, and correct whether or not a
+cycle gets filed.
 
-This is the only pointer that is ever read back. `~/agents/handoffs/.latest` is shared,
-machine-wide and last-writer-wins: on a box running many concurrent sessions it names whoever
-handed off most recently. The watcher and the post-compaction SessionStart hook therefore read
-**only** `.latest.<sid>` and **never fall back** to the shared file (nor to "the newest handoff
-in the directory"). A missing pointer **fails closed** — the session is told to re-orient from
-its own transcript. Resuming nothing is recoverable; silently resuming another session's mission
-while the pane still reads healthy is not.
+This is the only pointer that is ever read back. Older handoff skills also wrote
+`~/agents/handoffs/.latest`, which is shared, machine-wide and last-writer-wins: it names whoever
+handed off most recently, and old ones still lie on the machines. No program here reads or writes
+it. The watcher and the post-compaction SessionStart hook read **only** `.latest.<sid>` and
+**never fall back** to the shared file (nor to "the newest handoff in the directory"). A missing
+pointer **fails closed** — the session is told to re-orient from its own transcript. Resuming
+nothing is recoverable; silently resuming another session's mission while the pane still reads
+healthy is not.
+
+After a `/handoff` turn the watcher keeps `.latest.<sid>` when it names a file that exists and no
+compaction (`~/agents/state/<sid>.compacted`) is newer than it, also when the pointer is older than
+the `/handoff`: the session may have written its handoff just before. Any other pointer is dropped
+with one `WARN` line, and the reload says that there is no handoff. A `compact-request` is valid by
+the same rule (`own_pointer_stands` in `bin/request-lib.sh`): the age of the pointer counts, and an
+edit of an old handoff file does not make a spent request valid again. The watcher, the SessionStart
+hook, `request_valid` and `request-handoff.sh` all read the pointer through `pointer_handoff` in the
+same file: a link, more than one line, a path that is not absolute, or a missing file counts as no
+pointer. One limit: a regular own pointer, or a saved reload marker, that a watcher from before this
+rule filled with another session's path cannot be told from a good one, and the first compaction
+uses it up.
+
+Just before a full cycle commits, the watcher looks once more for a valid `compact-request`. When
+the session has filed one meanwhile, the cycle goes on as compact-only and no second `/handoff` is
+sent, whatever started it.
 
 Always pass `--handoff`. Without it, `--compact-only` files a marker only when `.latest.<sid>`
-already names an existing handoff, so a re-run after an earlier `--handoff` still works. Otherwise
-it **refuses**: exit 2, one stderr line telling you to pass `--handoff <absolute path>`, and no
-marker, on the mid-cycle path too. It **never copies** the shared `.latest`: that file names
-whichever session handed off last, and copying it once pointed a seat at another seat's handoff. The
-pointed-to file's name need not hold the sid (handoff files are named
-`<YYYY.MM.DD HH.MM.SS> handoff-<topic>.md`); `.latest.<sid>` is written only by an explicit
-`--handoff` for that sid, and that is the proof. In the threshold path the watcher accepts the
-shared `.latest` solely when the file it names was written during the handoff turn the watcher
-itself just drove (mtime proof) — the one moment it is provably ours.
+already names an existing handoff, so a re-run after an earlier `--handoff` still works. (After the
+next compaction the pointer is used up: a marker filed on it is removed as stale, with one log
+line.) Otherwise it **refuses**: exit 2, one stderr line telling you to pass
+`--handoff <absolute path>`, and no marker, on the mid-cycle path too. It **never copies** the
+shared `.latest`: that file names whichever session handed off last, and copying it once
+pointed a seat at another seat's handoff. The pointed-to file's name need not hold the sid (handoff
+files are named `<YYYY.MM.DD HH.MM.SS> handoff-<topic>.md`); `.latest.<sid>` is written only by an
+explicit `--handoff` for that sid, and that is the proof.
 
 Resolution of "this session" is `explicit arg` → the host session environment
 (`$CLAUDE_CODE_SESSION_ID`, `$CODEX_SESSION_ID`, or `$CODEX_THREAD_ID`) → the reverse pane-owner
