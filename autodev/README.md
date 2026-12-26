@@ -66,6 +66,7 @@ autodev/
     test-install-sweeper.sh    # the generated systemd unit (incl. the KillMode=process guard)
     test-herdr-panes-snapshot.sh # the sweep's validated, private herdr pane snapshot
     test-flag-facts.sh         # a failed herdr read sets and clears no flag; every clear logs; a dead session's ownership-refused flag clears, unless its archive move fails; a failed owner read sends nothing
+    test-sweep-cost.sh         # a dead session starts no program in a sweep; every session that can still need something is served as before
     test-seat-server.sh        # a seat's named herdr server: its socket rides with the binding, so the timer reaches its own w1:p1
     test-cache-warmth.sh       # the cache badge: countdown in the tab, deadline in the status line
     test-fleet-digest.sh       # forced gh-missing / unreadable-root failures: section isolation, not just happy path
@@ -81,6 +82,13 @@ re-invokes the watcher for any session that still looks like it needs a cycle. I
 nothing itself — the watcher re-applies every gate. After `MAX_ABORTS` consecutive aborted
 cycles it stops retrying and raises `<sid>.stuck`, which the status line shows as
 **⚠ AUTO-HANDOFF STUCK**, so a wedged session cannot keep looking healthy.
+
+**A dead session costs a sweep nothing (I-1415).** The sweep passes a session by, before it starts
+any program for it, when nothing is pending or flagged for it, its `ctx`, `heartbeat` and `idle`
+are absent or older than `AUTODEV_DEAD_SESSION_HOURS` (24), and its pane is not in this pass's pane
+listing. A parked session is never passed by: its pane is still listed. When the listing fails or
+is empty, no session is passed by. A session on a named herdr server is never passed by, because
+the sweep lists the default server only.
 
 **The compaction is kept until it lands (I-1009).** A pane that goes busy between the handoff
 turn and `/compact` (a message started a new turn) is not an abort: the handoff is written, so
