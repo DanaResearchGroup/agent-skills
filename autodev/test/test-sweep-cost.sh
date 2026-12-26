@@ -19,14 +19,20 @@ export TZ=UTC PYTHONDONTWRITEBYTECODE=1
 unset AUTODEV_DEAD_SESSION_HOURS AUTODEV_PAGE_BUDGET AUTODEV_NO_FLOCK AUTODEV_COVER_GAP TMUX
 ORIG_PATH="$PATH"
 REAL_FIND=$(command -v find)
-export REAL_FIND
+REAL_MV=$(command -v mv)
+export REAL_FIND REAL_MV
 
 # --- fakes -------------------------------------------------------------------
 # $SB/herdr/panes  "pane_id session" rows; panes.named: those of a named server
-# $SB/herdr/list   how `pane list` answers: fail, text, empty, no-id, else rows
-# $SB/tmux/panes   pane ids; $SB/tmux/fail-first: the first call fails
+# $SB/herdr/list   how `pane list` answers: fail, text, empty, no-id, empty-id,
+#                  two (a second answer, with no ids, after a good one), else rows
+# $SB/tmux/panes   pane ids
+# $SB/tmux/fail-first, $SB/tmux/odd-first
+#                  the first call prints this file and then fails, or ends well
 # $SB/find-fails   find writes its listing and then fails
 # $SB/after-find   shell text that find runs after its listing
+# $SB/other-pass   what another pass writes over herdr-panes.json as soon as
+#                  this pass has put it there
 setup() {
   sandbox_new
   stub_watcher
@@ -53,6 +59,8 @@ case "${1:-} ${2:-}" in
         text) echo '{not json'; exit 0 ;;
         empty) echo '{"result":{"panes":[]}}'; exit 0 ;;
         no-id) echo '{"result":{"panes":[{"cwd":"/x"},{"pane_id":"w1:p1"}]}}'; exit 0 ;;
+        empty-id) echo '{"result":{"panes":[{"pane_id":""}]}}'; exit 0 ;;
+        two) echo '{"result":{"panes":[{"pane_id":"w1:p1"}]}}{"result":{"panes":[{"cwd":"/x"}]}}'; exit 0 ;;
       esac
       sep=""; printf '{"result":{"panes":['
       while read -r p s; do
@@ -65,7 +73,10 @@ esac
 STUB
   cat > "$SB/fakebin/tmux" <<'STUB'
 #!/usr/bin/env bash
-if [ -f "$SB/tmux/fail-first" ]; then rm -f "$SB/tmux/fail-first"; exit 1; fi
+for first in fail-first:1 odd-first:0; do
+  f="$SB/tmux/${first%:*}"
+  if [ -f "$f" ]; then cat "$f"; rm -f "$f"; exit "${first#*:}"; fi
+done
 case "$1" in list-panes) cat "$SB/tmux/panes" ;; capture-pane) echo 'some text' ;; *) exit 1 ;; esac
 STUB
   cat > "$SB/fakebin/find" <<'STUB'
@@ -73,6 +84,14 @@ STUB
 "$REAL_FIND" "$@"; rc=$?
 [ ! -f "$SB/find-fails" ] || exit 1
 [ ! -f "$SB/after-find" ] || . "$SB/after-find"
+exit "$rc"
+STUB
+  cat > "$SB/fakebin/mv" <<'STUB'
+#!/usr/bin/env bash
+"$REAL_MV" "$@"; rc=$?
+case "${!#}" in
+  */herdr-panes.json) [ ! -f "$SB/other-pass" ] || cat "$SB/other-pass" > "${!#}" ;;
+esac
 exit "$rc"
 STUB
   chmod +x "$SB/fakebin"/*
@@ -86,7 +105,20 @@ home_at() { # $1: move AUTODEV_HOME there
   LOG="$AUTODEV_HOME/logs/auto-handoff.log"
   arm
 }
-sweep() { bash "$BIN/auto-handoff-sweep.sh" </dev/null >"$SB/sweep.out" 2>"$SB/sweep.err"; }
+# One pass. A pass that fails, or ends before its summary, fails the test. It may
+# run in a subshell, where _fail counts for nothing, so it goes to HARNESS_FAULTS.
+sweep() {
+  local rc
+  bash "$BIN/auto-handoff-sweep.sh" </dev/null >"$SB/sweep.out" 2>"$SB/sweep.err"; rc=$?
+  # Shell built-ins only: the programs of this shell may be counted.
+  case "$rc $(<"$SB/sweep.out")" in
+    "0 "*SWEEP-SUMMARY*) ;;
+    *) printf '  \033[31mFAIL\033[0m the sweep ends well and writes its summary\n        exit %s, stdout [%s]\n' \
+         "$rc" "$(<"$SB/sweep.out")" >&2
+       printf 'sweep\n' >> "$HARNESS_FAULTS" ;;
+  esac
+  return "$rc"
+}
 listed() { printf '%s %s\n' "$1" "$2" >> "$SB/herdr/panes"; } # $1 pane, $2 session label
 aged() { # $1 sid: every file of this session is 10 days old
   touch -h -d '10 days ago' "$STATE/$1".*
@@ -127,36 +159,60 @@ flush_watchers() { # wait until the detached watchers wrote their line
 }
 launches() { grep -cxF "$1" "$SB/launched.log"; }
 flagged() { grep -c "\[$1\] UNREACHABLE" "$LOG" 2>/dev/null; } # the loop reached the pane check
+# ended <name>: an old session over its line with no cooldown, its pane gone. The
+# loop flags such a session, so the flag's log line tells whether it was passed by.
+ended() { old_session "$1" 60 w7:p7; }
 
 echo "== the count of programs does not follow the dead =="
 
-# Stand-ins at the front of PATH: each writes its name, then runs the program.
+# The only programs on PATH are stand-ins: each writes its name, then runs the
+# program. When the sweep's shell calls a program that is not in this list, it is
+# not found and its name is kept in $SB/missing. A call by a whole path, or of an
+# unlisted program through timeout or setsid, is not seen.
 counting_path() {
   local t p
   mkdir -p "$SB/count" "$SB/real"
   printf '#!/bin/sh\nprintf "%%s\\n" "${0##*/}" >> "$SB/programs"\nexec "$SB/real/${0##*/}" "$@"\n' > "$SB/count/.stand-in"
   chmod +x "$SB/count/.stand-in"
-  for t in awk cat chmod cksum cut date dirname find flock grep head herdr id jq ln mkdir mktemp mv \
-           python3 readlink realpath rm sed setsid sha256sum sleep stat tail timeout tmux touch tr wc; do
-    p=$(command -v "$t") || continue
+  for t in awk bash cat chmod cksum cut date dirname find flock grep head herdr hostname id jq ln mkdir \
+           mktemp mv notify-send python3 readlink realpath rm rmdir sed session-send setsid sh sha256sum \
+           sleep stat tail timeout tmux touch tr true wc; do
+    p=$(type -P "$t") || continue
     ln -s "$p" "$SB/real/$t"; ln "$SB/count/.stand-in" "$SB/count/$t"
   done
 }
-programs_with() { # $1 dead sessions; prints the count
+# programs_with <n>: one pass over n dead sessions and one live old session that
+# the loop meets last. Prints the count of programs, the exit status, how often
+# the last session was served, and the programs that have no stand-in.
+programs_with() {
+  local rc
   setup
   printf '%%1\n' > "$SB/tmux/panes"
   dead_crowd "$1"
+  old_tmux_session zz-last 60 %1
   counting_path
-  : > "$SB/programs"
-  PATH="$SB/count:$PATH" MUX_HERDR="$SB/count/herdr" sweep
-  wc -l < "$SB/programs" | tr -d ' '
+  : > "$SB/programs"; : > "$SB/missing"
+  (
+    # shellcheck disable=SC2329  # the shell of the sweep calls it
+    command_not_found_handle() { printf '%s\n' "$1" >> "$SB/missing"; return 127; }
+    export -f command_not_found_handle
+    PATH="$SB/count" MUX_HERDR="$SB/count/herdr" sweep
+  ); rc=$?
+  flush_watchers
+  printf '%s %s %s %s\n' "$(wc -l < "$SB/programs" | tr -d ' ')" "$rc" "$(launches zz-last)" \
+    "$(sort -u "$SB/missing" | tr '\n' ' ')"
   sandbox_rm
 }
-few=$(programs_with 50); many=$(programs_with 1000)
-[ "$few" -gt 10 ] && _pass "the stand-ins count ($few programs for 50 dead sessions)" ||
+read -r few few_rc few_last few_missing <<< "$(programs_with 50)"
+read -r many many_rc many_last many_missing <<< "$(programs_with 1000)"
+[ "$few" -gt 10 ] && _pass "the stand-ins count ($few programs for 50 dead sessions, $many for 1,000)" ||
   _fail "the stand-ins count" "only $few programs for a whole pass"
-[ $(( many - few )) -lt 20 ] && _pass "1,000 dead sessions start fewer than 20 more programs than 50" ||
-  _fail "1,000 dead sessions start fewer than 20 more programs than 50" "50: $few, 1000: $many"
+assert_eq "each program that the sweep calls has a stand-in" "$few_missing$many_missing" ""
+assert_eq "both passes end well" "$few_rc $many_rc" "0 0"
+assert_eq "both passes serve the session behind the dead ones" "$few_last $many_last" "1 1"
+apart=$(( many - few ))
+[ "${apart#-}" -lt 20 ] && _pass "1,000 dead sessions and 50 start the same programs, give or take 20" ||
+  _fail "1,000 dead sessions and 50 start the same programs, give or take 20" "50: $few, 1000: $many"
 
 echo "== each session that needs something is served, with 1,000 dead ones around it =="
 
@@ -221,14 +277,31 @@ sandbox_rm
 
 echo "== without a good pane listing nobody is passed by for its age =="
 
-for mode in fail text empty no-id; do
+# served <sid>: the log line that shows it, without its time and its reason.
+served() { sed -n "s/^[^[]*\(\[$1\] SWEEP re-arming watcher\).*/\1/p" "$LOG"; }
+
+for mode in fail text empty no-id empty-id two; do
   setup
   old_session parked 60 w2:p1; listed w2:p1 parked
   echo "$mode" > "$SB/herdr/list"
   sweep; flush_watchers
-  assert_eq "pane list answers '$mode': the parked session is served" "$(launches parked)" 1
+  assert_eq "pane list answers '$mode': the parked session is served" \
+    "$(launches parked) $(served parked)" "1 [parked] SWEEP re-arming watcher"
   sandbox_rm
 done
+
+# Another pass, for a named server, replaces the shared file right after this
+# pass wrote it: the live session is not in there.
+setup
+old_session parked 60 w2:p1; listed w2:p1 parked
+ended gone
+echo '{"result":{"panes":[{"pane_id":"w9:p9"}]}}' > "$SB/other-pass"
+sweep; flush_watchers
+assert_eq "the shared listing was replaced" "$(cat "$STATE/herdr-panes.json")" "$(cat "$SB/other-pass")"
+assert_eq "another pass replaced the shared listing: the parked session is served" \
+  "$(launches parked) $(served parked)" "1 [parked] SWEEP re-arming watcher"
+assert_eq "and this pass's own listing still passes a dead one by" "$(flagged gone)" 0
+sandbox_rm
 
 # No herdr on this machine: PATH holds links to the other programs only.
 setup
@@ -253,6 +326,22 @@ sweep; flush_watchers
 assert_eq "the tmux listing fails: the session parked in tmux is served" "$(launches parked)" 1
 sandbox_rm
 
+# A line "end" in the output of tmux itself is no proof of a whole listing.
+# tmux_first <how> <text> <label>
+tmux_first() {
+  setup
+  old_tmux_session parked 60 %5; printf '%%5\n' > "$SB/tmux/panes"
+  printf '%b' "$2" > "$SB/tmux/$1"
+  sweep; flush_watchers
+  assert_eq "$3: the session parked in tmux is served" \
+    "$(launches parked) $(served parked)" "1 [parked] SWEEP re-arming watcher"
+  sandbox_rm
+}
+tmux_first fail-first '%1\n' "tmux prints a part of its list and then fails"
+tmux_first fail-first '%1\nend\n' "tmux prints 'end' and then fails"
+tmux_first odd-first '%1\nend\nlost server\n' "tmux prints a bad line after 'end'"
+tmux_first odd-first '%1\nend\n' "tmux prints 'end' and ends well"
+
 # The published listing came from a named server; the session's pane is on the
 # default one.
 setup
@@ -263,10 +352,6 @@ assert_eq "a listing of another herdr server proves nothing" "$(launches parked)
 sandbox_rm
 
 echo "== the pass-by itself =="
-
-# ended <name>: an old session over its line with no cooldown, its pane gone. The
-# loop flags such a session, so the flag's log line tells whether it was passed by.
-ended() { old_session "$1" 60 w7:p7; }
 
 setup
 ended gone
@@ -323,14 +408,32 @@ assert_eq "a link to a folder keeps its session" "$(flagged link-dir)" 1
 assert_eq "a folder in the place of a pane file stops nothing" "$(grep -c SWEEP-SUMMARY "$LOG")" 1
 sandbox_rm
 
-# one_of_each <label>: in the folder set by home_at, the dead one is passed by
-# and the parked one is served.
+# A marker that is not a regular file protects its session too.
+setup
+for k in $MARKERS; do
+  ended "dangling-$k"; ln -s "$SB/nowhere" "$STATE/dangling-$k.$k"
+  ended "loop-$k"; ln -s "loop-$k.$k" "$STATE/loop-$k.$k"
+  ended "folder-$k"; ln -s "$SB/herdr" "$STATE/folder-$k.$k"
+  ended "pipe-$k"; mkfifo "$STATE/pipe-$k.$k"
+done
+sweep
+for k in $MARKERS; do
+  assert_eq "a $k that is a dangling link, a link loop, a link to a folder or a pipe keeps its session" \
+    "$(flagged "dangling-$k") $(flagged "loop-$k") $(flagged "folder-$k") $(flagged "pipe-$k")" "1 1 1 1"
+done
+assert_contains "and the log shows the session of the link" "$(cat "$LOG")" \
+  "[dangling-handoff-request] UNREACHABLE registered pane w7:p7 is not live"
+sandbox_rm
+
+# one_of_each <label>: in the folder set by home_at, the dead one is passed by,
+# the parked one is served and the one with a link as its marker is kept.
 one_of_each() {
   ended gone
+  ended linked; ln -s "$SB/nowhere" "$STATE/linked.compact-request"
   old_session parked 60 w2:p1; listed w2:p1 parked
   sweep; flush_watchers
-  assert_eq "$1: the dead one is passed by, the parked one is served" \
-    "$(flagged gone) $(launches parked)" "0 1"
+  assert_eq "$1: the dead one is passed by, the parked and the marked one are not" \
+    "$(flagged gone) $(launches parked) $(flagged linked)" "0 1 1"
 }
 setup; cd "$SB" || exit 1; home_at '~/agents'; one_of_each "a home that starts with an unexpanded ~"; cd / || exit 1; sandbox_rm
 setup; cd "$SB" || exit 1; home_at 'rel/agents'; one_of_each "a relative home"; cd / || exit 1; sandbox_rm
@@ -388,23 +491,45 @@ else
   assert_eq "the reference is this sweep without its pass-by line" \
     "$(diff "$BIN/auto-handoff-sweep.sh" "$BIN/reference-sweep.sh" | grep -c '^[<>]')" 1
 fi
-# run_copy <name> <script>: one pass over a copy of the folder; prints the log
-# without its times, the launched watchers and the files left.
+# print_files: the name of each file and link below this folder, with what it
+# holds. Two passes differ by their nature in these places only:
+#   - the time at the start of each line of the log;
+#   - captured_at, the time of the listing, in herdr-panes.json.
+# (A process id stands only in names and locks that a pass removes at its end.)
+print_files() {
+  local f
+  "$REAL_FIND" . | sort | while IFS= read -r f; do
+    printf '== %s\n' "$f"
+    if [ -L "$f" ]; then readlink "$f"
+    elif [ ! -f "$f" ]; then continue
+    else
+      case "$f" in
+        ./logs/auto-handoff.log) sed 's/^[^[]*//' "$f" ;;
+        ./state/herdr-panes.json) sed 's/"captured_at": *"[^"]*"/"captured_at": TIME/' "$f" ;;
+        *) cat "$f" ;;
+      esac
+    fi
+  done
+}
+# run_copy <name> <script>: one pass over a copy of the folder; prints its exit
+# status, the launched watchers and the files left, the log among them.
 run_copy() {
   cp -a "$AUTODEV_HOME" "$SB/$1"
   (
     home_at "$SB/$1"
     : > "$SB/launched.log"
     bash "$BIN/$2" </dev/null >/dev/null 2>&1
+    printf 'exit %s\n' "$?"
     flush_watchers
-    sed "s/^[^[]*//; s|$SB/$1|HOME|g" "$LOG"
     sort "$SB/launched.log"
-    cd "$SB/$1" && "$REAL_FIND" . | sort
+    cd "$SB/$1" && print_files | sed "s|$SB/$1|HOME|g"
   )
 }
 want=$(run_copy reference reference-sweep.sh)
 got=$(run_copy this auto-handoff-sweep.sh)
+assert_eq "the reference pass ends well" "${want%%$'\n'*}" "exit 0"
 assert_contains "the reference pass did its work" "$want" "[parked-a] SWEEP re-arming watcher"
+assert_contains "what a file holds is compared too" "$want" $'== ./state/low-1.idle\n1\n'
 assert_eq "log, watchers and files are the same" "$got" "$want"
 sandbox_rm
 

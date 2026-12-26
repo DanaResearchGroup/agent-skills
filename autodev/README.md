@@ -86,9 +86,9 @@ cycles it stops retrying and raises `<sid>.stuck`, which the status line shows a
 **A dead session costs a sweep nothing (I-1415).** The sweep passes a session by, before it starts
 any program for it, when nothing is pending or flagged for it, its `ctx`, `heartbeat` and `idle`
 are absent or older than `AUTODEV_DEAD_SESSION_HOURS` (24), and its pane is not in this pass's pane
-listing. A parked session is never passed by: its pane is still listed. When the listing fails or
-is empty, no session is passed by. A session on a named herdr server is never passed by, because
-the sweep lists the default server only.
+listing. A parked session is never passed by: its pane is still listed. When the listing fails, is
+empty or holds a pane without an id, no session is passed by. A session on a named herdr server is
+never passed by, because the sweep lists the default server only.
 
 **The compaction is kept until it lands (I-1009).** A pane that goes busy between the handoff
 turn and `/compact` (a message started a new turn) is not an abort: the handoff is written, so
