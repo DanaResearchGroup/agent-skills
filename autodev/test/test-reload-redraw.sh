@@ -579,7 +579,7 @@ WATCH="$BIN/auto-handoff-watch.sh"
 # An older lib: request_valid and reload_line_for only.
 { sed -n '/^request_valid()/,/^}/p' "$SKILL_DIR/bin/request-lib.sh"
   sed -n '/^reload_line_for()/,/^}/p' "$SKILL_DIR/bin/request-lib.sh"; } > "$BIN/request-lib.sh"
-missing_lib_case "older lib" "reload_line_none"
+missing_lib_case "older lib" "reload_line_none pointer_handoff"
 sandbox_rm
 for form in absent dangling loop dir; do
   setup
@@ -591,7 +591,7 @@ for form in absent dangling loop dir; do
     loop)     ln -s "$BIN/request-lib.sh" "$BIN/request-lib.sh" ;;
     dir)      mkdir -p "$SB/adir"; ln -s "$SB/adir" "$BIN/request-lib.sh" ;;
   esac
-  missing_lib_case "lib $form" "reload_line_for reload_line_none"
+  missing_lib_case "lib $form" "reload_line_for reload_line_none pointer_handoff"
   sandbox_rm
 done
 # A watcher run by a relative path, from a directory with spaces and quotes.
@@ -599,7 +599,7 @@ setup
 d="$SB/a dir with \"quotes\" and 'apostrophes'"
 mkdir -p "$d"; cp -r "$BIN" "$d/bin"; rm -f "$d/bin/request-lib.sh"
 WATCH="${d#"$SB"/}/bin/auto-handoff-watch.sh"
-missing_lib_case "relative path with spaces/quotes" "reload_line_for reload_line_none"
+missing_lib_case "relative path with spaces/quotes" "reload_line_for reload_line_none pointer_handoff"
 sandbox_rm
 
 # --- replay: the Grants seat on 2026-12-17 -------------------------------------

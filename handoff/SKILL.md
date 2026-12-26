@@ -43,9 +43,9 @@ documents. Instead:
    phases / steps, Recommendation, Insights from this session, Suggested skills. Read
    `references/sections.md` first: what each holds, and the rules on duplication, redaction and
    arguments.
-4. **Pointer and request.** Run the block in `references/write-workflow.md` that writes the
-   shared `.latest` and calls `request-handoff.sh --compact-only --handoff "$hf"`. Pass
-   `--handoff` always: without it the helper files no marker.
+4. **Pointer and request.** Run the block in `references/write-workflow.md` that calls
+   `request-handoff.sh --compact-only --handoff "$hf"`: it records this session's own pointer and
+   files the request. Pass `--handoff` always: without it the helper files no marker.
 5. **ALWAYS print the handoff's absolute path to the user — every time, no exceptions** — the
    full expanded `$hf`, with the context % from step 1, never a fresh estimate.
 6. **VERIFY the trigger exists — do not assume the script filed one:**
@@ -69,7 +69,7 @@ documents. Instead:
    ```text
    Handoff written: <absolute path — the full expanded $hf, always, no exceptions>
    Context at handoff: <pct>% (or "unknown" when no .ctx reading exists)
-   .latest updated, compact-request filed.
+   This session's reload pointer recorded, compact-request filed.
 
    • End the turn only when the marker and this session's registered pane were verified above. The
      watcher will run /compact and reload at the next idle Stop; the marker is what makes this fire

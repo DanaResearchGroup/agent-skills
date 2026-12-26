@@ -51,6 +51,21 @@ remove_stale_request() { # same args as request_valid
   return 0
 }
 
+# Print the handoff that a session's own pointer file (handoffs/.latest.<sid>)
+# names; 1, printing nothing, when the pointer counts as none (I-1473): it is
+# missing or a link (which could lead to another session's pointer), it holds
+# more than one line, or its line is not the absolute path of an existing file.
+pointer_handoff() { # $1 = pointer file
+  local p
+  [ -f "$1" ] && ! [ -L "$1" ] || return 1
+  # The "." keeps the newlines at the end, which $( ) would drop uncounted.
+  p=$(cat "$1" 2>/dev/null && printf .) || return 1
+  p=${p%.}; p=${p%$'\n'}
+  case "$p" in *$'\n'*) return 1 ;; /*) ;; *) return 1 ;; esac
+  [ -f "$p" ] || return 1
+  printf '%s' "$p"
+}
+
 # The reload line the watcher types after a compaction, and its fail-closed
 # variant for a session with no handoff of its own. The watcher builds the line
 # here, and reload_line_handoff reads the handoff back out of a saved marker, so
