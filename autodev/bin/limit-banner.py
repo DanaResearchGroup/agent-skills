@@ -83,6 +83,7 @@ Other modes:
 
 import argparse
 import datetime as dt
+import functools
 import re
 import shlex
 import sys
@@ -376,13 +377,15 @@ ODD_SPACE = re.compile(r"[^\S ]")
 PROMPT_SEP = re.compile(r"^( *❯)\u00a0")
 
 
-def columns(text):
-    """(fewest, most) terminal columns `text` takes. They differ where terminals do:
-    at a sign made of several code points (joined signs, a skin tone, U+FE0F), a
-    combining letter, a code point this Python does not know (I-1208)."""
+def widths(text):
+    """(fewest, most) terminal columns that text[:i] takes, for each i from 0 to
+    len(text). They differ where terminals do: at a sign made of several code points
+    (joined signs, a skin tone, U+FE0F), a combining letter, a code point this Python
+    does not know (I-1208)."""
     fewest = most = 0
     joined = False
-    for c in unicodedata.normalize("NFC", text):
+    yield 0, 0
+    for c in text:
         kind = unicodedata.category(c)
         width = 2 if unicodedata.east_asian_width(c) in "WF" or kind == "Cn" else 1
         if kind in ("Mn", "Me", "Cf"):
@@ -393,7 +396,36 @@ def columns(text):
                     or "\U0001f3fb" <= c <= "\U0001f3ff"):
                 fewest += width
         joined = c == "\u200d" or unicodedata.combining(c) == 9   # a joiner, a virama
-    return fewest, most
+        yield fewest, most
+
+
+def columns(text):
+    """(fewest, most) terminal columns `text` takes (widths)."""
+    *_, whole = widths(unicodedata.normalize("NFC", text))
+    return whole
+
+
+@functools.lru_cache(maxsize=None)
+def row_starts(text, width):
+    """The places where a row of the screen can start inside the raw row `text`, on a
+    pane `width` columns wide: for each edge of a pane that `text` reaches, the indexes
+    that can stand at column 0. The raw row's own start is the first. An edge has one
+    index, or several where the columns leave a doubt: where terminals count a sign
+    differently (widths), and after a wide sign, for a terminal can leave the last
+    column of that row empty, which the read does not show (I-1485)."""
+    edges = {0: [0]}
+    empty, pane, before = 0, -1, (0, 0)   # `empty`: columns that may be missing, one a pane
+    for i, (fewest, most) in enumerate(widths(text)):
+        step = fewest - before[0], most - before[1]
+        if step not in ((0, 0), (1, 1)) and before[1] // width != pane:
+            pane = before[1] // width
+            empty += 1
+        before = fewest, most
+        edge = (most + empty) // width
+        while edge and edge * width >= fewest:
+            edges.setdefault(edge, []).append(i)
+            edge -= 1
+    return [edges[edge] for edge in sorted(edges)]
 
 
 def at_column_0(head, width):
@@ -608,10 +640,10 @@ def claude_status_row(row):
 #   a prompt glyph anywhere in it. The harness also draws "❯" at column 0 of the
 #   row a person selected in the agent list (2.1.332, `em`), where a key goes to
 #   the list and not to the composer;
-#   a numbered option, or a dialog's own words: mux-lib.sh's MUX_AWAIT_*_RE, which
-#   mux_awaiting_human reads at the bottom of the pane only
+#   a numbered option (OPTION_ROW), or a dialog's own words: mux-lib.sh's
+#   MUX_AWAIT_*_RE, which mux_awaiting_human reads at the bottom of the pane only
 #   (test-composer-guard.sh holds the two copies together);
-#   "◯ main": the hollow circle on the main row says that the person looks at
+#   "◯ main" (AWAY): the hollow circle on the main row says that the person looks at
 #   another agent, and the composer writes to that agent (2.1.332, `ICe`);
 #   the states of the footer in which a key does not go to the empty box, or a
 #   draft is on its way to it (2.1.332, `mte`, `Mpt`, `zpt`, `OK`): the history
@@ -624,9 +656,46 @@ FOREIGN_WORDS = re.compile(
     r"|press enter to continue|\(y/n\)|\[y/n\]"
     r"|search prompts:|no matching prompt:|pasting…|again to exit|again to detach"
     r"|listening…|keep holding…|processing…|-- visual|\benter to |draft stashed)")
-FOREIGN = re.compile(
-    r"─{3,}|[❯›]|^\s*\d+\.\s|^\s*◯ main(?:\s|$)"
-    r"|" + FOREIGN_WORDS.pattern)
+FOREIGN = re.compile(r"─{3,}|[❯›]|" + FOREIGN_WORDS.pattern)
+# The unwrapped read glues a row to the end of a row that fills the pane, so neither of
+# these two may be looked for at the start of a raw row only. "◯ main" counts after any
+# blank, in a known row too; an option at each place where a row can start (row_starts).
+AWAY = re.compile(r"(?:^|\s)◯ main(?:\s|$)")
+OPTION_ROW = re.compile(r"\s*\d+\.\s")
+# How the harness starts a row under the box: two blanks, or one before the agent
+# list's "↓ 3 more".
+HARNESS_START = re.compile(r"  | [↑↓] \d+ more")
+# Text behind two blanks that does not start with a sign of the harness's own rows (an
+# agent, the main row, "↓ 3 more", the mode): the blanks can be the padding of a full
+# row.
+PADDED_TEXT = re.compile(r"(?<=\s\s)(?!◯ |● main(?:\s|$)|[↑↓] \d+ more|[⏵⏸])\S")
+# A row of the agent list: its main row, or an agent's.
+AGENT_ROW = re.compile(r"● main(?:\s|$)|◯ ")
+BLANKS = re.compile(r"\s*")
+
+
+def foreign_start(row, head, width):
+    """Whether, at a place where a row of the screen can start in `row`, an unknown row
+    under the box that follows `head` in its raw row, a numbered option stands or a
+    row at column 0. In a doubt about the place an option at any of them counts, and so
+    does PADDED_TEXT. Other text at one of them is no sign alone: it can be the end of
+    the row before. There the row must start as the harness starts one, at one of the
+    places at least."""
+    text, begin = head + row, len(head)
+    if OPTION_ROW.match(row) or row[0] != " " and at_column_0(head, width):
+        return True
+    for places in row_starts(text, width):
+        if places[-1] < begin:
+            continue
+        if any(m.end() > begin for m in (OPTION_ROW.match(text, p) for p in places) if m):
+            return True
+        if len(places) == 1:
+            if text[places[0]:places[0] + 1] not in ("", " "):
+                return True
+        elif (any(p >= begin and PADDED_TEXT.match(text, p) for p in places)
+              or not any(p == len(text) or HARNESS_START.match(text, p) for p in places)):
+            return True
+    return False
 
 
 def under_refusal(rows, heads, width):
@@ -637,10 +706,11 @@ def under_refusal(rows, heads, width):
     The box decides, not the rows under it (I-1485): the harness draws new rows there
     with each version, and a list of their forms was behind five times in one month.
     So an unknown row is no draft, and no proof either. The proof is a known status or
-    mode row, first or second under the box; and no unknown row may be FOREIGN or
-    start at column 0. The harness draws the list's rows at column 2 and its "N more"
-    row at column 1; at column 0 stand the conversation, the edges of a dialog and
-    the cursor of a list.
+    mode row, first or second under the box; no row may hold AWAY; and no unknown row
+    may be FOREIGN, a numbered option, or start at column 0 (foreign_start, which also
+    finds a row glued to the end of another one). The harness draws the list's rows at
+    column 2 and its "N more" row at column 1; at column 0 stand the conversation, the
+    edges of a dialog and the cursor of a list.
 
     Why a copy of such a screen does not pass:
       in a draft       the harness indents each row of a draft, so the copy's rules are
@@ -658,13 +728,15 @@ def under_refusal(rows, heads, width):
     reads) are all that would hold it."""
     known = [claude_status_row(r) for r in rows]
     for row, head, k in zip(rows, heads, known):
-        if not k and (FOREIGN.search(row) or (row[0] != " " and at_column_0(head, width))):
+        if AWAY.search(row) or \
+                not k and (FOREIGN.search(row) or foreign_start(row, head, width)):
             return len(row.strip())
     # The unknown rows joined with one blank, from the last one up: the first hit is
-    # the row in which a wrapped phrase starts.
+    # the row in which a wrapped phrase starts. Each run of blanks counts as one, for
+    # the two rows of a phrase can be glued with their padding between.
     unknown = [r.strip() for r, k in zip(rows, known) if not k]
     for i in reversed(range(len(unknown))):
-        if FOREIGN_WORDS.search(" ".join(unknown[i:])):
+        if FOREIGN_WORDS.search(re.sub(r"\s+", " ", " ".join(unknown[i:]))):
             return len(unknown[i])
     if any(known[:2]):
         return None
@@ -672,27 +744,42 @@ def under_refusal(rows, heads, width):
 
 
 def first_parts(rows, heads, width):
-    """[(index in `rows`, first part)] of the first two rows of the screen under the
-    box. `rows` and `heads` as in under_refusal: a row there can be the right end of a
-    screen row, or hold the end of one and the start of the next, glued.
+    """[(index in `rows`, first part)] of the first two unknown rows under the box that
+    start a row of the screen, up to the list of agents. `rows` and `heads` as in
+    under_refusal: a row there can be the right end of a screen row, which starts none,
+    or hold the end of one and the start of the next, glued (row_starts).
+
+    Known rows are not counted, for the region has them whole: with a status line of two
+    rows the mode row is the third. The list ends the search, not the count alone: its
+    rows go when the agents end, and that is no person's key. Who is looked at in the
+    list needs no compare: AWAY refuses in each read.
 
     The first part ends at the first " · " or run of two blanks. In the mode row
     (2.1.332, `zpt`) it is the vim mark, if any, the mode's sign and the mode's name
     with " on"; with no mode drawn it is a fixed label or a count of tasks, agents or
     drafts. No clock and no token count stands in it."""
-    found = []
+    found, unknown = [], 0
     for k, (row, head) in enumerate(zip(rows, heads)):
-        text = row.lstrip()
-        head += row[:len(row) - len(text)]
-        for at in [0] + [m.end() for m in re.finditer(r" {2,}", text)]:
+        if claude_status_row(row):
+            continue
+        text, seen = head + row, set()
+        for place in (p for places in row_starts(text, width) for p in places):
+            at = BLANKS.match(text, place).end()
             # What starts a raw row starts a screen row, whatever its indent. Else the
-            # columns tell: the harness indents a row under the box by 2 at the most,
+            # indent tells: the harness indents a row under the box by 2 at the most,
             # and the status line's own text begins with one blank more.
-            fewest, most = columns(head + text[:at])
-            if not (head + text[:at]).strip() or \
-                    any(c % width <= 3 for c in range(fewest, most + 1)):
-                found.append((k, re.split(r" · | {2,}", text[at:], maxsplit=1)[0]))
-    return found[:2]
+            if at in seen or not len(head) <= at < len(text) or not (
+                    BLANKS.fullmatch(text, 0, at)
+                    or at - place <= 3 and text[at - 2:at] == "  "):
+                continue
+            seen.add(at)
+            if AGENT_ROW.match(text, at):
+                return found
+            found.append((k, re.split(r" · | {2,}", text[at:], maxsplit=1)[0]))
+        unknown += bool(seen)
+        if unknown == 2:
+            break
+    return found
 
 
 # What each refusal class saw, in words, for every line that reports one (the
@@ -726,8 +813,8 @@ def composer(lines, heads, harness, expect, segs, idx, exact):
 
     The send guard compares the region of two reads. Claude's holds the whole box,
     blank rows too (a blank line typed between the reads is a change, I-1023 r5), and
-    the known rows under it with the blank rows between them. Of an unknown row that
-    is the first or second of the screen under the box it holds the first part
+    the known rows under it with the blank rows between them. Of the first two unknown
+    rows over the agent list, the mode row among them, it holds the first part
     (first_parts), and of any other unknown row nothing, nor their count: the agent
     list holds a clock and a token count that change each second, and an agent that
     ends takes its row away (I-1485). A person's key still shows: a typed key lands in
