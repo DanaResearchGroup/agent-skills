@@ -53,9 +53,13 @@ Other modes:
                      known placeholder (CODEX_PLACEHOLDERS) counts as empty;
                      --harness any accepts either. --expect TEXT asks instead
                      that the composer hold exactly TEXT (whitespace ignored, so
-                     the harness's own wrapping cannot fail it). --region also
-                     prints the composer region (the composer and every row
-                     under it), for the send guard to compare two reads.
+                     the harness's own wrapping cannot fail it). Claude's box
+                     must have a known status row as the first or second row
+                     under it, and no row that can be another composer or a
+                     dialog; other unknown rows do not matter (I-1485).
+                     --region also prints the composer region (the composer and
+                     the rows under it, for Claude the known ones only), for the
+                     send guard to compare two reads.
                      Whitespace typed alone is still a draft (I-1023 r5): a
                      blank row, a tab or a U+3000 inside the box refuses, and
                      --exact-spaces (a herdr read, whose rows carry no
@@ -86,6 +90,14 @@ import time
 import unicodedata
 
 MAX_STATUS = 6        # non-empty status rows allowed under the composer box
+# How far composer() looks for Claude's lower rule: the status rows and, under the
+# mode row, the list of running agents (I-1485). From 2.1.332's bundle (`ECe`): a
+# "● main" row, a window of 5 agents, one "N more" row, then one row per workflow,
+# with no limit. The send guard wants the session's tag in the last 12 rows of the
+# screen (mux_screen_present_once), so it serves no more than 10 rows under the
+# status row and the mode row. A row splits into at most 3 pieces (GLUE_SPACES:
+# the name's column, the description, the right end).
+MAX_UNDER = MAX_STATUS + 3 * 10
 MAX_COMPOSER = 12     # prompt rows allowed inside the composer box
 BANNER_MAX = 200      # characters of the banner row --evidence prints
 
@@ -122,8 +134,8 @@ OPTION = re.compile(r"^\s*❯\s*\d+\.")
 # harness fills in vary: numbers, a percent, a clock time, a model name, a
 # repo, a branch, a worktree name. A row that merely starts like one of them
 # ("Context: unsent draft", "AUTO-HANDOFF arbitrary draft") is not one (I-1023
-# r3). Any other row under the box (a "❯ draft", output, a dialog) means the
-# box is not the live composer, so composer() refuses.
+# r3). One of them as the first or the second row under the box is the proof that
+# the box is live; under_refusal() says what the other rows may be (I-1485).
 _TOK = r"\d+(?:\.\d+)?[km]?"                     # 87.4k, 200k, 1m, 812
 # cc_location prints the branch as git names it (`symbolic-ref --short`), the
 # short SHA when detached, or "?" (I-1023 r6). So a branch takes every character
@@ -501,9 +513,10 @@ def typed_length(rows_, glyph):
     return len(text[len(glyph):].strip() if text.startswith(glyph) else text)
 
 
-def composer_box(lines, heads):
+def composer_box(lines, heads, under=MAX_STATUS):
     """(upper rule, lower rule) indexes of the live composer box, or None. `heads`
-    holds the text before each row in its raw row (raw_rows).
+    holds the text before each row in its raw row (raw_rows). At most `under` rows
+    stand under the box.
 
     An edge is a rule at column 0 of the pane. The harness indents every row of a
     draft, so an indented rule is a draft's or the conversation's, never an edge
@@ -518,7 +531,7 @@ def composer_box(lines, heads):
     a copy of one: its rule is passed over, and from there the search has no range,
     so that it meets the real upper rule of a long draft."""
     n = len(lines)
-    for lo in range(n - 1, max(-1, n - 2 - MAX_STATUS), -1):
+    for lo in range(n - 1, max(-1, n - 2 - under), -1):
         width = len(lines[lo])
         if lines[lo][0] != "─" or not RULE.match(lines[lo]) or not at_column_0(heads[lo], width):
             continue
@@ -588,6 +601,67 @@ def claude_status_row(row):
                for m in re.finditer(r" {2,}", s))
 
 
+# An unknown row under the box that can belong to another composer, to an open
+# dialog, to another agent's view, or to a person at work while the box is empty
+# (I-1485):
+#   a rule, at any column;
+#   a prompt glyph anywhere in it. The harness also draws "❯" at column 0 of the
+#   row a person selected in the agent list (2.1.332, `em`), where a key goes to
+#   the list and not to the composer;
+#   a numbered option, or a dialog's own words: mux-lib.sh's MUX_AWAIT_*_RE, which
+#   mux_awaiting_human reads at the bottom of the pane only
+#   (test-composer-guard.sh holds the two copies together);
+#   "◯ main": the hollow circle on the main row says that the person looks at
+#   another agent, and the composer writes to that agent (2.1.332, `ICe`);
+#   the states of the footer in which a key does not go to the empty box, or a
+#   draft is on its way to it (2.1.332, `mte`, `Mpt`, `zpt`, `OK`): the history
+#   search, whose query stands in the footer; a paste that is not in yet; a key that
+#   asks to be pressed again; speech; vim's visual mode; a selected footer item
+#   ("enter to view tasks"); a stashed draft, which the next submit puts back.
+FOREIGN = re.compile(
+    r"─{3,}|[❯›]|^\s*\d+\.\s|^\s*◯ main(?:\s|$)"
+    r"|(?i:esc to cancel|enter to select|enter to confirm|tab to amend"
+    r"|press enter to continue|\(y/n\)|\[y/n\]"
+    r"|search prompts:|no matching prompt:|pasting…|again to exit|again to detach"
+    r"|listening…|keep holding…|processing…|-- visual|\benter to |draft stashed)")
+
+
+def under_refusal(rows, heads, width):
+    """None when `rows`, all the rows under an empty box of a pane `width` columns
+    wide, let the box be the live composer; else the length of the row that does not
+    (0 when there is no row at all). `heads` as in raw_rows.
+
+    The box decides, not the rows under it (I-1485): the harness draws new rows there
+    with each version, and a list of their forms was behind five times in one month.
+    So an unknown row is no draft, and no proof either. The proof is a known status or
+    mode row, first or second under the box; and no unknown row may be FOREIGN or
+    start at column 0. The harness draws the list's rows at column 2 and its "N more"
+    row at column 1; at column 0 stand the conversation, the edges of a dialog and
+    the cursor of a list.
+
+    Why a copy of such a screen does not pass:
+      in a draft       the harness indents each row of a draft, so the copy's rules are
+                       no edges (composer_box); the real box is found, with text in it;
+      in a tool's output, or in a reply
+                       these are indented too, and the real box is lower;
+      an older box in the conversation
+                       the real box is lower. When a dialog hides the real one, the
+                       older box is met, and a row under it refuses: a bullet or the
+                       dialog's rule at column 0, its cursor, its options, its words.
+    One case can pass: an older box with its status row, and under it, in place of
+    the composer, a screen with no rule, no glyph, no option, none of the words, and
+    no row at column 0. No such screen is known in 2.1.332; the send guard's other
+    checks (herdr's `blocked`, the session's tag in the last 12 rows, two equal
+    reads) are all that would hold it."""
+    known = [claude_status_row(r) for r in rows]
+    for row, head, k in zip(rows, heads, known):
+        if not k and (FOREIGN.search(row) or (row[0] != " " and at_column_0(head, width))):
+            return len(row.strip())
+    if any(known[:2]):
+        return None
+    return len(rows[0].strip()) if rows else 0
+
+
 # What each refusal class saw, in words, for every line that reports one (the
 # send guard's log and stderr, the lane notices). Never the text itself: it may
 # be a person's draft. Lower-case ASCII words and ",:;()" only, so a reader can
@@ -605,31 +679,44 @@ def squeeze(text):
     return re.sub(r"\s+", "", text)
 
 
-def composer(lines, heads, harness, expect=None, segs=None, idx=None, exact=False):
-    """(region, None): the composer region rows when the composer is empty (or
+def composer(lines, heads, harness, expect, segs, idx, exact):
+    """(region, None): the rows of the composer region when the composer is empty (or
     holds exactly `expect`). Else (None, (class, length)), naming what was read
     as text, for the log, which never gets the text itself:
       no-box      no composer of the harness found (an unknown layout, a dialog)
-      status-row  a row under Claude's box that is none of its status rows
+      status-row  a row under Claude's box that keeps it from being the live
+                  composer, or no known status row there (under_refusal)
       box-text    text in the composer (not `expect`)
       box-space   a draft of whitespace alone (box_space_draft; Codex's rows)
     with the length of that row, or of the text (0 for no-box). `segs` and
-    `idx` (raw_rows) add the whitespace-only draft checks."""
+    `idx` (raw_rows) are for the whitespace-only draft checks and for the region.
+
+    The send guard compares the region of two reads. Claude's holds the whole box,
+    blank rows too (a blank line typed between the reads is a change, I-1023 r5), and
+    the known rows under it with the blank rows between them. An unknown row is not
+    in it at all, nor its count: the agent list holds a clock and a token count that
+    change each second, and an agent that ends takes its row away (I-1485). A person's
+    key still shows: a typed key lands in the box, "?" takes the known rows away, the
+    arrow into the list draws the cursor, which refuses, and a mode key changes the
+    mode row (not seen while that row is an unknown one; it leaves no draft)."""
     if harness in ("claude", "any"):
-        box = composer_box(lines, heads)
+        box = composer_box(lines, heads, MAX_UNDER)
         if box:
-            bad = next((r for r in lines[box[1] + 1:] if not claude_status_row(r)), None)
+            low = box[1] + 1
+            bad = under_refusal(lines[low:], heads[low:], len(lines[box[1]]))
             if bad is not None:
-                return None, ("status-row", len(bad.strip()))
+                return None, ("status-row", bad)
             inside = lines[box[0] + 1:box[1]]
             body = squeeze("".join(inside))
             if not (body.startswith("❯") and body[1:] == squeeze(expect or "")):
                 return None, ("box-text", typed_length(inside, "❯"))
-            if segs is not None:
-                r = box_space_draft(segs[idx[box[0]] + 1:idx[box[1]]], expect, exact)
-                if r is not None:
-                    return None, ("box-space", len(r))
-            return lines[box[0]:], None
+            r = box_space_draft(segs[idx[box[0]] + 1:idx[box[1]]], expect, exact)
+            if r is not None:
+                return None, ("box-space", len(r))
+            region = segs[idx[box[0]]:idx[box[1]] + 1]
+            last = max(k for k in range(low, len(lines)) if claude_status_row(lines[k]))
+            return region + [r for r in segs[idx[box[1]] + 1:idx[last] + 1]
+                             if not r.strip() or claude_status_row(r)], None
         if harness == "claude":
             return None, ("no-box", 0)
     found = codex_composer(lines)
@@ -643,20 +730,19 @@ def composer(lines, heads, harness, expect=None, segs=None, idx=None, exact=Fals
         empty = body == squeeze(expect)
     if not empty:
         return None, ("box-text", typed_length(inside, "›"))
-    if segs is not None:
-        raw = [segs[i] for i in idx[found[0]:found[1]]]
-        # Every raw row from the prompt row down to the footer, blank ones too:
-        # Codex draws ONE blank gap row above its footer, so a second blank
-        # row is a newline typed into the composer (I-1023 r6).
-        span = segs[idx[found[0]]:idx[found[1]]]
-        odd = next((r for r in span if ODD_SPACE.search(r)), None)
-        if odd is not None:
-            return None, ("box-space", len(odd))
-        if sum(1 for r in span if not r.strip()) > 1:
-            return None, ("box-space", 0)
-        if exact and expect is None and body == "" and not re.fullmatch(r" *› ?", raw[0]):
-            return None, ("box-space", len(raw[0]))
-    return lines[found[0]:], None
+    raw = [segs[i] for i in idx[found[0]:found[1]]]
+    # Every raw row from the prompt row down to the footer, blank ones too:
+    # Codex draws ONE blank gap row above its footer, so a second blank
+    # row is a newline typed into the composer (I-1023 r6).
+    span = segs[idx[found[0]]:idx[found[1]]]
+    odd = next((r for r in span if ODD_SPACE.search(r)), None)
+    if odd is not None:
+        return None, ("box-space", len(odd))
+    if sum(1 for r in span if not r.strip()) > 1:
+        return None, ("box-space", 0)
+    if exact and expect is None and body == "" and not re.fullmatch(r" *› ?", raw[0]):
+        return None, ("box-space", len(raw[0]))
+    return segs[idx[found[0]]:], None
 
 
 def live_banner(lines, heads, extra=()):
@@ -799,10 +885,7 @@ def main(argv=None):
                   % (why + (CLASS_WORDS[why[0]] % why[1],)), file=sys.stderr)
             return 1
         if a.region:
-            # Blank rows stay in: the guard compares two reads by this text,
-            # and a blank line typed between them is a change (I-1023 r5).
-            start = idx[len(lines) - len(region)]
-            print("\n".join(r.rstrip() for r in segs[start:]).rstrip("\n"))
+            print("\n".join(r.rstrip() for r in region).rstrip("\n"))
         return 0
 
     m, rest = live_banner(lines, heads)

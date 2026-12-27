@@ -684,11 +684,18 @@ its panes sit in `.../scm-pm2`, and the ticket label on `wH:p28` is what makes `
   still refuses a scrolled pane. Known limits, held by no check here: herdr reports no input
   events, so two equal reads cannot prove that nobody scrolled, focused, typed and erased, and put
   everything back in between (the at-bottom two-read rule has the same limit); and a scrollback
-  read is trusted to be current: the parser requires the composer to be the lowest box, with at
-  most 6 rows under it, each matching the whole shape of a status row it knows (the status line,
-  the context bar, the mode footer, the update and `/clear` notices, the `Context:` and
-  `Background tasks:` rows), never just its start, and the seat's tag must sit in the last 12
-  rows, but a stale read of the same session that meets both would pass. For this watcher, every
+  read is trusted to be current: the parser requires the composer to be the lowest box, with a
+  row under it that proves it live, and the seat's tag must sit in the last 12
+  rows, but a stale read of the same session that meets both would pass. The box decides, not the
+  rows under it (I-1485): the first or the second row under the box must match the whole shape of
+  a status row the parser knows (the status line, the context bar, the mode footer, the update and
+  `/clear` notices, the `Context:` and `Background tasks:` rows), never just its start. An unknown
+  row, such as Claude Code's list of running agents, is no draft and no proof. It refuses only
+  when it can be another composer, a dialog, another agent's view or a person at work (a history
+  search, a paste, speech, a stashed draft): a rule, a prompt glyph, a numbered option, the words of
+  these states, `◯ main`, or a row at column 0. The compared region holds the
+  box and the known rows, so the clock and the token counts of that list are no change. For this
+  watcher, every
   `pane get` after a screen read refuses when herdr reports the pane `blocked` (a menu opened
   after the read), at the live bottom as well as scrolled (`composer-busy (blocked)`; the last
   check of a scrolled pane, right before the keys, logs it as `changed`).
