@@ -497,15 +497,19 @@ sandbox_rm
 
 echo '== slow sends cannot starve later seats: each is tried within three ticks =='
 # Three seats whose sends are slow and keep failing, so all three stay due. A
-# budget of 1 s with one alert at a time fits one send per tick. Without the
+# budget with one alert at a time fits one send per tick. Without the
 # skipped-first order the first seat in file order would take every tick.
+# The sweep takes its start and its first check from bash's SECONDS, which counts
+# whole seconds: with a budget of 1 s a tick tries no seat at all when a second ends
+# between the two, a few ms apart or more on a loaded host (I-1485). With 4 s that
+# takes over 3 s of real time, and a send of 4 s still uses up the budget.
 setup; seat_b; seat_c
 printf 'Alpha' > "$SB/tab-label.t7"; printf 'Beta' > "$SB/tab-label.t8"; printf 'Gamma' > "$SB/tab-label.t9"
 tick
 for s in "$SID" sess-b sess-c; do age_episode 660 "$s"; done
-echo 2 > "$SB/slack-slow"; touch "$SB/slack-fail" "$SB/lane-fail"
+echo 4 > "$SB/slack-slow"; touch "$SB/slack-fail" "$SB/lane-fail"
 for t in 1 2 3; do
-  AUTODEV_ALERT_PARALLEL=1 AUTODEV_ALERT_BUDGET=1 tick
+  AUTODEV_ALERT_PARALLEL=1 AUTODEV_ALERT_BUDGET=4 tick
   assert_eq "rotation tick $t: one seat tried" "$(lines "$SB/slack.log")" "$t"
 done
 for l in Alpha Beta Gamma; do
