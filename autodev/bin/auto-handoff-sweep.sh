@@ -430,7 +430,6 @@ STUCK_ALERT_AFTER=600
 # The latest refusal must be this recent: an unreachable seat is retried every
 # tick, so an older one says nothing about the pane now.
 COVER_FRESH=${AUTODEV_COVER_GAP:-900}
-ALERT_LANE_TO=${AUTODEV_ALERT_LANE_TO:-persona:method}
 
 # Alerts are delivered after the loop has re-armed every watcher, so a slow
 # Slack or lane send never holds up a handoff. At most ALERT_PARALLEL run at
@@ -554,19 +553,8 @@ alert_stuck_now(){
   return 0
 }
 
-alert_send_lane(){ # $1 text, $2 message id; sets alert_out. QUEUED (75) is success.
-  local cmd=${AUTODEV_LANE_CMD:-} rc
-  if [ -z "$cmd" ]; then
-    cmd=$(command -v session-send 2>/dev/null) || cmd="$HOME/.local/bin/session-send"
-  fi
-  local -a runner=(); command -v timeout >/dev/null 2>&1 && runner=(timeout "${AUTODEV_ALERT_TIMEOUT:-30}")
-  alert_out=$("${runner[@]}" "$cmd" --to "$ALERT_LANE_TO" --from autodev-sweep --id "$2" --wait 1 "$1" 2>&1 </dev/null); rc=$?
-  [ "$rc" = 75 ] && rc=0
-  return "$rc"
-}
-
 _alert_covered_locked(){ # $1 sid; caller holds <sid>.page.lock
-  local sid=$1 label text mid rc why nscreen ndesc nkey
+  local sid=$1 label text rc nscreen ndesc nkey
   # Re-check under the lock: a send may have landed, or another sweep may have
   # sent the alert, while this one waited.
   covered_due "$sid" || return 0
@@ -599,18 +587,7 @@ _alert_covered_locked(){ # $1 sid; caller holds <sid>.page.lock
   fi
   # One Slack line per episode, shared with the handoff gate's bound.
   alert_slack_once "$sid" "$text" || return 0
-  if ! alert_sent "$al_lane"; then
-    # One id per episode: a retry after a timeout resumes the same message.
-    mid="m-$(printf '%s:%s' "$sid" "$cov_since" | sha256sum | cut -c1-12)"
-    alert_send_lane "autodev: $text" "$mid"; rc=$?
-    if [ "$rc" = 0 ]; then
-      al_lane="sent $now $mid"; log "$sid" "ALERT lane sent to $ALERT_LANE_TO ($mid)"
-    else
-      why=$(alert_why "$alert_out" "$rc")
-      al_lane="failed $now $why"; log "$sid" "ALERT lane failed: $why — retry next tick"
-    fi
-    alert_record_write "$sid" || return 0
-  fi
+  alert_lane_once "$sid" "$text" "$sid:$cov_since" || return 0
 }
 
 alert_covered(){ # $1 sid; caller ran mux_init
@@ -830,7 +807,7 @@ compact_where(){ # $1 label (from alert_seat_label), $2 sid
 }
 
 _episode_alert_locked(){ # $1 kind, $2 sid; caller holds <sid>.page.lock
-  local kind=$1 sid=$2 tag ep why label text mid rc age
+  local kind=$1 sid=$2 tag ep why label text mid rc age alert_out=""   # alert_out: set by alert_send_*
   tag=$(episode_tag "$kind")
   # Re-check under the lock: the seat may have compacted, or another sweep may
   # have sent this episode's notice, while this one waited.
@@ -1083,7 +1060,7 @@ reap_dead_sessions(){
       mv -f "$STATE/$sid.$k" "$dir/" 2>/dev/null && n=$(( n + 1 ))
     done
     for f in "$STATE/$sid".unreachable-notice.* "$STATE/$sid".unreachable-asked.* "$STATE/$sid".unreachable-repeat.* \
-             "$STATE/$sid".gate-bound.* "$STATE/$sid".gate-released.*; do
+             "$STATE/$sid".gate-bound.* "$STATE/$sid".gate-refused.* "$STATE/$sid".gate-released.*; do
       mv -f "$f" "$dir/" 2>/dev/null && n=$(( n + 1 ))
     done
     command -v autodev_needs_owner_clear >/dev/null 2>&1 && autodev_needs_owner_clear "$STATE" "$sid"

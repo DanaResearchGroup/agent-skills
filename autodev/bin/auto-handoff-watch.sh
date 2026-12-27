@@ -745,6 +745,23 @@ refile_consumed_request(){ # [force]: re-file even after a send landed
     rm -f "$rtmp" 2>/dev/null
   fi
 }
+# A send was refused while a request holds this session's tools (I-1485): keep the
+# time of the first refusal for each pending request, and what the last one saw,
+# in <sid>.gate-refused.<key> (request-lib.sh). The gate reads it and releases the
+# request 15 min after the first one. Call it after the request is back in place.
+# A pane that is only busy refuses no send and does not come here.
+note_refused_send(){ # $1 = the guard that refused
+  local what="class=$1 len=0" now k f first
+  [ "$DRY" = 0 ] && command -v gate_refused_write >/dev/null 2>&1 || return 0
+  [ "$1" = composer-busy ] && what=${MUX_COMPOSER_CLASS:-class=${MUX_COMPOSER_WHY:-unknown} len=0}
+  now=$(date +%s)
+  for k in $(pending_request_keys "$STATE" "$sid"); do
+    f="$STATE/$sid.gate-refused.$k"
+    first=$(gate_refused_since "$f" "$now") || first=$now
+    gate_refused_write "$f" "$first" "$what" ||
+      log "WARN cannot write $f — the gate does not know of this refused send"
+  done
+}
 defer_staged_input(){ # $1 = action blocked by a prior possibly staged literal
   local kept=""
   if [ "$compact_owed" = 1 ]; then
@@ -752,12 +769,14 @@ defer_staged_input(){ # $1 = action blocked by a prior possibly staged literal
   else
     refile_consumed_request
   fi
+  note_refused_send staged-input
   : > "$STATE/$sid.deferred" 2>/dev/null
   log "DEFER $1: tmux staged-input lock is active; refusing every send until a newer idle turn or pane-owner change$kept"
   exit 0
 }
 clear_reload_attempt_if_consumed
 if [ -f "$reload_attempt" ]; then
+  note_refused_send staged-input
   log "DEFER tmux staged-input lock: inspect the pane; no session sends are allowed"
   exit 0
 fi
@@ -864,8 +883,9 @@ cover_note(){ # $1 = guard; other guards (ownership, staged input) are not a cov
 # A landed send ends the episode, and with it the session's needs-owner.list
 # line: the sweep's alert_episode_end never runs once <sid>.covered is gone,
 # and a menu-only refusal leaves no presence flag whose clearing would drop it.
+# It also ends the count of refused sends (note_refused_send).
 cover_clear(){
-  rm -f "$STATE/$sid.covered" 2>/dev/null
+  rm -f "$STATE/$sid.covered" "$STATE/$sid".gate-refused.* 2>/dev/null
   command -v autodev_needs_owner_clear >/dev/null 2>&1 && autodev_needs_owner_clear "$STATE" "$sid"
   return 0
 }
@@ -894,6 +914,7 @@ defer_awaiting(){ # $1 = where
   else
     refile_consumed_request
   fi
+  note_refused_send "$guard"
   if [ "$guard" = composer-busy ]; then
     # The person is typing in this seat: nothing pages (I-970). mux-lib leaves
     # the seat one lane notice after 10 min of these; the sweeper's stuck page
@@ -1052,11 +1073,12 @@ if [ "$reload_retry" = 1 ]; then
     fi
   fi
   if [ "$rc" = 0 ]; then
-    rm -f "$reload_marker" "$reload_attempt" 2>/dev/null
+    rm -f "$reload_marker" "$reload_attempt" "$STATE/$sid".gate-refused.* 2>/dev/null
     date +%s > "$cdf" 2>/dev/null
     rm -f "$STATE/$sid.abort-count" "$STATE/$sid.stuck" 2>/dev/null
     log "RELOAD retry sent"
   elif [ "$rc" = "${MUX_REFUSED:-3}" ]; then
+    note_refused_send "${MUX_REFUSAL_REASON:-unknown}"   # a request waits behind this reload
     log "DEFER reload-pending: ${MUX_REFUSAL_REASON:-unknown} guard refused (reload retry); marker retained"
   else
     log "DEFER reload retry send failed rc=$rc; marker retained"

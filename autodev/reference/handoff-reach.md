@@ -115,6 +115,17 @@ The implementation follows this order:
    episode, shared with the sweep through `<sid>.covered-alert`), and lets
    tools pass for that request. The tmux path never clears the flag, so a
    tmux-only binding ignores it.
+   A second bound holds on every pane (I-1485). When the send guard refuses a
+   send while a request is pending, for whatever reason, the watcher writes
+   `<sid>.gate-refused.<key>`: the time of the first refusal for that request,
+   then the class and length of the last one. 15 minutes after the first
+   refusal (`AUTODEV_GATE_REFUSED_BOUND`, 900) with no compaction, the gate
+   releases the request: one `GATE-RELEASE` line, one Slack line and one lane
+   line to `persona:method`, and tools pass. The request stays filed and the
+   watcher goes on trying. A landed send ends the count, and a new request has
+   its own. The alert is recorded in `<sid>.compact-wait-alert`, so the sweep's
+   30-minute alarm does not tell of the same request again. A pane that is only
+   busy refuses no send: that session stays gated until its turn ends.
 
 7. A covered pane keeps its handoff queued, and a stuck seat is made loud.
    The watcher never types under a menu or overlay. On a dialog refusal or a

@@ -482,4 +482,222 @@ assert_no_file "the episode is over" "$STATE/$SID.covered"
 assert_eq "and its needs-owner line goes with it" "$(grep -c "^$SID" "$STATE/needs-owner.list" 2>/dev/null)" "0"
 sandbox_rm
 
+# --- the second bound: a refused send never holds the tools for good (I-1485) ----
+# On a pane that is live and ours, with no flag, the watcher's sends were refused
+# for over an hour and the gate held every tool. The watcher now keeps the time of
+# the first refused send for the request, and the gate releases it 900 s later.
+MK=quartzfinch   # a word on the pane; it must reach no log line, alert or stderr
+# The fake clock starts here: $SB/now, when it is there, is what `date +%s` prints. It
+# stands still, so a watcher that waits on the clock (a busy pane, a compaction)
+# runs without it.
+T0=2000000000
+refused_setup() { # $1 = age of the request; a pane whose agent list holds the cursor
+  setup
+  { cat "$FX/presence-clear.txt"; printf '\n  ● main\n  ❯ ◯ helper  %s\n' "$MK"; } > "$SB/herdr/screen.txt"
+  # shellcheck disable=SC2016  # the stub's own variables
+  printf '#!/usr/bin/env bash\n[ "$*" = +%%s ] && [ -f "$SB/now" ] && exec cat "$SB/now"\nexec /usr/bin/date "$@"\n' \
+    > "$SB/fakebin/date"
+  chmod +x "$SB/fakebin/date"
+  echo "$T0" > "$SB/now"
+  request "${1:-5 minutes ago}"
+  rkey=$(req_key)
+  stamp="$STATE/$SID.gate-refused.$rkey"
+  released="$STATE/$SID.gate-released.$rkey"
+}
+at() { echo "$(( T0 + $1 ))" > "$SB/now"; }
+refused_stamp() { printf '%s\nclass=status-row len=6\n' "$T0" > "$stamp"; }
+watch() { timeout 60 bash "$BIN/auto-handoff-watch.sh" "$SID" </dev/null > "$SB/watch.out" 2>&1; }
+lane_lines() { if [ -f "$SB/lane.log" ]; then wc -l < "$SB/lane.log"; else echo 0; fi; }
+counts() { printf '%s releases, %s slack, %s lane' "$(releases)" "$(slack_lines)" "$(lane_lines)"; }
+gate_err() { # as gate_call, with stderr in $SB/err
+  jq -nc --arg s "$SID" --arg c "$SB" '{session_id:$s,cwd:$c,tool_name:"Bash",tool_input:{command:"make test"}}' |
+    timeout 30 bash "$BIN/cc-handoff-gate.sh" 2>"$SB/err"
+}
+
+echo "== the watcher keeps the time of the first refused send (I-1485) =="
+refused_setup
+watch
+assert_eq "the send is refused: nothing typed" "$(typed)" ""
+assert_file "the request is back" "$STATE/$SID.compact-request"
+assert_eq "with the same key" "$(req_key)" "$rkey"
+assert_eq "the stamp: the time, then the class and the length of the row" "$(cat "$stamp")" \
+  "$(printf '%s\nclass=status-row len=%s' "$T0" "$(( ${#MK} + 12 ))")"
+at 180; watch
+assert_eq "a second refusal keeps the first time" "$(head -n1 "$stamp")" "$T0"
+cp "$FX/single-select.txt" "$SB/herdr/screen.txt"; at 360; watch
+assert_eq "a dialog is a refusal too: the first time stays, the last class is new" "$(cat "$stamp")" \
+  "$(printf '%s\nclass=dialog len=0' "$T0")"
+sandbox_rm
+refused_setup
+printf 'working\n' > "$SB/herdr/status"; rm -f "$SB/now"; watch
+assert_contains "a pane that is only busy defers" "$(LOG auto-handoff)" "DEFER busy pane"
+assert_no_file "and is no refused send" "$stamp"
+sandbox_rm
+refused_setup; refused_stamp
+cp "$FX/presence-clear.txt" "$SB/herdr/screen.txt"; rm -f "$SB/now"; watch
+assert_contains "a landed send before the bound" "$(typed)" "RUN /compact"
+assert_no_file "ends the count" "$stamp"
+at 5000
+assert_eq "and the gate releases nothing" "$(gate_call)$(counts)" "0 releases, 0 slack, 0 lane"
+sandbox_rm
+
+echo "== the gate releases the request 900 s after the first refusal (I-1485) =="
+refused_setup '5 hours ago'
+at 90000
+assert_contains "no refused send: the session stays gated, whatever the request's age" "$(gate_call)" "$DENY"
+assert_eq "and nothing is released" "$(counts)" "0 releases, 0 slack, 0 lane"
+sandbox_rm
+refused_setup '40 minutes ago'
+watch   # the refusal, by the real watcher
+at 0; assert_contains "at the refusal: held" "$(gate_call)" "$DENY"
+at 899; assert_contains "899 s: held" "$(gate_call)" "$DENY"
+assert_eq "899 s: nothing is released" "$(counts)" "0 releases, 0 slack, 0 lane"
+at 900; out=$(gate_err)
+assert_eq "900 s: the tools pass" "$out" ""
+assert_eq "900 s: one line, one alert on each route" "$(counts)" "1 releases, 1 slack, 1 lane"
+what="class=status-row len=$(( ${#MK} + 12 ))"
+assert_contains "the line has the bound, and the class and length of the last refusal" "$(LOG auto-handoff)" \
+  "GATE-RELEASE a handoff request was held for 900s (bound 900s) since its first refused send (last refusal: $what) and no /compact came; tools pass for this request"
+assert_contains "the Slack line names the seat, the time and the class" "$(cat "$SB/slack.log")" \
+  "seat 'fixture seat' has a handoff request pending (context 21%), and each send to its pane was refused for 15 min (last refusal: $what)."
+assert_contains "the lane line goes to the Method Persona" "$(cat "$SB/lane.log")" "--to persona:method"
+assert_eq "a second call: passes, no second alert" "$(gate_call)$(counts)" "1 releases, 1 slack, 1 lane"
+assert_file "the request stays filed" "$STATE/$SID.compact-request"
+at 1080; watch
+assert_eq "the watcher goes on trying, and the request stays released" "$(gate_call)$(counts)" \
+  "1 releases, 1 slack, 1 lane"
+/usr/bin/date +%s > "$SB/now"; sweep
+assert_eq "the sweep's alarm for a request pending 30 min tells nobody a second time" "$(counts)" \
+  "1 releases, 1 slack, 1 lane"
+for f in "$AUTODEV_HOME/logs/auto-handoff.log" "$SB/slack.log" "$SB/lane.log" "$SB/err" "$SB/watch.out" "$SB/sweep.out"; do
+  assert_not_contains "the word of the unknown row is not in ${f##*/}" "$(cat "$f")" "$MK"
+done
+assert_contains "control: the word is on the pane" "$(cat "$SB/herdr/screen.txt")" "$MK"
+end=$(( SECONDS + 20 ))   # the sweep's own watcher ends before the next look
+until [ ! -L "$STATE/$SID.cycle.lock" ] || [ "$SECONDS" -ge "$end" ]; do sleep 0.1; done
+rm -f "$STATE/$SID.compact-request"; request '1 minute ago'
+assert_contains "a second request after a release is gated again" "$(gate_call)" "$DENY"
+assert_no_file "and the marker of the first one goes" "$released"
+sandbox_rm
+refused_setup; refused_stamp; at 60
+assert_eq "the bound is read from AUTODEV_GATE_REFUSED_BOUND" "$(AUTODEV_GATE_REFUSED_BOUND=60 gate_call)" ""
+sandbox_rm
+refused_setup; refused_stamp; at 900
+/usr/bin/date +%s > "$STATE/$SID.compacted"
+assert_eq "a compaction came: tools pass, nothing is released" "$(gate_call)$(counts)" "0 releases, 0 slack, 0 lane"
+assert_no_file "and the stamp goes" "$stamp"
+sandbox_rm
+
+echo "== one release and one alert for a request (I-1485) =="
+refused_setup; refused_stamp; at 900
+gate_call > "$SB/o1" & p1=$!; gate_call > "$SB/o2" & p2=$!
+wait "$p1" "$p2"
+assert_eq "two calls at the same time both pass" "$(cat "$SB/o1" "$SB/o2")" ""
+assert_eq "two calls at the same time: one release, one alert" "$(counts)" "1 releases, 1 slack, 1 lane"
+sandbox_rm
+# The watcher takes the request away while it tries, and a background agent of the
+# session calls the gate then.
+refused_setup; refused_stamp; at 900; gate_call >/dev/null
+mv "$STATE/$SID.compact-request" "$SB/taken"
+assert_eq "the request is away for a try: tools pass" "$(gate_call)" ""
+mv "$SB/taken" "$STATE/$SID.compact-request"
+assert_eq "it is back: still released, no second alert" "$(gate_call)$(counts)" "1 releases, 1 slack, 1 lane"
+sandbox_rm
+refused_setup; refused_stamp; at 600
+mv "$STATE/$SID.compact-request" "$SB/taken"; gate_call >/dev/null
+mv "$SB/taken" "$STATE/$SID.compact-request"
+assert_eq "the first time outlives a try too" "$(head -n1 "$stamp" 2>/dev/null)" "$T0"
+sandbox_rm
+# The request goes between the first look and the claim, at the second read of its time.
+refused_setup; refused_stamp; at 900
+cat > "$SB/fakebin/date" <<'STUB'
+#!/usr/bin/env bash
+[ "$*" = +%s ] && exec cat "$SB/now"
+case "$*" in "-r "*.compact-request*)
+  echo x >> "$SB/looks"
+  [ "$(wc -l < "$SB/looks")" -ge 2 ] && mv "$2" "$SB/taken" ;;
+esac
+exec /usr/bin/date "$@"
+STUB
+out=$(gate_call)
+assert_file "the request was taken after the first look" "$SB/taken"
+assert_eq "taken before the claim: tools pass, nothing is released" "$out$(counts)" "0 releases, 0 slack, 0 lane"
+assert_no_file "and the claim is given back" "$released"
+sandbox_rm
+# Another sender records this request's alert while the gate waits for the lock.
+refused_setup; refused_stamp; at 900
+( flock 9; sleep 2
+  printf 'episode=%s\nslack=sent 1\nlane=sent 1 m-x\n' "${rkey%?????????}" > "$STATE/$SID.compact-wait-alert"
+) 9>"$STATE/$SID.page.lock" & lockp=$!; sleep 0.5
+out=$(gate_call); wait "$lockp"
+assert_eq "the record is read again under the page lock" "$out$(counts)" "1 releases, 0 slack, 0 lane"
+sandbox_rm
+# The compaction comes while the gate waits for the lock.
+refused_setup; refused_stamp; at 900
+( flock 9; sleep 2; echo x > "$STATE/$SID.compacted" ) 9>"$STATE/$SID.page.lock" & lockp=$!; sleep 0.5
+out=$(gate_call); wait "$lockp"
+assert_eq "compacted during the wait for the page lock: no alert" "$out$(counts)" "1 releases, 0 slack, 0 lane"
+assert_contains "and the log says why" "$(LOG auto-handoff)" "ALERT not sent: the session compacted after its request was released"
+sandbox_rm
+# The sweep has told of the cover on this pane, and the first bound has not ended.
+refused_setup; refused_stamp; at 900
+printf '%s %s menu\n' "$T0" "$(( T0 + 800 ))" > "$STATE/$SID.covered"
+printf 'episode=%s\nslack=sent 1\nlane=sent 1 m-x\n' "$T0" > "$STATE/$SID.covered-alert"
+assert_eq "a covered pane the sweep has told of: released with no second alert" \
+  "$(gate_call)$(counts)" "1 releases, 0 slack, 0 lane"
+sandbox_rm
+refused_setup; refused_stamp; at 900
+printf '%s %s menu\n' "$T0" "$(( T0 + 800 ))" > "$STATE/$SID.covered"
+gate_call >/dev/null
+assert_contains "the gate's alert counts for the covered pane's episode" \
+  "$(cat "$STATE/$SID.covered-alert")" "$(printf 'episode=%s\nslack=sent ' "$T0")"
+sandbox_rm
+# The two bounds share one claim.
+covered_setup
+stamp_set "$(date -d '700 seconds ago' +%s)"
+printf '%s\nclass=presence len=0\n' "$(date -d '1000 seconds ago' +%s)" > "$STATE/$SID.gate-refused.$(req_key)"
+assert_eq "both bounds are over: tools pass" "$(gate_call)$(gate_call)" ""
+assert_eq "one release for the two bounds" "$(releases)" 1
+assert_eq "one Slack line for the two bounds" "$(slack_lines)" 1
+sandbox_rm
+
+echo "== the stamp of the refused send: input classes (I-1485) =="
+for kind in link dangling loop unreadable empty word negative future long; do
+  refused_setup; at 5000
+  printf '1\nclass=%s len=1\n' "$MK" > "$SB/target"
+  case "$kind" in
+    link) ln -s "$SB/target" "$stamp" ;;
+    dangling) ln -s "$SB/no-such-file" "$stamp" ;;
+    loop) ln -s "$stamp" "$stamp" ;;
+    unreadable) refused_stamp; chmod 000 "$stamp" ;;
+    empty) : > "$stamp" ;;
+    word) printf '%s\nclass=a len=1\n' "$MK" > "$stamp" ;;
+    negative) printf -- '-5\nclass=a len=1\n' > "$stamp" ;;
+    future) printf '%s\nclass=a len=1\n' "$(( T0 + 9000 ))" > "$stamp" ;;
+    long) printf '99999999999999999999999\nclass=a len=1\n' > "$stamp" ;;
+  esac
+  assert_contains "[$kind] held: the time of the refusal is not known" "$(gate_err)" "$DENY"
+  assert_eq "[$kind] no error output" "$(cat "$SB/err")" ""
+  assert_eq "[$kind] a plain stamp with the time now" \
+    "$( [ -f "$stamp" ] && [ ! -L "$stamp" ] && head -n1 "$stamp")" "$(( T0 + 5000 ))"
+  at 5900
+  assert_eq "[$kind] so the request is still bounded" "$(gate_call)$(counts)" "1 releases, 1 slack, 1 lane"
+  assert_not_contains "[$kind] no text of the stamp in the log" "$(LOG auto-handoff)" "$MK"
+  assert_eq "[$kind] the target of a link is not written" "$(head -n1 "$SB/target")" 1
+  sandbox_rm
+done
+refused_setup; refused_stamp; at 900
+printf '%s\n%s and more text\n' "$T0" "$MK" > "$stamp"
+assert_eq "a second line that is not a class and a length: released" "$(gate_call)" ""
+assert_contains "and named as unknown" "$(LOG auto-handoff)" "(last refusal: class=unknown len=0)"
+assert_not_contains "never as its text" "$(LOG auto-handoff)$(cat "$SB/slack.log" "$SB/lane.log")" "$MK"
+sandbox_rm
+refused_setup; mkdir -p "$stamp"
+assert_eq "[a folder at the stamp] cannot be measured: fails open, no release" "$(gate_err)$(counts)" \
+  "0 releases, 0 slack, 0 lane"
+assert_eq "[a folder at the stamp] no error output" "$(cat "$SB/err")" ""
+watch
+assert_contains "[a folder at the stamp] the watcher says so" "$(LOG auto-handoff)" "WARN cannot write"
+sandbox_rm
+
 finish

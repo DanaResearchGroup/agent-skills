@@ -63,6 +63,16 @@
 #     episode (alert-lib.sh, the same <sid>.covered-alert record), and tools
 #     pass. Without the bound a compact that never came held every tool, so the
 #     seat could not even write its own record.
+# A second bound, for a request on any pane whose sends were refused (I-1485): a
+# watcher that cannot type /compact, for whatever reason, must not leave the tools
+# held. The watcher keeps the time of the first refused send for the request in
+# <sid>.gate-refused.<key> (request-lib.sh); a landed send removes it. When
+# AUTODEV_GATE_REFUSED_BOUND seconds (900) have passed since then and no
+# compaction came, this gate releases the request as in (c): the same claim file,
+# one GATE-RELEASE line with the class and length of the last refusal, and one
+# alert to Slack and the Method Persona. The request stays filed and the watcher
+# goes on trying. With no refused send there is no such bound: the turn did not
+# end, and to end it is what this gate is for.
 # AskUserQuestion is allowed in every state, so the question is never denied.
 # Bypasses:
 #   AUTODEV_NO_HANDOFF_GATE=1        this process tree
@@ -87,6 +97,8 @@ STATE="$AUTODEV_HOME/state"
 HANDOFFS="$AUTODEV_HOME/handoffs"
 _HERE="$(cd "$(dirname "$0")" && pwd)"
 [ -f "$_HERE/lock-lib.sh" ] && . "$_HERE/lock-lib.sh" || exit 0
+# shellcheck source=/dev/null
+[ -f "$_HERE/request-lib.sh" ] && . "$_HERE/request-lib.sh" || exit 0
 
 sid=$(printf '%s' "$input" | jq -r '.session_id // empty' 2>/dev/null) || exit 0
 case "$sid" in ""|*[!A-Za-z0-9._-]*) exit 0 ;; esac
@@ -101,30 +113,39 @@ if [ "$mode" = pretool ]; then
   [ -n "$tool" ] || exit 0
 fi
 
-# Newest still-unsatisfied request for THIS session. Compared with -nt (sub-second
-# where the filesystem has it): a compaction strictly newer than the request
-# satisfies it; an exact tie is kept, since a lost request parks the session while
-# a kept one costs at most one extra /compact. The key is the request's mtime in
-# ns, so two requests filed within one second are still told apart.
+# Newest still-unsatisfied request for THIS session (pending_request_keys in
+# request-lib.sh). Compared with -nt (sub-second where the filesystem has it): a
+# compaction strictly newer than the request satisfies it; an exact tie is kept,
+# since a lost request parks the session while a kept one costs at most one extra
+# /compact. The key is the request's mtime in ns, so two requests filed within one
+# second are still told apart.
 req_key=0
 pending_keys=" "
-for k in compact-request handoff-request; do
-  f="$STATE/$sid.$k"
-  [ -f "$f" ] || continue
-  [ -f "$STATE/$sid.compacted" ] && [ "$STATE/$sid.compacted" -nt "$f" ] && continue
-  m=$(date -r "$f" +%s%N 2>/dev/null) || exit 0
+keys=$(pending_request_keys "$STATE" "$sid") || exit 0
+for m in $keys; do
   pending_keys="$pending_keys$m "
   [ "$m" -gt "$req_key" ] && req_key=$m
 done
 # The watcher can only act on a session with a registered pane.
 [ -e "$STATE/$sid.herdr-pane" ] || [ -e "$STATE/$sid.tmux-pane" ] || exit 0
 
-# The bound's markers (see header) of requests no longer pending go: a
-# compaction satisfied them, which is end (a). A request the bound released
-# passes for good.
-for f in "$STATE/$sid".gate-bound.* "$STATE/$sid".gate-released.*; do
+# The bounds' markers (see header) of requests that are over go: a compaction
+# satisfied them, which is end (a), or a newer request took their place. That the
+# request is not there is no proof (I-1485): the watcher takes it away for the
+# length of its send and puts it back with its old time when the send is refused,
+# while a background agent of the session can call this gate. A marker lost there
+# starts the bound again, or releases and alerts a second time. A request the bound
+# released passes for good.
+comp_key=$(date -r "$STATE/$sid.compacted" +%s%N 2>/dev/null) || comp_key=0
+for f in "$STATE/$sid".gate-bound.* "$STATE/$sid".gate-refused.* "$STATE/$sid".gate-released.*; do
   [ -e "$f" ] || [ -L "$f" ] || continue
-  case "$pending_keys" in *" ${f##*.} "*) ;; *) rm -f "$f" 2>/dev/null ;; esac
+  m=${f##*.}
+  case "$pending_keys" in *" $m "*) continue ;; esac
+  case "$m" in
+    ''|*[!0-9]*) ;;
+    *) [ "$comp_key" -gt "$m" ] || [ "$req_key" -gt "$m" ] || continue ;;
+  esac
+  rm -f "$f" 2>/dev/null
 done
 [ "$mode" = pretool ] && [ "$req_key" != 0 ] && [ -e "$STATE/$sid.gate-released.$req_key" ] && exit 0
 
@@ -323,6 +344,92 @@ if [ -s "$STATE/$sid.herdr-pane" ] && [ -f "$STATE/$sid.unreachable" ] && [ "$pr
   exit 0
 fi
 [ "$mode" = pretool ] || exit 0
+
+# The alert of a request released after refused sends: one Slack line and one lane
+# line to the Method Persona. Recorded in <sid>.compact-wait-alert under the
+# request's time, where the sweep's 30-minute alarm for the same request reads it.
+# A covered-pane episode that is current names the same pane: what the sweep has sent
+# for it counts here, and what goes out here counts there.
+# shellcheck disable=SC2034,SC2154  # al_* and alert_text: alert-lib.sh's interface
+_gate_refused_alert(){ # $1 = minutes since the first refusal, $2 = the last refusal
+  local since="" last="" c_slack="" c_lane="" ep=$(( req_key / 1000000000 ))
+  # The compaction can have come while this waited for the page lock.
+  comp_key=$(date -r "$STATE/$sid.compacted" +%s%N 2>/dev/null) || comp_key=0
+  if [ "$comp_key" -gt "$req_key" ]; then
+    alert_log "$sid" "ALERT not sent: the session compacted after its request was released"
+    return 0
+  fi
+  [ -f "$STATE/$sid.covered" ] && read -r since last _ < "$STATE/$sid.covered" 2>/dev/null
+  case "$since" in ''|*[!0-9]*) since="" ;; esac
+  case "$last" in ''|*[!0-9]*) since="" ;; esac
+  [ -n "$since" ] && [ $(( now - last )) -gt "${AUTODEV_COVER_GAP:-900}" ] && since=""
+  if [ -n "$since" ]; then
+    alert_record_read "$sid"
+    [ "$al_episode" = "$since" ] && { c_slack=$al_slack; c_lane=$al_lane; }
+  fi
+  alert_record_read "$sid" compact-wait
+  if [ "$al_episode" != "$ep" ]; then al_episode=$ep; al_slack=""; al_lane=""; fi
+  alert_sent "$al_slack" || al_slack=$c_slack
+  alert_sent "$al_lane" || al_lane=$c_lane
+  # Record before sending, as the sweep does.
+  alert_record_write "$sid" compact-wait || return 0
+  if ! alert_sent "$al_slack" || ! alert_sent "$al_lane"; then
+    alert_refused_text "$sid" "$1" "$2"
+    alert_slack_once "$sid" "$alert_text" compact-wait || return 0
+    alert_lane_once "$sid" "$alert_text" "$sid:gate-refused:$req_key" compact-wait || return 0
+  fi
+  [ -n "$since" ] || return 0
+  al_episode=$since
+  alert_record_write "$sid" || return 0
+}
+
+# The second bound (see header). A stamp is evidence that a send was refused; one
+# that is a link, that cannot be read, or that holds no usable time, is written
+# again with the time now, so the request is still bounded.
+case "$req_key" in 0|*[!0-9]*) refused="" ;; *) refused="$STATE/$sid.gate-refused.$req_key" ;; esac
+if [ -n "$refused" ] && { [ -e "$refused" ] || [ -L "$refused" ]; }; then
+  refused_bound=${AUTODEV_GATE_REFUSED_BOUND:-900}
+  case "$refused_bound" in ''|*[!0-9]*) refused_bound=900 ;; esac
+  now=$(date +%s)
+  if ! first=$(gate_refused_since "$refused" "$now"); then
+    first=$now
+    # A bound that cannot be measured fails open, as every error here does.
+    gate_refused_write "$refused" "$first" "$(gate_refused_what "$refused")" || exit 0
+  fi
+  if [ $(( now - first )) -ge "$refused_bound" ]; then
+    what=$(gate_refused_what "$refused")
+    # One claim per request, the claim of (c): parallel calls, and the two bounds,
+    # release it once.
+    released="$STATE/$sid.gate-released.$req_key"
+    (set -C; : > "$released") 2>/dev/null || exit 0
+    # Look again under the claim: a send can have landed, or the watcher can have
+    # taken the request for a new try, since the first look. Then nothing is held
+    # now, and there is nothing to release.
+    if ! pending_request_keys "$STATE" "$sid" | grep -qxF "$req_key" ||
+       [ "$(gate_refused_since "$refused" "$now")" != "$first" ]; then
+      rm -f "$released" 2>/dev/null
+      exit 0
+    fi
+    # shellcheck source=/dev/null
+    [ -f "$_HERE/alert-lib.sh" ] && . "$_HERE/alert-lib.sh" || exit 0
+    # shellcheck source=/dev/null
+    [ -f "$_HERE/threshold-lib.sh" ] && . "$_HERE/threshold-lib.sh"
+    alert_log "$sid" "GATE-RELEASE a handoff request was held for $(( now - first ))s (bound ${refused_bound}s) since its first refused send (last refusal: $what) and no /compact came; tools pass for this request"
+    # mux-lib.sh and the pane: for the seat's name in the alert.
+    # shellcheck source=/dev/null
+    command -v mux_init >/dev/null 2>&1 || { [ -f "$_HERE/mux-lib.sh" ] && . "$_HERE/mux-lib.sh"; }
+    command -v mux_init >/dev/null 2>&1 && mux_init "$sid" >/dev/null 2>&1
+    held_min=$(( (now - first) / 60 ))
+    if [ -n "${AUTODEV_NO_FLOCK:-}" ] || ! command -v flock >/dev/null 2>&1; then
+      _gate_refused_alert "$held_min" "$what" >/dev/null 2>&1
+    else
+      ( flock -w "${AUTODEV_ALERT_LOCK_WAIT:-10}" 9 ||
+          { alert_log "$sid" "ALERT page lock busy — no alert for this release; the sweep tells of a compact-request pending 30 min"; exit 0; }
+        _gate_refused_alert "$held_min" "$what" ) 9>"$STATE/$sid.page.lock" >/dev/null 2>&1
+    fi
+    exit 0
+  fi
+fi
 
 # Housekeeping also takes the cycle lock. Only a phase marker naming its live
 # owner proves the watcher has entered /handoff, before the session files a
