@@ -1289,6 +1289,23 @@ assert_eq "a dialog with numbered options under an old box" \
   "$(gv "$RL" "$PR" "$RL" "$SL" "$MR" "" " Do you want to proceed?" "   1. Go on" "   2. Stop")" status-row
 assert_eq "a dialog with its rule and cursor under an old box" \
   "$(gv "$RL" "$PR" "$RL" "$SL" "$MR" "$RL" " Bash command" " ❯ 1. Yes" "   2. No" " Esc to cancel")" no-box
+# A narrow pane wraps such words over two rows, or three.
+for pair in "search|prompts: fix the" "no matching|prompt: fix the" "no|matching prompt: fix the" \
+            "↑/↓ to select · enter to|view · x to stop" "Enter|to confirm" "Enter to|select · ↑/↓ to navigate" \
+            "Esc to|cancel" "Tab|to amend" "Press Enter to|continue" "Press Ctrl-C|again to exit now" \
+            "Press Ctrl-C again to|detach (session keeps running)" "keep|holding…" "--|VISUAL LINE --" \
+            "⏵⏵ auto mode on · draft|stashed"; do
+  assert_eq "wrapped words, last: $pair" \
+    "$(gv "$RL" "$PR" "$RL" "$SL" "$MR" "  ${pair%|*}" "  ${pair#*|}")" status-row
+  assert_eq "wrapped words with a known row between: $pair" \
+    "$(gv "$RL" "$PR" "$RL" "$SL" "  ${pair%|*}" "$MR" "  ${pair#*|}")" status-row
+done
+assert_eq "words wrapped over three rows" \
+  "$(gv "$RL" "$PR" "$RL" "$SL" "$MR" "  Press Enter" "  to" "  continue")" status-row
+assert_eq "wrapped words: the length is that of the row where they start" \
+  "$(gs "$RL" "$PR" "$RL" "$SL" "$MR" "  other words" "  search" "  prompts: x" | lb_err | sed 's/.*\(len=[0-9]*\):.*/\1/')" len=6
+assert_eq "control: two rows whose joint makes none of the words" \
+  "$(gv "$RL" "$PR" "$RL" "$SL" "$MR" "  search" "  the notes" "  to enter")" clear
 # A whole copy of the screen: in a tool's output, in a draft, in the conversation.
 mapfile -t COPY < <(printf '%s\n' "$RL" "$PR" "$RL" "$SL$RN" "$WK"; agents 2)
 assert_eq "a copy in a tool's output, the real composer holds a draft" \
@@ -1310,7 +1327,7 @@ assert_eq "each word of MUX_AWAIT_FOOTER_RE is in the reader's pattern" "$(
   python3 -B -c '
 import re, sys
 src = open(sys.argv[1], encoding="utf-8").read()
-src = re.search(r"^FOREIGN = .*?\)\"\)$", src, re.M | re.S).group(0)
+src = re.search(r"^FOREIGN_WORDS = .*?\)\"\)$", src, re.M | re.S).group(0)
 words = sys.argv[2].split("|")
 print(len(words) > 5, [w for w in words if w not in src])' "$SKILL_DIR/bin/limit-banner.py" "$re")" "True []"
 
@@ -1337,6 +1354,30 @@ assert_eq "two reads, a mode key with a known mode row: refused" "$(
   setup claude; seat "$PR" 2 6 | sed 's/ · esc to interrupt//' > "$SB/herdr/screen.txt"
   sed 's/auto mode on/plan mode on/' "$SB/herdr/screen.txt" > "$SB/herdr/later.txt"; later_at_wait
   out=$(send herdr mux_send_line /handoff); printf '%s|%s' "${out%% *}" "$(typed)"; sandbox_rm)" "3|"
+assert_eq "two reads, a mode key with an unknown mode row: refused" \
+  "$(two_reads "$(seat "$PR" 2 36 | sed 's/auto mode on/plan mode on/')")" "3|"
+assert_eq "two reads, a mode key that leaves no mode in the unknown row: refused" \
+  "$(two_reads "$(seat "$PR" 2 36 | sed 's/⏵⏵ auto mode on · //')")" "3|"
+assert_eq "two reads, a vim key with an unknown mode row: refused" \
+  "$(two_reads "$(seat "$PR" 2 36 | sed 's/⏵⏵ auto mode on/-- INSERT -- &/')")" "3|"
+assert_eq "two reads, another count of tasks in the unknown mode row: the send goes" \
+  "$(two_reads "$(seat "$PR" 2 36 | sed 's/2 background tasks/1 background task/')")" "0|RUN /handoff"
+# The mode row glued to a status row that a notice fills to the pane's edge: 220
+# columns, of which the red sign takes two.
+region() { gs "$RL" "$PR" "$RL" "$@" | python3 "$SKILL_DIR/bin/limit-banner.py" --composer-clear --region --exact-spaces 2>&1; }
+FULL="$SL$(sp $(( 219 - ${#SL} - ${#GOALM} )))$GOALM"
+a=$(region "$FULL$WK" "  ● main"); b=$(region "$FULL${WK/auto/plan}" "  ● main")
+assert_contains "a glued unknown mode row: its mode is in the region" "$a" "⏵⏵ auto mode on"
+assert_contains "and the other mode at the second read" "$b" "⏵⏵ plan mode on"
+assert_not_contains "but not the rest of that row" "$a" "background tasks"
+a=$(region "$SL" "$MR" "  ◯ helper  Read the notes$(sp 60)6s · ↓ 7.5k tokens")
+assert_eq "a third row is not in the region" "$a" "$(region "$SL" "$MR")"
+region_glued() { gs "$RL" "$PR" "$RL$SL" "$@" | python3 "$SKILL_DIR/bin/limit-banner.py" --composer-clear --region --exact-spaces 2>&1; }
+assert_eq "nor with the status row glued to the lower rule" "$(region_glued "$WK" "  ● main")" "$(region_glued "$WK")"
+assert_contains "whose mode row is in it" "$(region_glued "$WK" "  ● main")" "⏵⏵ auto mode on"
+assert_eq "nor with a status row indented by 5" "$(region "  $SL" "$WK" "  ● main")" "$(region "  $SL" "$WK")"
+a=$(region "$MR" "  ◯ helper  Read the notes$(sp 60)6s · ↓ 7.5k tokens")
+assert_not_contains "a second row gives no clock" "$a" "6s"
 # A word in an unknown row reaches no output, clear or refused.
 MK=quartzfinch
 out=$(gs "$RL" "$PR" "$RL" "$SL" "$MR" "  ◯ helper  $MK" | python3 "$SKILL_DIR/bin/limit-banner.py" \
@@ -1647,9 +1688,7 @@ v6 's/" {2,}", s/" +", s/' clear "$RL" "$PR" "$RL" "  $GOALM ${MR#  }"
 v6 's/if lines\[lo\]\[0\] != "─" or /if /' clear "$RL" "$PR" "  $DR" "$SL" "$MR"
 
 echo "== V7: without each part of the rule for the rows under the box, a G23 case fails =="
-# (With no known row the region has no last row either, so the patch gives it one.)
-v6 's/^    if any(known\[:2\]):$/    if True:/;s/if claude_status_row(lines\[k\]))$/if True)/' clear \
-  "$RL" "$PR" "$RL" "  ● main"
+v6 's/^    if any(known\[:2\]):$/    if True:/' clear "$RL" "$PR" "$RL" "  ● main"
 v6 's/^    if any(known\[:2\]):$/    if any(known):/' clear "$RL" "$PR" "$RL" "  one" "  two" "$MR"
 v6 's/|\[❯›\]|/|/' clear "$RL" "$PR" "$RL" "$SL" "$MR" "  ◯ ❯ helper"
 v6 's/r"─{3,}|/r"/' clear "$RL" "$PR" "$RL" "$SL" "$MR" "  $DR"
@@ -1659,14 +1698,22 @@ v6 's/esc to cancel|//' clear "$RL" "$PR" "$RL" "$SL" "$MR" "  Esc to cancel"
 v6 's/ or (row\[0\] != " " and at_column_0(head, width))//' clear "$RL" "$PR" "$RL" "$SL" "$MR" "● Done."
 v6 's/composer_box(lines, heads, MAX_UNDER)/composer_box(lines, heads)/' no-box \
   "$RL" "$PR" "$RL" "$SL" "$MR" "  ● main" "  a" "  b" "  c" "  d" "  e"
+# The look over the ends of the rows.
+v6 's/" ".join(unknown\[i:\])/unknown[i]/' clear "$RL" "$PR" "$RL" "$SL" "$MR" "  search" "  prompts: x"
 # The unknown rows, and so the clock, in the compared region.
 region_of() { seat "$PR" 2 "$1" | python3 "$BIN/limit-banner.py" --composer-clear --region --exact-spaces; }
 cp "$SKILL_DIR/bin/limit-banner.py" "$BIN/limit-banner.py"
-sed -i -e 's/:idx\[last\] + 1\]/:]/' -e 's/if not r.strip() or claude_status_row(r)\]/]/' "$BIN/limit-banner.py"
+sed -i -e 's/^            last = max(.*/            last = len(lines) - 1/' \
+       -e 's/region += \[part for .*/region.append(segs[i])/' "$BIN/limit-banner.py"
 assert_contains "V7: the region with the unknown rows holds the clock" "$(region_of 6)" "6s · ↓ 7.5k tokens"
 assert_contains "V7: and another one at the second read" "$(region_of 36)" "36s · ↓ 37.5k tokens"
+# The first part of the unknown mode row left out of it.
 cp "$SKILL_DIR/bin/limit-banner.py" "$BIN/limit-banner.py"
-assert_eq "V7 control: the region without it is the same" "$(region_of 6)" "$(region_of 36)"
+mode_of() { region_of 6 | grep -c 'auto mode on'; }
+assert_eq "V7 control: the region holds the mode of the unknown row" "$(mode_of)" 1
+assert_eq "V7 control: and is the same with another clock" "$(region_of 6)" "$(region_of 36)"
+sed -i 's/region += \[part for .*/pass/' "$BIN/limit-banner.py"
+assert_eq "V7: without that part the mode is not in the region" "$(mode_of)" 0
 sandbox_rm
 
 finish

@@ -697,8 +697,10 @@ its panes sit in `.../scm-pm2`, and the ticket label on `wH:p28` is what makes `
   row, such as Claude Code's list of running agents, is no draft and no proof. It refuses only
   when it can be another composer, a dialog, another agent's view or a person at work (a history
   search, a paste, speech, a stashed draft): a rule, a prompt glyph, a numbered option, the words of
-  these states, `◯ main`, or a row at column 0. The compared region holds the
-  box and the known rows, so the clock and the token counts of that list are no change. For this
+  these states (also when a narrow pane wraps them over two rows), `◯ main`, or a row at column 0.
+  The compared region holds the box, the known rows, and the first part of an unknown row that is
+  first or second under the box, which names the mode; so a changed mode is a change, and the
+  clock and the token counts of that list are none. For this
   watcher, every
   `pane get` after a screen read refuses when herdr reports the pane `blocked` (a menu opened
   after the read), at the live bottom as well as scrolled (`composer-busy (blocked)`; the last

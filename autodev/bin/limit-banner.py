@@ -618,12 +618,15 @@ def claude_status_row(row):
 #   search, whose query stands in the footer; a paste that is not in yet; a key that
 #   asks to be pressed again; speech; vim's visual mode; a selected footer item
 #   ("enter to view tasks"); a stashed draft, which the next submit puts back.
-FOREIGN = re.compile(
-    r"─{3,}|[❯›]|^\s*\d+\.\s|^\s*◯ main(?:\s|$)"
-    r"|(?i:esc to cancel|enter to select|enter to confirm|tab to amend"
+# The words are looked for over the ends of the rows too: a narrow pane wraps them.
+FOREIGN_WORDS = re.compile(
+    r"(?i:esc to cancel|enter to select|enter to confirm|tab to amend"
     r"|press enter to continue|\(y/n\)|\[y/n\]"
     r"|search prompts:|no matching prompt:|pasting…|again to exit|again to detach"
     r"|listening…|keep holding…|processing…|-- visual|\benter to |draft stashed)")
+FOREIGN = re.compile(
+    r"─{3,}|[❯›]|^\s*\d+\.\s|^\s*◯ main(?:\s|$)"
+    r"|" + FOREIGN_WORDS.pattern)
 
 
 def under_refusal(rows, heads, width):
@@ -657,9 +660,39 @@ def under_refusal(rows, heads, width):
     for row, head, k in zip(rows, heads, known):
         if not k and (FOREIGN.search(row) or (row[0] != " " and at_column_0(head, width))):
             return len(row.strip())
+    # The unknown rows joined with one blank, from the last one up: the first hit is
+    # the row in which a wrapped phrase starts.
+    unknown = [r.strip() for r, k in zip(rows, known) if not k]
+    for i in reversed(range(len(unknown))):
+        if FOREIGN_WORDS.search(" ".join(unknown[i:])):
+            return len(unknown[i])
     if any(known[:2]):
         return None
     return len(rows[0].strip()) if rows else 0
+
+
+def first_parts(rows, heads, width):
+    """[(index in `rows`, first part)] of the first two rows of the screen under the
+    box. `rows` and `heads` as in under_refusal: a row there can be the right end of a
+    screen row, or hold the end of one and the start of the next, glued.
+
+    The first part ends at the first " · " or run of two blanks. In the mode row
+    (2.1.332, `zpt`) it is the vim mark, if any, the mode's sign and the mode's name
+    with " on"; with no mode drawn it is a fixed label or a count of tasks, agents or
+    drafts. No clock and no token count stands in it."""
+    found = []
+    for k, (row, head) in enumerate(zip(rows, heads)):
+        text = row.lstrip()
+        head += row[:len(row) - len(text)]
+        for at in [0] + [m.end() for m in re.finditer(r" {2,}", text)]:
+            # What starts a raw row starts a screen row, whatever its indent. Else the
+            # columns tell: the harness indents a row under the box by 2 at the most,
+            # and the status line's own text begins with one blank more.
+            fewest, most = columns(head + text[:at])
+            if not (head + text[:at]).strip() or \
+                    any(c % width <= 3 for c in range(fewest, most + 1)):
+                found.append((k, re.split(r" · | {2,}", text[at:], maxsplit=1)[0]))
+    return found[:2]
 
 
 # What each refusal class saw, in words, for every line that reports one (the
@@ -693,12 +726,13 @@ def composer(lines, heads, harness, expect, segs, idx, exact):
 
     The send guard compares the region of two reads. Claude's holds the whole box,
     blank rows too (a blank line typed between the reads is a change, I-1023 r5), and
-    the known rows under it with the blank rows between them. An unknown row is not
-    in it at all, nor its count: the agent list holds a clock and a token count that
-    change each second, and an agent that ends takes its row away (I-1485). A person's
-    key still shows: a typed key lands in the box, "?" takes the known rows away, the
-    arrow into the list draws the cursor, which refuses, and a mode key changes the
-    mode row (not seen while that row is an unknown one; it leaves no draft)."""
+    the known rows under it with the blank rows between them. Of an unknown row that
+    is the first or second of the screen under the box it holds the first part
+    (first_parts), and of any other unknown row nothing, nor their count: the agent
+    list holds a clock and a token count that change each second, and an agent that
+    ends takes its row away (I-1485). A person's key still shows: a typed key lands in
+    the box, "?" takes the known rows away, the arrow into the list draws the cursor,
+    which refuses, and a mode key changes the first part of the mode row."""
     if harness in ("claude", "any"):
         box = composer_box(lines, heads, MAX_UNDER)
         if box:
@@ -714,9 +748,16 @@ def composer(lines, heads, harness, expect, segs, idx, exact):
             if r is not None:
                 return None, ("box-space", len(r))
             region = segs[idx[box[0]]:idx[box[1]] + 1]
-            last = max(k for k in range(low, len(lines)) if claude_status_row(lines[k]))
-            return region + [r for r in segs[idx[box[1]] + 1:idx[last] + 1]
-                             if not r.strip() or claude_status_row(r)], None
+            parts = [(low + k, part) for k, part in
+                     first_parts(lines[low:], heads[low:], len(lines[box[1]]))]
+            known = [k for k in range(low, len(lines)) if claude_status_row(lines[k])]
+            last = max([k for k, _ in parts] + known)
+            for i in range(idx[box[1]] + 1, idx[last] + 1):
+                if not segs[i].strip() or claude_status_row(segs[i]):
+                    region.append(segs[i])
+                else:
+                    region += [part for k, part in parts if idx[k] == i]
+            return region, None
         if harness == "claude":
             return None, ("no-box", 0)
     found = codex_composer(lines)
