@@ -1059,10 +1059,10 @@ reap_dead_sessions(){
       [ -e "$STATE/$sid.$k" ] || continue
       mv -f "$STATE/$sid.$k" "$dir/" 2>/dev/null && n=$(( n + 1 ))
     done
-    for f in "$STATE/$sid".unreachable-notice.* "$STATE/$sid".unreachable-asked.* "$STATE/$sid".unreachable-repeat.* \
-             "$STATE/$sid".gate-bound.* "$STATE/$sid".gate-refused.* "$STATE/$sid".gate-released.*; do
+    while IFS= read -r f; do
       mv -f "$f" "$dir/" 2>/dev/null && n=$(( n + 1 ))
-    done
+    done < <(gate_markers "$STATE" "$sid" unreachable-notice unreachable-asked unreachable-repeat \
+                          gate-bound gate-refused gate-released)
     command -v autodev_needs_owner_clear >/dev/null 2>&1 && autodev_needs_owner_clear "$STATE" "$sid"
     [ "$n" -gt 0 ] && log "$sid" "REAP dead session (no live pane, nothing written for ${DEAD_SESSION_HOURS}h): moved $n file(s) to $dir"
   done

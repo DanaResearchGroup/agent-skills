@@ -68,15 +68,35 @@ gate_refused_what() { # $1 = stamp
   [[ $w =~ ^class=[a-z-]{1,40}\ len=[0-9]{1,9}$ ]] || w="class=unknown len=0"
   printf '%s\n' "$w"
 }
-# Write a stamp. 1 when it cannot be written (a folder in its place).
+# Write a stamp. 1 when it cannot be written (a folder in its place). The dot before
+# the temporary name keeps it out of each glob over the session's markers.
 gate_refused_write() { # $1 = stamp, $2 = first refusal epoch, $3 = "class=... len=..."
-  local tmp="$1.tmp.$$"
+  local tmp="${1%/*}/.${1##*/}.tmp.$$"
   [ -L "$1" ] && rm -f "$1" 2>/dev/null
   if [ ! -d "$1" ] && { printf '%s\n%s\n' "$2" "$3" > "$tmp" && mv -f "$tmp" "$1"; } 2>/dev/null; then
     return 0
   fi
   rm -f "$tmp" 2>/dev/null
   return 1
+}
+
+# <sid>.gate-released.<key> (I-1485): the gate released the request with that key, so
+# the session's tools pass. The same two lines as the stamp: since when the request
+# was held or its sends refused, and what the last refusal saw. The sweep reads it
+# with the two readers above and tells people.
+
+# Print the paths of a session's markers <sid>.<kind>.<key>, one per line, for each
+# given kind. A key is a plain number right after the kind; any other name is not a
+# marker, and no loop over the markers may touch it.
+gate_markers() { # $1 = state dir, $2 = sid, $3... = kinds
+  local dir=$1 sid=$2 k f
+  shift 2
+  for k in "$@"; do
+    for f in "$dir/$sid.$k".*; do
+      case "${f#"$dir/$sid.$k."}" in ''|*[!0-9]*) continue ;; esac
+      printf '%s\n' "$f"
+    done
+  done
 }
 
 # Remove a stale request without ever deleting a valid one. Judging then rm'ing is

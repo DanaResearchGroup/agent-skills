@@ -507,8 +507,6 @@ refused_setup() { # $1 = age of the request; a pane whose agent list holds the c
 at() { echo "$(( T0 + $1 ))" > "$SB/now"; }
 refused_stamp() { printf '%s\nclass=status-row len=6\n' "$T0" > "$stamp"; }
 watch() { timeout 60 bash "$BIN/auto-handoff-watch.sh" "$SID" </dev/null > "$SB/watch.out" 2>&1; }
-lane_lines() { if [ -f "$SB/lane.log" ]; then wc -l < "$SB/lane.log"; else echo 0; fi; }
-counts() { printf '%s releases, %s slack, %s lane' "$(releases)" "$(slack_lines)" "$(lane_lines)"; }
 gate_err() { # as gate_call, with stderr in $SB/err
   jq -nc --arg s "$SID" --arg c "$SB" '{session_id:$s,cwd:$c,tool_name:"Bash",tool_input:{command:"make test"}}' |
     timeout 30 bash "$BIN/cc-handoff-gate.sh" 2>"$SB/err"

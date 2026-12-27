@@ -137,16 +137,12 @@ done
 # starts the bound again, or releases and alerts a second time. A request the bound
 # released passes for good.
 comp_key=$(date -r "$STATE/$sid.compacted" +%s%N 2>/dev/null) || comp_key=0
-for f in "$STATE/$sid".gate-bound.* "$STATE/$sid".gate-refused.* "$STATE/$sid".gate-released.*; do
-  [ -e "$f" ] || [ -L "$f" ] || continue
+while IFS= read -r f; do
   m=${f##*.}
   case "$pending_keys" in *" $m "*) continue ;; esac
-  case "$m" in
-    ''|*[!0-9]*) ;;
-    *) [ "$comp_key" -gt "$m" ] || [ "$req_key" -gt "$m" ] || continue ;;
-  esac
+  [ "$comp_key" -gt "$m" ] || [ "$req_key" -gt "$m" ] || continue
   rm -f "$f" 2>/dev/null
-done
+done < <(gate_markers "$STATE" "$sid" gate-bound gate-refused gate-released)
 [ "$mode" = pretool ] && [ "$req_key" != 0 ] && [ -e "$STATE/$sid.gate-released.$req_key" ] && exit 0
 
 # A "screen presence unproved" flag names a pane the watcher types into: the

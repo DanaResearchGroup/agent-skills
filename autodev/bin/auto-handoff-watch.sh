@@ -762,6 +762,10 @@ note_refused_send(){ # $1 = the guard that refused
       log "WARN cannot write $f — the gate does not know of this refused send"
   done
 }
+forget_refused_sends(){ # a send landed: the count of refused ones is over
+  local f
+  gate_markers "$STATE" "$sid" gate-refused 2>/dev/null | while IFS= read -r f; do rm -f "$f" 2>/dev/null; done
+}
 defer_staged_input(){ # $1 = action blocked by a prior possibly staged literal
   local kept=""
   if [ "$compact_owed" = 1 ]; then
@@ -885,7 +889,8 @@ cover_note(){ # $1 = guard; other guards (ownership, staged input) are not a cov
 # and a menu-only refusal leaves no presence flag whose clearing would drop it.
 # It also ends the count of refused sends (note_refused_send).
 cover_clear(){
-  rm -f "$STATE/$sid.covered" "$STATE/$sid".gate-refused.* 2>/dev/null
+  rm -f "$STATE/$sid.covered" 2>/dev/null
+  forget_refused_sends
   command -v autodev_needs_owner_clear >/dev/null 2>&1 && autodev_needs_owner_clear "$STATE" "$sid"
   return 0
 }
@@ -1073,7 +1078,8 @@ if [ "$reload_retry" = 1 ]; then
     fi
   fi
   if [ "$rc" = 0 ]; then
-    rm -f "$reload_marker" "$reload_attempt" "$STATE/$sid".gate-refused.* 2>/dev/null
+    rm -f "$reload_marker" "$reload_attempt" 2>/dev/null
+    forget_refused_sends
     date +%s > "$cdf" 2>/dev/null
     rm -f "$STATE/$sid.abort-count" "$STATE/$sid.stuck" 2>/dev/null
     log "RELOAD retry sent"
