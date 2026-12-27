@@ -11,10 +11,12 @@
 # the last compaction stands, whatever its age against /handoff; any other is
 # dropped and the session is told so; a compact-request filed before the cycle
 # commits makes it compact-only; a pointer that is a link, holds two lines, or
-# names a relative or missing path counts as none. The same holds at the second
-# door to a session, the SessionStart hook; the age of the pointer decides, never
-# that of the handoff file; and a pointer that lands while a spent one is being
-# removed stays.
+# names a relative or missing path counts as none, and so does a hard link or a
+# path that is itself a link. The same holds at the second door to a session, the
+# SessionStart hook, which also gives no pointer that a compaction has used up;
+# the age of the pointer decides, never that of the handoff file; a pointer that
+# lands while a spent one is being removed stays, and so does a folder in its
+# place; and an odd session id makes the hook write nothing.
 
 . "$(dirname "$0")/lib.sh"
 
@@ -65,13 +67,18 @@ compacted_at() { date -d "$1" +%s > "$STATE/$SID.compacted"; touch -d "$1" "$STA
 other_session() { printf 'not ours\n' > "$FOREIGN"; printf '%s\n' "$FOREIGN" > "$H/.latest"; }
 
 # Each odd form of a pointer names (or leads to) a real handoff, so only the
-# form itself can make it count as none; "missing" names no file. The link leads
-# to the shared file, and so to the other session's handoff. "blank-line" is the
-# form of two lines that a plain $(cat) takes for one.
-odd_pointer() { # $1 = link | two-lines | blank-line | relative | missing
+# form itself can make it count as none; "missing" names no file. Each link leads
+# to the other session's handoff: "link" and "hard-link" through the shared file,
+# "handoff-link" as the path that the pointer names. "blank-line" is the form of
+# two lines that a plain $(cat) takes for one.
+odd_pointer() { # $1 = link | hard-link | handoff-link | two-lines | blank-line | relative | missing
   rm -f "$PER"
   case "$1" in
     link) other_session; ln -s "$H/.latest" "$PER" ;;
+    hard-link) other_session; ln "$H/.latest" "$PER" ;;
+    handoff-link)
+      other_session; ln -sf "$FOREIGN" "$H/2026.01.02 00.00.05 handoff-linked.md"
+      printf '%s\n' "$H/2026.01.02 00.00.05 handoff-linked.md" > "$PER" ;;
     two-lines) printf '%s\n%s\n' "$OURS" "$OURS" > "$PER" ;;
     blank-line) printf '%s\n\n' "$OURS" > "$PER" ;;
     relative) printf '%s\n' "handoffs/${OURS##*/}" > "$PER" ;;
@@ -306,6 +313,32 @@ assert_eq "a newer one lands before the claimed one is put back: the newer one s
 no_claim_left "a newer one lands before the claimed one is put back"
 sandbox_rm
 
+echo "== something in the pointer's place that is no file =="
+setup 40
+mkdir "$PER"; printf 'kept\n' > "$PER/inside"
+cycle
+assert_reload "a folder in the pointer's place" none
+assert_eq "a folder in the pointer's place: it stays where it is" "$(cat "$PER/inside" 2>/dev/null)" kept
+no_claim_left "a folder in the pointer's place"
+assert_eq "a folder in the pointer's place: one line in the log, and it says so" \
+  "$(LOGF | grep 'no handoff of its own' | sed 's/^.*\] //')" \
+  "WARN no handoff of its own: .latest.$SID is not a plain file — left where it is"
+sandbox_rm
+# shellcheck disable=SC1091
+for kind in fifo link-to-folder; do
+  setup 40
+  case "$kind" in fifo) mkfifo "$PER" ;; link-to-folder) mkdir "$SB/dir"; ln -s "$SB/dir" "$PER" ;; esac
+  ( . "$BIN/request-lib.sh"; drop_spent_pointer "$STATE" "$H" "$SID" ); rc=$?
+  left=$(find "$H" -name ".latest.$SID" | wc -l)
+  case "$kind" in
+    fifo) assert_eq "a fifo: left where it is, status 2" "$left|$rc" "1|2" ;;
+    link-to-folder) assert_eq "a link to a folder: the link is dropped, status 0" "$left|$rc" "0|0"
+                    assert_eq "a link to a folder: the folder stays" "$(find "$SB/dir" -type d)" "$SB/dir" ;;
+  esac
+  no_claim_left "$kind"
+  sandbox_rm
+done
+
 echo "== a normal cycle: /handoff writes a new own pointer =="
 setup 40
 own_pointer '2 hours ago'
@@ -316,7 +349,7 @@ assert_contains "normal cycle: completed" "$(LOGF)" "CYCLE COMPLETE (threshold, 
 sandbox_rm
 
 echo "== a pointer in an odd form counts as none =="
-for form in link two-lines relative missing; do
+for form in link hard-link handoff-link two-lines relative missing; do
   # After the /handoff turn.
   setup 40
   cycle "odd_pointer $form"
@@ -353,7 +386,74 @@ run_hook "{\"session_id\":\"$SID\"}"
 assert_eq "no request-lib.sh, at the hook: exit 0" "$rc" 0
 assert_hook "no request-lib.sh, at the hook" none
 sandbox_rm
-for form in link two-lines blank-line relative missing; do
+# A compaction has used the pointer up when it is newer than the pointer. The hook
+# judges that before it writes its own stamp, and leaves the pointer in place.
+record() { cat "$STATE/$SID.compact-handoff" 2>&1; }
+hook_after() { # $1 = when the pointer was written, $2 = when the last compaction was
+  touch -d "$1" "$PER"; compacted_at "$2"
+  run_hook "{\"session_id\":\"$SID\"}"
+}
+assert_hook_closed() { # $1 = label
+  assert_hook "$1, at the hook" none
+  assert_not_contains "$1, at the hook: no path of a handoff in the text" \
+    "$(jq -r .hookSpecificOutput.additionalContext "$SB/hook.out")" "$H/"
+  assert_eq "$1, at the hook: the record is one empty line" "$(record; wc -l < "$STATE/$SID.compact-handoff")" $'\n1'
+  assert_file "$1, at the hook: the hook does not remove the pointer" "$PER"
+}
+setup 40
+own_pointer now
+hook_after '2 hours ago' '1 hour ago'
+assert_hook_closed "used up, own handoff"
+sandbox_rm
+setup 40
+other_session; printf '%s\n' "$FOREIGN" > "$PER"
+hook_after '2 hours ago' '1 hour ago'
+assert_hook_closed "used up, another session's handoff"
+sandbox_rm
+setup 40
+own_pointer '2 hours ago'
+printf 'edited after the compaction\n' >> "$OURS"
+hook_after '2 hours ago' '1 hour ago'
+assert_hook_closed "used up, the handoff edited later"
+sandbox_rm
+setup 40
+own_pointer now
+hook_after '10 seconds ago' '1 hour ago'
+assert_hook "newer than the last compaction, at the hook" own
+assert_eq "newer than the last compaction, at the hook: recorded" "$(record)" "$OURS"
+# The second run for one compaction finds the stamp of the first.
+run_hook "{\"session_id\":\"$SID\"}"
+assert_hook_closed "a second run for the same compaction"
+sandbox_rm
+setup 40
+own_pointer now
+hook_after '2026-01-03 00:00:00' '2026-01-03 00:00:00'
+assert_hook "as old as the last compaction, at the hook" own
+sandbox_rm
+
+# An odd id could name a state file outside the state folder, or one of another
+# session. Each has a pointer that would stand, where the id can form its name.
+files_now() { find "$SB" \( -type f -o -type l \) ! -name hook.out | sort; }
+for id in '' '../x' 'a/b' 'a..b' '..' '.'; do
+  setup 40
+  mkdir -p "$STATE/a" "$(dirname "$H/.latest.$id")"
+  printf '%s\n' "$OURS" > "$H/.latest.$id"
+  before=$(files_now)
+  run_hook "{\"session_id\":\"$id\"}"
+  assert_eq "id [$id], at the hook: exit 0" "$rc" 0
+  assert_hook "id [$id], at the hook" none
+  assert_eq "id [$id], at the hook: no file is written" "$(files_now)" "$before"
+  sandbox_rm
+done
+setup 40
+printf '%s\n' "$OURS" > "$H/.latest.."
+before=$(files_now)
+run_hook '{"transcript_path":"/somewhere/..jsonl"}'
+assert_hook "an odd id from the transcript path, at the hook" none
+assert_eq "an odd id from the transcript path, at the hook: no file is written" "$(files_now)" "$before"
+sandbox_rm
+
+for form in link hard-link handoff-link two-lines blank-line relative missing; do
   setup 40
   odd_pointer "$form"
   run_hook "{\"session_id\":\"$SID\"}"
@@ -379,11 +479,27 @@ own_pointer now
 assert_eq "one absolute path: printed" "$(pointer_handoff "$PER")" "$OURS"
 printf '%s' "$OURS" > "$PER"
 assert_eq "no newline at the end: printed" "$(pointer_handoff "$PER")" "$OURS"
-for form in link two-lines blank-line relative missing; do
+for form in link hard-link handoff-link two-lines blank-line relative missing; do
   odd_pointer "$form"
   got=$(cd "$AUTODEV_HOME" && pointer_handoff "$PER"); rc=$?
   assert_eq "$form: nothing printed, status 1" "$got|$rc" "|1"
 done
+# Only the last part of the handoff's path counts.
+rm -f "$PER"; ln -s "$H" "$SB/linked-folder"
+printf '%s\n' "$SB/linked-folder/${OURS##*/}" > "$PER"
+assert_eq "a link higher up in the path: printed" "$(pointer_handoff "$PER")" "$SB/linked-folder/${OURS##*/}"
+# stat counts the links in two forms, -c (Linux) and -f (macOS).
+own_pointer now
+# shellcheck disable=SC2317,SC2329  # stat is called by the sourced lib
+stat_as() { # $1 = links that the macOS form reports, or none when neither form answers
+  # Not named links: the reader has a local of that name, which stat() would see.
+  local reported=$1
+  ( stat() { [ "$1 $2" = "-f %l" ] && [ "$reported" != none ] && printf '%s\n' "$reported"; }
+    pointer_handoff "$PER" )
+}
+assert_eq "one link by the macOS form of stat: printed" "$(stat_as 1)" "$OURS"
+got=$(stat_as 2); assert_eq "two links by the macOS form of stat: status 1" "$got|$?" "|1"
+got=$(stat_as none); assert_eq "no form of stat answers: status 1" "$got|$?" "|1"
 : > "$PER"
 got=$(pointer_handoff "$PER"); assert_eq "empty: status 1" "$got|$?" "|1"
 printf '%s\n' "$H" > "$PER"
