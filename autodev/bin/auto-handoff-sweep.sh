@@ -992,7 +992,7 @@ _limit_wait_screen_check_locked(){ # $1 sid; caller holds the resume lock
 # sweep stops re-checking (and re-flagging) a pane that is gone. Its context
 # reading stays; a session that comes back registers its pane again from its
 # status line.
-REAP_KINDS="compact-request handoff-request reload-pending reload-attempt reload-owed unreachable unreachable-screen covered covered-alert limit-wait stuck deferred spared busy-since paged busy-deferrals fallback-request herdr-pane herdr-socket tmux-pane herdr-tab last-abort overshoot-alert compact-wait-alert"
+REAP_KINDS="compact-request handoff-request reload-pending reload-attempt reload-owed unreachable unreachable-screen covered covered-alert limit-wait stuck deferred spared busy-since paged busy-deferrals fallback-request stop-block herdr-pane herdr-socket tmux-pane herdr-tab last-abort overshoot-alert compact-wait-alert"
 # Per-session files the sweep itself (re)writes: never evidence of the session.
 SWEEP_WRITES="covered covered-alert busy-since stuck overshoot-alert compact-wait-alert"
 PANES_JSON=""

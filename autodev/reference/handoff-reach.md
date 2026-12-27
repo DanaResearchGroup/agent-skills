@@ -58,6 +58,11 @@ The implementation follows this order:
    `<sid>.unreachable` exists for a herdr binding, step 6 owns the request and
    the Stop gets the `AskUserQuestion` instruction instead, without the
    fallback's arming or threshold conditions.
+   No notice of this hook follows another one of its own directly (I-1485):
+   each block is recorded in `<sid>.stop-block`, and the next Stop takes the
+   record away. When that Stop has `stop_hook_active: true`, our own block
+   continued the turn, so it is silent, starts the watchers and logs one
+   `STOP silent` line. This holds for the step 6 notice too.
 
 6. The PreToolUse handoff gate (`cc-handoff-gate.sh`) stands down while
    `<sid>.unreachable` exists for a herdr binding, as it does with no pane: a
