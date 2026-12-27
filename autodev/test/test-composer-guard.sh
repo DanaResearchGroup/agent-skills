@@ -1402,11 +1402,17 @@ fill() { # $1 cut, or filled with words, to $3 - $2 columns, then $2 blanks: a f
 #          counts of blanks at which the reader accepts the screen
 #   sweep  over all screens made of the parts: how many it accepts with another agent
 #          in view, and how many with a proof it refuses with none in view
+#   wraps  one line for each text that starts with a wide sign, behind a row that
+#          leaves one column of the pane: the panes at which the reader accepts it
+#   terminal  row_starts against a model terminal (G25)
 screens() {
   python3 -B - "${GUARD:-$SKILL_DIR/bin/limit-banner.py}" "$1" <<'PY'
 import importlib.util
 import itertools
+import math
+import random
 import sys
+import time
 spec = importlib.util.spec_from_file_location("limit_banner", sys.argv[1])
 lb = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(lb)
@@ -1456,7 +1462,71 @@ def sweep():
           % (served > 0, away, refused))
 
 
-{"glued": glued, "sweep": sweep}[sys.argv[2]]()
+def wraps():
+    for tail in "漢output", "漢 1. Go on", "漢   1. Go on", "⚠️output", "⚠️   1. Go on":
+        passed = [str(w) for w in (60, 80, 130)
+                  if clear(w, [KNOWN, MODE, "  " + "x" * (w - 5) + "  " + tail])]
+        print("[%s]: accepted at [%s]" % (tail, " ".join(passed)))
+
+
+def signs(steps, pick, whole):
+    """(index, columns) of each sign, when the code point i takes pick[i] columns. With
+    `whole`, a code point that can only widen the sign before it is a part of it."""
+    out = []
+    for i, w in enumerate(pick):
+        if whole and steps[i] == (0, 1) and out:
+            out[-1] = out[-1][0], min(2, out[-1][1] + w)
+        elif w:
+            out.append((i, w))
+    return out
+
+
+def starts(drawn, width):
+    """(index, whether it is a wide sign that wrapped) of each sign at column 0 of a
+    terminal: a sign that does not fit in what is left of the row starts the next one."""
+    col = 0
+    for i, w in drawn:
+        if col + w > width:
+            yield i, col < width
+            col = 0
+        col += w
+
+
+def terminal():
+    """Random rows on small panes, each doubtful code point with each count of columns
+    that widths() allows (all the ways when they are few, else some of them)."""
+    rnd, begin = random.Random(1485), time.process_time()
+    parts = ["x", "x", " ", "漢", "\u26a0\ufe0f", "\U0001f44d\U0001f3fd", "\U0001f469\u200d\U0001f4bb", "e\u0301"]
+    seen = wrapped = missed = 0
+    first = None
+    for width in (12, 23, 60):
+        for _ in range(900):
+            text = "".join(rnd.choices(parts, k=rnd.randint(width // 2, 3 * width)))
+            w = list(lb.widths(text))
+            steps = [(b[0] - a[0], b[1] - a[1]) for a, b in zip(w, w[1:])]
+            ways = [range(lo, hi + 1) for lo, hi in steps]
+            if math.prod(map(len, ways)) <= 12:
+                picks = list(itertools.product(*ways))
+            else:
+                picks = [[way[0] for way in ways], [way[-1] for way in ways]]
+                picks += [[rnd.choice(way) for way in ways] for _ in range(6)]
+            found = lb.row_starts(text, width)
+            for pick, whole in itertools.product(picks, (False, True)):
+                for edge, (i, wrap) in enumerate(starts(signs(steps, pick, whole), width), 1):
+                    seen += 1
+                    wrapped += wrap
+                    if edge >= len(found) or i not in found[edge]:
+                        missed += 1
+                        first = first or (width, edge, i, text)
+    print("%d true starts, %d of them wrapped wide signs, %.1f s" % (
+        seen, wrapped, time.process_time() - begin))
+    print("enough: %s %s; missed: %d; in time: %s" % (
+        seen >= 20000, wrapped >= 50, missed, time.process_time() - begin < 10))
+    if first:
+        print("the first one missed: %r" % (first,))
+
+
+{"glued": glued, "sweep": sweep, "wraps": wraps, "terminal": terminal}[sys.argv[2]]()
 PY
 }
 GLUED=$(screens glued)
@@ -1540,6 +1610,38 @@ for second in "   0/200k · run /context for categories" "   a note of the owner
   assert_eq "the mode row third under [${second#   }]: another clock is none" \
     "$(reads <(three "$second" auto 6) <(three "$second" auto 36))" "0|RUN /handoff"
 done
+
+echo "== G25: a wide sign that wraps starts a row; the mode row under two notices (I-1485) =="
+# A sign of two columns that meets the last column of a row wraps, and stands at column 0
+# itself. row_starts named only the index after it, so the row passed.
+WRAPS=$(screens wraps)
+assert_eq "all the wrapped forms were read" "$(grep -c 'accepted at' <<< "$WRAPS")" 5
+while IFS= read -r line; do
+  assert_contains "a wide sign that wraps, ${line%%: accepted*}: refused at each width" "$line" "accepted at []"
+done <<< "$WRAPS"
+# The class, not the case: each true start of a model terminal is among the candidates
+# of its edge.
+TERMINAL=$(screens terminal)
+echo "  the model terminal: ${TERMINAL%%$'\n'*}"
+assert_eq "the model terminal: no start of a row is missed" "$(sed 1d <<< "$TERMINAL")" \
+  "enough: True True; missed: 0; in time: True"
+# Two unknown notices, then an unknown mode row: it is the third unknown row.
+UM='  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt'
+noticed() { # $1 = the mode row, $2 = the clock, $3 = a third notice
+  gs "$RL" "$PR" "$RL" "${SL/0a1b2c3d/$SID}" "  notice one" "  notice two" ${3:+"$3"} "$1"; agents 2 "$2"
+}
+assert_eq "the mode row under two notices: another mode is a change" \
+  "$(reads <(noticed "$UM" 6) <(noticed "${UM/auto/plan}" 6))" "3|"
+assert_eq "the mode row under two notices: no mode any more is a change" \
+  "$(reads <(noticed "$UM" 6) <(noticed "  esc to interrupt" 6))" "3|"
+assert_eq "the mode row under two notices: another clock is none" \
+  "$(reads <(noticed "$UM" 6) <(noticed "$UM" 36))" "0|RUN /handoff"
+assert_eq "the mode row under two notices: a vim key is a change" \
+  "$(reads <(noticed "  -- INSERT -- ${UM#  }" 6) <(noticed "  -- NORMAL -- ${UM#  }" 6))" "3|"
+assert_eq "the mode row under three notices: another mode is a change" \
+  "$(reads <(noticed "$UM" 6 "  notice three") <(noticed "${UM/auto/plan}" 6 "  notice three"))" "3|"
+assert_eq "a third notice that is no mode row is not compared" \
+  "$(reads <(noticed "$UM" 6 "  notice 6s") <(noticed "$UM" 6 "  notice 7s"))" "0|RUN /handoff"
 
 echo "== G15: a refusal says what it saw in words, with its length, never the text =="
 MK=zebracorn   # a marker word placed in the text; it must reach no output
@@ -1869,7 +1971,11 @@ v6 's/any(p >= begin and PADDED_TEXT.match(text, p) for p in places)$/False/' cl
   "$RL" "$PR" "$RL" "$SL" "$MR" "$PADVARY● Done."
 v6 's/(?!◯ |● main.*|\[⏵⏸\])\\S")/\\S")/' status-row \
   "$RL" "$PR" "$RL" "$SL" "$MR" "$(fill "  👩‍💻👩‍💻 other" 5 220)  ◯ helper  Read"
-v6 's/^            empty += 1$/            pass/' clear "$RL" "$PR" "$RL" "$SL" "$MR" "$SHORT● Done."
+v6 's/^                empty += 1$/                pass/' clear "$RL" "$PR" "$RL" "$SL" "$MR" "$SHORT● Done."
+v6 's/^            if (start + empty) % width == 0:$/            if False:/' clear \
+  "$RL" "$PR" "$RL" "$SL" "$MR" "  $(rep x 215)  漢output"
+assert_not_contains "V7: without the start before a wide sign the model terminal finds a miss" \
+  "$(GUARD="$BIN/limit-banner.py" screens terminal)" "missed: 0;"
 v6 's/ or row\[0\] != " " and at_column_0(head, width):/:/' clear \
   "$RL" "$PR" "$RL" "$SL" "$MR" "${FARDOUBT%later*}● main"
 v6 's/| \[↑↓\] \\d+ more")/")/' status-row "$RL" "$PR" "$RL" "$SL" "$MR" "$SHORT ↓ 3 more"
@@ -1898,6 +2004,12 @@ assert_eq "V7: with the first two rows the mode is not in it" "$(region_three 6 
 cp "$SKILL_DIR/bin/limit-banner.py" "$BIN/limit-banner.py"
 sed -i 's/^            if AGENT_ROW.match(text, at):$/            if False:/' "$BIN/limit-banner.py"
 assert_eq "V7: without the end at the list its main row is in it" "$(region_three 6 | grep -c '● main')" 1
+# The mode row counted among the first two unknown rows only.
+cp "$SKILL_DIR/bin/limit-banner.py" "$BIN/limit-banner.py"
+region_noticed() { noticed "$UM" 6 | python3 "$BIN/limit-banner.py" --composer-clear --region --exact-spaces; }
+assert_eq "V7 control: the region holds the mode under two notices" "$(region_noticed | grep -c 'auto mode on')" 1
+sed -i 's/^            if unknown < 2 or MODE_START.*/            if unknown < 2:/' "$BIN/limit-banner.py"
+assert_eq "V7: with the count alone the mode is not in it" "$(region_noticed | grep -c 'auto mode on')" 0
 sandbox_rm
 
 finish

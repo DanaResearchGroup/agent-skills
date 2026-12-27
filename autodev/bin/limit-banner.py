@@ -412,20 +412,29 @@ def row_starts(text, width):
     that can stand at column 0. The raw row's own start is the first. An edge has one
     index, or several where the columns leave a doubt: where terminals count a sign
     differently (widths), and after a wide sign, for a terminal can leave the last
-    column of that row empty, which the read does not show (I-1485)."""
-    edges = {0: [0]}
+    column of that row empty, which the read does not show. A wide sign that meets
+    that last column wraps, and then it stands at column 0 itself: the index before it
+    is one of that edge's too (I-1485). test-composer-guard.sh (G25) compares this
+    with a model terminal."""
+    edges = {0: {0}}
     empty, pane, before = 0, -1, (0, 0)   # `empty`: columns that may be missing, one a pane
+    sign, start = 0, 0        # the last sign that takes a column, the columns before it
     for i, (fewest, most) in enumerate(widths(text)):
         step = fewest - before[0], most - before[1]
-        if step not in ((0, 0), (1, 1)) and before[1] // width != pane:
-            pane = before[1] // width
-            empty += 1
+        if step[1] and step != (0, 1):   # (0, 1): U+FE0F and such widen the sign before
+            sign, start = i - 1, before[1]
+        if step not in ((0, 0), (1, 1)):
+            if start // width != pane:
+                pane = start // width
+                empty += 1
+            if (start + empty) % width == 0:
+                edges.setdefault((start + empty) // width, set()).add(sign)
         before = fewest, most
         edge = (most + empty) // width
         while edge and edge * width >= fewest:
-            edges.setdefault(edge, []).append(i)
+            edges.setdefault(edge, set()).add(i)
             edge -= 1
-    return [edges[edge] for edge in sorted(edges)]
+    return [sorted(edges[edge]) for edge in sorted(edges)]
 
 
 def at_column_0(head, width):
@@ -669,6 +678,8 @@ HARNESS_START = re.compile(r"  | [↑↓] \d+ more")
 # agent, the main row, "↓ 3 more", the mode): the blanks can be the padding of a full
 # row.
 PADDED_TEXT = re.compile(r"(?<=\s\s)(?!◯ |● main(?:\s|$)|[↑↓] \d+ more|[⏵⏸])\S")
+# How the mode row starts when it draws a mode: the vim mark, or the mode's sign.
+MODE_START = re.compile(r"-- [A-Z]|[⏵⏸]")
 # A row of the agent list: its main row, or an agent's.
 AGENT_ROW = re.compile(r"● main(?:\s|$)|◯ ")
 BLANKS = re.compile(r"\s*")
@@ -680,7 +691,12 @@ def foreign_start(row, head, width):
     row at column 0. In a doubt about the place an option at any of them counts, and so
     does PADDED_TEXT. Other text at one of them is no sign alone: it can be the end of
     the row before. There the row must start as the harness starts one, at one of the
-    places at least."""
+    places at least.
+
+    Known cost: the doubt grows with each glued row that holds signs of a doubtful
+    width. With several such signs in each agent's description, the screen is refused
+    from the fifth glued row on, as it was before I-1485; the bound of 15 minutes
+    (cc-handoff-gate.sh) then frees the seat."""
     text, begin = head + row, len(head)
     if OPTION_ROW.match(row) or row[0] != " " and at_column_0(head, width):
         return True
@@ -745,14 +761,16 @@ def under_refusal(rows, heads, width):
 
 def first_parts(rows, heads, width):
     """[(index in `rows`, first part)] of the first two unknown rows under the box that
-    start a row of the screen, up to the list of agents. `rows` and `heads` as in
-    under_refusal: a row there can be the right end of a screen row, which starts none,
-    or hold the end of one and the start of the next, glued (row_starts).
+    start a row of the screen, and of each unknown mode row (MODE_START) after them, up
+    to the list of agents. `rows` and `heads` as in under_refusal: a row there can be
+    the right end of a screen row, which starts none, or hold the end of one and the
+    start of the next, glued (row_starts).
 
     Known rows are not counted, for the region has them whole: with a status line of two
-    rows the mode row is the third. The list ends the search, not the count alone: its
-    rows go when the agents end, and that is no person's key. Who is looked at in the
-    list needs no compare: AWAY refuses in each read.
+    rows the mode row is the third. Two notices can stand over it too, so the mode row
+    does not depend on the count. The list ends the search: its rows go when the agents
+    end, and that is no person's key. Who is looked at in the list needs no compare:
+    AWAY refuses in each read.
 
     The first part ends at the first " · " or run of two blanks. In the mode row
     (2.1.332, `zpt`) it is the vim mark, if any, the mode's sign and the mode's name
@@ -775,10 +793,9 @@ def first_parts(rows, heads, width):
             seen.add(at)
             if AGENT_ROW.match(text, at):
                 return found
-            found.append((k, re.split(r" · | {2,}", text[at:], maxsplit=1)[0]))
+            if unknown < 2 or MODE_START.match(text, at):
+                found.append((k, re.split(r" · | {2,}", text[at:], maxsplit=1)[0]))
         unknown += bool(seen)
-        if unknown == 2:
-            break
     return found
 
 
@@ -814,8 +831,9 @@ def composer(lines, heads, harness, expect, segs, idx, exact):
     The send guard compares the region of two reads. Claude's holds the whole box,
     blank rows too (a blank line typed between the reads is a change, I-1023 r5), and
     the known rows under it with the blank rows between them. Of the first two unknown
-    rows over the agent list, the mode row among them, it holds the first part
-    (first_parts), and of any other unknown row nothing, nor their count: the agent
+    rows over the agent list, and of the mode row wherever it stands over that list, it
+    holds the first part (first_parts). Of any other unknown row it holds nothing, nor
+    their count: the agent
     list holds a clock and a token count that change each second, and an agent that
     ends takes its row away (I-1485). A person's key still shows: a typed key lands in
     the box, "?" takes the known rows away, the arrow into the list draws the cursor,
