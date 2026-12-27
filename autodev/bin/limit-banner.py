@@ -980,10 +980,11 @@ def only_suggestion(plain, coded):
     character after the prompt glyph and its one separator is faint, blanks too
     (I-1494). `plain` is the read already judged box-text, `coded` the same pane
     read with its codes just after it. Any doubt is a no: no box in either, a box
-    that is not the same (a key came between the two), a code not known here in it
-    or after it (a cursor move there can draw into the box), a blank row or an odd
-    space. herdr trims the padding of a plain row, so a row of `coded` may have
-    more blanks at its end; they must be faint too.
+    that is not the same (a key came between the two), a code not known here or a CR
+    in it or after it (a cursor move there can draw into the box), a blank row or an
+    odd space. main() has already made the CR LF at the end of each coded row an LF.
+    herdr trims the padding of a plain row, so a row of `coded` may have more blanks at
+    its end; they must be faint too.
 
     Limits. A suggestion on two rows whose second row carries no code of its own
     refuses (read_codes). A caller that names no session (MUX_SESSION empty, as in
@@ -1010,7 +1011,9 @@ def only_suggestion(plain, coded):
     # From the start of the raw row that holds the upper rule: what stands before
     # a glued rule on that row can still act in the box.
     first = text.rfind("\n", 0, starts[upper]) + 1
-    if any(i >= first for i in unknown):
+    # A CR that ends no row moves the cursor to the start of its row, so what follows can
+    # draw over typed text; it counts as an unknown code does.
+    if any(i >= first for i in unknown) or "\r" in text[first:]:
         return False
     return all(faint[i] or text[i] == "\n" for i in range(starts[upper + 1] + 2, starts[lower]))
 
@@ -1146,6 +1149,8 @@ def main(argv=None):
     text = sys.stdin.read()
     if a.suggestion:
         text, _, coded = text.partition("\0")
+        # herdr ends each row of the read with codes by CR LF, and of the plain read by LF.
+        coded = coded.replace("\r\n", "\n")
     lines, heads, segs, idx = raw_rows(text)
 
     if a.describe:

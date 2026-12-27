@@ -7,9 +7,11 @@
 # never compacted. The guard now reads such a composer once more with its codes
 # and sends text when every character of it is faint. These cases run the REAL
 # mux-lib.sh and limit-banner.py, through the whole guard, against a fake herdr:
-# it serves $SB/herdr/screen.ansi as it is for `--format ansi`, and without its
-# codes for any other read. $SB/herdr/coded.ansi, when present, is what the read
-# with codes sees instead: a key pressed after the plain read.
+# it serves $SB/herdr/screen.ansi for `--format ansi` with CR LF at the end of each
+# row, as the real one does, and without its codes and with LF for any other read.
+# $SB/herdr/coded.ansi, when present, is what the read with codes sees instead: a key
+# pressed after the plain read. With $SB/herdr/lf-only the coded rows end with LF, and
+# with $SB/herdr/open-end the last coded row has no line end.
 # shellcheck disable=SC2034  # MUX/PANE/MUX_SESSION are read by the sourced library
 
 . "$(dirname "$0")/lib.sh"
@@ -36,6 +38,12 @@ STUB
 #!/usr/bin/env bash
 H="$SB/herdr"
 plain() { LC_ALL=C sed 's/\x1b\[[0-?]*[@-~]//g' "$1"; }
+coded() {
+  if [ -f "$H/lf-only" ]; then cat "$1"
+  elif [ -f "$H/open-end" ]; then sed 's/$/\r/' "$1" | head -c -2
+  else sed 's/$/\r/' "$1"; fi > "$SB/last-coded"
+  cat "$SB/last-coded"
+}
 case "${1:-} ${2:-}" in
   "pane get")
       printf '{"result":{"pane":{"pane_id":"%s","agent_status":"idle","agent_session":{"value":"sess-a"},"scroll":{"offset_from_bottom":0}}}}\n' "$3" ;;
@@ -43,8 +51,8 @@ case "${1:-} ${2:-}" in
       printf '%s\n' "$*" >> "$SB/reads.log"
       case "$*" in
         *"--format ansi"*)
-            [ ! -f "$H/coded-fails" ] || { cat "$H/screen.ansi"; exit 1; }
-            if [ -f "$H/coded.ansi" ]; then cat "$H/coded.ansi"; else cat "$H/screen.ansi"; fi ;;
+            [ ! -f "$H/coded-fails" ] || { coded "$H/screen.ansi"; exit 1; }
+            if [ -f "$H/coded.ansi" ]; then coded "$H/coded.ansi"; else coded "$H/screen.ansi"; fi ;;
         *"--source recent-unwrapped"*)
             if [ -f "$H/plain.ansi" ]; then plain "$H/plain.ansi"
             elif [ ! -f "$H/recent-blank" ]; then plain "$H/screen.ansi"; fi ;;
@@ -247,6 +255,59 @@ setup; screen "❯ "; printf 'a row nobody knows\n' >> "$SB/herdr/screen.ansi"
 refuses "an unknown status row" text
 assert_eq "an unknown status row: no read with codes" "$(coded_reads)" 0
 sandbox_rm
+
+echo "== the row ends of the read with codes (I-1485) =="
+CR=$'\r'
+setup; screen "❯ ${E}[2m/compact${E}[0m"   # the CR stands after the closing code
+assert_eq "a faint /compact, rows that end with CR LF: the send lands" "$(send herdr mux_send_line /compact)" "0 "
+assert_eq "the fake herdr: each coded row ends with CR LF" \
+  "$(grep -c "$CR\$" "$SB/last-coded")" "$(grep -c '' "$SB/herdr/screen.ansi")"
+sandbox_rm
+refused "a typed /compact, rows that end with CR LF" "❯ /compact"
+setup; screen "❯ ${E}[2m/compact"; : > "$SB/herdr/open-end"
+assert_eq "the last coded row has no line end: the send lands" "$(send herdr mux_send_line /compact)" "0 "
+assert_not_contains "the fake herdr: it has none" "$(tail -n 1 "$SB/last-coded")" "$CR"
+sandbox_rm
+setup; screen "❯ ${E}[2m/compact"; : > "$SB/herdr/lf-only"
+assert_eq "coded rows that end with LF: the send lands" "$(send herdr mux_send_line /compact)" "0 "
+assert_eq "the fake herdr: no CR in them" "$(grep -c "$CR" "$SB/last-coded")" 0
+sandbox_rm
+# A CR that ends no row. In each of these the box of the plain read is a faint
+# suggestion's, so only the CR refuses. $1 = which, and it sets the screen up.
+stray() {
+  setup
+  case "$1" in
+    "a lone CR inside the box")   # the two reads show the same two rows
+      pane "❯ /run" "  the tests" > "$SB/herdr/plain.ansi"
+      screen "❯ ${E}[2m/run$CR  the tests" ;;
+    "CR CR LF inside the box") pane "❯ /compact" > "$SB/herdr/plain.ansi"; screen "❯ ${E}[2m/compact$CR" ;;
+    "a lone CR on the row under the box") pane "❯ /compact" > "$SB/herdr/plain.ansi"
+      screen "❯ ${E}[2m/compact"; sed -i "s/AUTO-HANDOFF/&$CR/" "$SB/herdr/screen.ansi" ;;
+    "CR CR LF at the end of the last row") pane "❯ /compact" > "$SB/herdr/plain.ansi"
+      screen "❯ ${E}[2m/compact"; sed -i "\$s/\$/$CR/" "$SB/herdr/screen.ansi" ;;
+    "a lone CR above the box") pane "❯ /compact" > "$SB/herdr/plain.ansi"
+      screen "❯ ${E}[2m/compact"; sed -i "1s/review/&$CR/" "$SB/herdr/screen.ansi" ;;
+  esac
+}
+STRAYS=("a lone CR inside the box" "CR CR LF inside the box" "a lone CR on the row under the box"
+        "CR CR LF at the end of the last row")
+for name in "${STRAYS[@]}"; do stray "$name"; refuses "$name" text; sandbox_rm; done
+stray "a lone CR above the box"
+assert_eq "a lone CR above the box changes nothing: the send lands" "$(send herdr mux_send_line /compact)" "0 "
+sandbox_rm
+# Mutants: without the line, and without the rule.
+mutant() { # $1 = sed patch of the sandbox's reader
+  sed -i "$1" "$BIN/limit-banner.py"
+  ! cmp -s "$SKILL_DIR/bin/limit-banner.py" "$BIN/limit-banner.py" || _fail "the patch did not apply: $1" ""
+}
+setup; screen "❯ ${E}[2m/compact"; mutant '/^        coded = coded.replace(/d'
+assert_eq "mutant, CR LF kept: the faint /compact refuses" "$(send herdr mux_send_line /compact)" "3 text"
+sandbox_rm
+for name in "${STRAYS[@]}"; do
+  stray "$name"; mutant 's/ or "\\r" in text\[first:\]:/:/'
+  assert_eq "mutant, no rule for a CR: $name is sent" "$(send herdr mux_send_line /compact)" "0 "
+  sandbox_rm
+done
 
 echo "== a suggestion over the list of running agents (I-1485) =="
 listed() { # $1 = the composer's row, $2 = how many agents, $3 = the seconds on their clocks
