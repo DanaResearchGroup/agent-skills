@@ -27,8 +27,9 @@
 #     --handoff <p>  absolute path of the handoff just written; recorded as the
 #                    per-session reload pointer .latest.<sid>. Always pass it:
 #                    without it --compact-only refuses unless .latest.<sid>
-#                    already names an existing file. The shared .latest is
-#                    never copied.
+#                    already names an existing file and no compaction has used
+#                    that pointer up. The shared .latest is never copied. A path
+#                    that is itself a symbolic link is refused.
 #     --cancel       remove a pending request for the current session (pairs with
 #                    --compact-only to cancel a compact-request)
 #     --reason <t>   label for the log line: "REQUEST raised (<t>)" in place of
@@ -59,7 +60,8 @@ _HERE="$(cd "$(dirname "$0")" && pwd)"
 # mux-lib gives mux_owner_file() for the reverse pane->owner lookup. Optional:
 # without it we fall back to the host agent's session-id environment.
 [ -f "$_HERE/mux-lib.sh" ] && . "$_HERE/mux-lib.sh"
-# request-lib gives pointer_handoff(), the one reader of a session's pointer.
+# request-lib gives pointer_handoff(), the one reader of a session's pointer, and
+# own_pointer_stands(), the one rule for when a compaction has used it up.
 # Without it --compact-only takes every pointer as none and asks for --handoff.
 # shellcheck source=/dev/null
 [ -f "$_HERE/request-lib.sh" ] && . "$_HERE/request-lib.sh"
@@ -73,8 +75,9 @@ usage(){ echo "usage: $(basename "$0") [sid] [--cancel] [--compact-only] [--hand
 # per-session reload pointer .latest.<sid>.
 # --handoff <path> names the handoff this session just wrote. ALWAYS pass it:
 # without it --compact-only refuses unless this session's own .latest.<sid>
-# already names an existing handoff. It never falls back to the shared,
-# machine-wide .latest, which names whichever session handed off last.
+# already names an existing handoff and no compaction has used that pointer up.
+# It never falls back to the shared, machine-wide .latest, which names whichever
+# session handed off last.
 CANCEL=0
 COMPACT_ONLY=0
 SID_ARG=""
@@ -210,6 +213,8 @@ if [ "$COMPACT_ONLY" = 1 ] && [ -n "$HANDOFF" ]; then
     /*) ;;
     *) echo "--handoff must be an absolute path: '$HANDOFF'" >&2; exit 2 ;;
   esac
+  # pointer_handoff takes no such path, so a pointer to it would count as none.
+  [ -L "$HANDOFF" ] && { echo "--handoff names a symbolic link, pass the path of the handoff file itself: '$HANDOFF'" >&2; exit 2; }
   [ -f "$HANDOFF" ] || { echo "--handoff names a missing file: '$HANDOFF'" >&2; exit 2; }
   mkdir -p "$AUTODEV_HOME/handoffs" 2>/dev/null
   ptmp="$per.tmp.$$"
@@ -221,8 +226,9 @@ elif [ "$COMPACT_ONLY" = 1 ]; then
   # The shared .latest names whichever seat handed off last. Copying it here
   # (the old fallback) once set a seat's pointer to another seat's handoff, and
   # the reload would have resumed the wrong mission. So without --handoff the
-  # marker is filed only when .latest.<sid> names a handoff by the rules of
-  # pointer_handoff (request-lib.sh), which the reload reads it by too. Anything
+  # marker is filed only when .latest.<sid> stands (own_pointer_stands in
+  # request-lib.sh): it names a handoff by the rules of pointer_handoff, which the
+  # reload reads it by too, and the last compaction has not used it up. Anything
   # else refuses, here, before the deferral, so no path files a marker the
   # reload cannot honour.
   #
@@ -232,9 +238,11 @@ elif [ "$COMPACT_ONLY" = 1 ]; then
   # a check would refuse every normal pointer. The proof of ownership is where
   # the pointer came from: .latest.<sid> is written only by an explicit
   # --handoff for that sid (above), never from the shared .latest.
-  if ! pointer_handoff "$per" >/dev/null 2>&1; then
+  if ! own_pointer_stands "$STATE" "$AUTODEV_HOME/handoffs" "$sid" 2>/dev/null; then
+    why=".latest.$sid does not name an existing handoff"
+    pointer_handoff "$per" >/dev/null 2>&1 && why="the last compaction used up .latest.$sid"
     log "COMPACT-REQUEST refused — no --handoff and no valid .latest.$sid"
-    echo "refusing --compact-only for $sid: no --handoff, and .latest.$sid does not name an existing handoff; pass --handoff <absolute path> of the handoff this session wrote (no marker filed)" >&2
+    echo "refusing --compact-only for $sid: no --handoff, and $why; pass --handoff <absolute path> of the handoff this session wrote (no marker filed)" >&2
     exit 2
   fi
 fi

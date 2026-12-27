@@ -123,23 +123,29 @@ remove_stale_request() { # same args as request_valid
 
 # Print the handoff that a session's own pointer file (handoffs/.latest.<sid>)
 # names; 1, printing nothing, when the pointer counts as none (I-1473): it is
-# missing or a link (which could lead to another session's pointer), it holds
-# more than one line, or its line is not the absolute path of an existing file.
+# missing or a link, symbolic or hard (which could be another session's pointer),
+# it holds more than one line, or its line is not the absolute path of an
+# existing file that is not itself a symbolic link. A link higher up in that path
+# is allowed.
 pointer_handoff() { # $1 = pointer file
-  local p
+  local p links
   [ -f "$1" ] && ! [ -L "$1" ] || return 1
+  # -c is the form of Linux, -f that of macOS; with neither, the count is unknown.
+  links=$(stat -c %h "$1" 2>/dev/null) || links=$(stat -f %l "$1" 2>/dev/null) || return 1
+  [ "$links" = 1 ] || return 1
   # The "." keeps the newlines at the end, which $( ) would drop uncounted.
   p=$(cat "$1" 2>/dev/null && printf .) || return 1
   p=${p%.}; p=${p%$'\n'}
   case "$p" in *$'\n'*) return 1 ;; /*) ;; *) return 1 ;; esac
-  [ -f "$p" ] || return 1
+  [ -f "$p" ] && ! [ -L "$p" ] || return 1
   printf '%s' "$p"
 }
 
 # 0 when a session's own pointer still stands: it names a handoff, and no
 # compaction completed after the pointer was written (one that did has used it
 # up). With no <sid>.compacted the session never compacted; a tie keeps the
-# pointer. The one freshness rule, for request_valid and for the watcher.
+# pointer. The one freshness rule, for request_valid, the watcher, the
+# SessionStart hook and request-handoff.sh.
 own_pointer_stands() { # $1 = state dir, $2 = handoffs dir, $3 = sid, [$4 = pointer file to judge]
   local ptr=${4:-$2/.latest.$3}
   pointer_handoff "$ptr" >/dev/null && ! [ "$1/$3.compacted" -nt "$ptr" ]
@@ -150,10 +156,14 @@ own_pointer_stands() { # $1 = state dir, $2 = handoffs dir, $3 = sid, [$4 = poin
 # removal. As in remove_stale_request: claim, judge the claimed file, put it back
 # when it is good, never over a newer one. A rename keeps the mtime, so the
 # claimed file is judged by the time it was written.
-# Returns 0 when no pointer that stands is left, 1 when one stands.
+# Only a regular file or a symbolic link is claimed: rm could not remove a folder
+# that was renamed away, and its claim would stay behind.
+# Returns 0 when no pointer that stands is left, 1 when one stands, 2 when
+# something that is neither a file nor a link lies there, which stays.
 drop_spent_pointer() { # $1 = state dir, $2 = handoffs dir, $3 = sid
   local per="$2/.latest.$3" claim="$2/.latest.$3.stale.$$"
   own_pointer_stands "$1" "$2" "$3" && return 1
+  [ -e "$per" ] && ! [ -f "$per" ] && ! [ -L "$per" ] && return 2
   if mv -f "$per" "$claim" 2>/dev/null; then
     own_pointer_stands "$1" "$2" "$3" "$claim" && mv -n "$claim" "$per" 2>/dev/null
     rm -f "$claim" 2>/dev/null   # spent, or good but a newer pointer is there

@@ -364,24 +364,26 @@ healthy is not.
 After a `/handoff` turn the watcher keeps `.latest.<sid>` when it names a file that exists and no
 compaction (`~/agents/state/<sid>.compacted`) is newer than it, also when the pointer is older than
 the `/handoff`: the session may have written its handoff just before. Any other pointer is dropped
-with one `WARN` line, and the reload says that there is no handoff. A `compact-request` is valid by
-the same rule (`own_pointer_stands` in `bin/request-lib.sh`): the age of the pointer counts, and an
-edit of an old handoff file does not make a spent request valid again. The watcher, the SessionStart
-hook, `request_valid` and `request-handoff.sh` all read the pointer through `pointer_handoff` in the
-same file: a link, more than one line, a path that is not absolute, or a missing file counts as no
-pointer. One limit: a regular own pointer, or a saved reload marker, that a watcher from before this
-rule filled with another session's path cannot be told from a good one, and the first compaction
-uses it up.
+with one `WARN` line (a folder in its place stays where it is), and the reload says that there is no
+handoff. A `compact-request` is valid by the same rule (`own_pointer_stands` in
+`bin/request-lib.sh`): the age of the pointer counts, and an edit of an old handoff file does not
+make a spent request valid again. The watcher, the SessionStart hook, `request_valid` and
+`request-handoff.sh` all read the pointer through `pointer_handoff` in the same file: a link
+(symbolic or hard), more than one line, a path that is not absolute or is itself a symbolic link, or
+a missing file counts as no pointer. One limit: a regular own pointer, or a saved reload marker,
+that a watcher from before this rule filled with another session's path cannot be told from a good
+one, and the first compaction uses it up. That holds for the watcher, for the SessionStart hook and
+for a filing without `--handoff`: none of them takes a pointer that is older than the last
+compaction.
 
 Just before a full cycle commits, the watcher looks once more for a valid `compact-request`. When
 the session has filed one meanwhile, the cycle goes on as compact-only and no second `/handoff` is
 sent, whatever started it.
 
 Always pass `--handoff`. Without it, `--compact-only` files a marker only when `.latest.<sid>`
-already names an existing handoff, so a re-run after an earlier `--handoff` still works. (After the
-next compaction the pointer is used up: a marker filed on it is removed as stale, with one log
-line.) Otherwise it **refuses**: exit 2, one stderr line telling you to pass
-`--handoff <absolute path>`, and no marker, on the mid-cycle path too. It **never copies** the
+already names an existing handoff and no compaction has used that pointer up, so a re-run after an
+earlier `--handoff` still works. Otherwise it **refuses**: exit 2, one stderr line telling you to
+pass `--handoff <absolute path>`, and no marker, on the mid-cycle path too. It **never copies** the
 shared `.latest`: that file names whichever session handed off last, and copying it once
 pointed a seat at another seat's handoff. The pointed-to file's name need not hold the sid (handoff
 files are named `<YYYY.MM.DD HH.MM.SS> handoff-<topic>.md`); `.latest.<sid>` is written only by an
