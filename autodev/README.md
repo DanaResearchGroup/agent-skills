@@ -271,7 +271,8 @@ withheld record shows its counts only.
 
 - `threshold-lib.sh`: the handoff line for the watcher, the sweep and the Stop hook —
   `AUTODEV_PCT_LINE=35`, and `AUTODEV_PERSONA_TOKENS=200000` for a Persona seat (working folder
-  under `~/Persona/<name>/`; `compact_at_tokens` in its `PI/model.toml` overrides).
+  under `~/Persona/<name>/`, or the session id in `~/agents/lane/registry/persona.<name>.json`;
+  `compact_at_tokens` in its `PI/model.toml` overrides).
 - `auto-handoff-watch.sh`: `COOLDOWN=900`, `WAIT_IDLE=420`, `WAIT_COMPACT=900` (a legacy cycle
   lock goes stale at their sum, 1320 s), `SETTLE`, `COMPACT_IDLE_WAIT=60` (idle wait before
   `/compact`), `COMPACT_POLL=0.2` (compaction stamp poll).

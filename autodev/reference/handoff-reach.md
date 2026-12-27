@@ -84,16 +84,16 @@ The implementation follows this order:
    turn ends with no question after the notice, the next Stop repeats it once;
    after a question, or after the repeat, Stops are silent. The user sees at
    most the question, never the step 5 prose. A Persona seat (working folder
-   under `~/Persona/<name>/`, the test `threshold-lib.sh` uses for the 200k
-   line) is the exception. It runs unattended, and an open menu is the cover
-   that parks it and holds its lane messages. Its notice says not to call
-   `AskUserQuestion` and to end its turn. Its Stop is never blocked: the Stop
+   under `~/Persona/<name>/`, or the session that the lane registry names, the
+   test `threshold-lib.sh` uses for the 200k line) is the exception. It runs
+   unattended, and an open menu is the cover that parks it and holds its lane
+   messages. Its notice says not to call `AskUserQuestion` and to end its turn. Its Stop is never blocked: the Stop
    claims the notice silently and launches the watcher, and step 7's alert
    reaches a person if the pane stays unreachable, for every reason in the
    flag (covered screen, ownership, missing or detached pane, unproved
-   presence). The sweep judges a Persona seat from `<sid>.workdir` alone, so
-   the gate writes the hook's cwd there when the file is missing. Each time
-   the gate spares a Persona seat the menu it touches `<sid>.spared`, the
+   presence). The sweep judges a Persona seat from `<sid>.workdir` and
+   the registry, so the gate writes the hook's cwd there when the file is
+   missing. Each time the gate spares a Persona seat the menu it touches `<sid>.spared`, the
    proof step 7 needs that the seat was alive while its flag stood. The flag is not compared with the request's mtime: it is
    written once per episode, so it usually predates the request. For an
    ownership, no-pane or pane-gone refusal, a successful herdr reachability
