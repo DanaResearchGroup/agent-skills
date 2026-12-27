@@ -836,8 +836,9 @@ _mux_refuse_if_awaiting(){
 # keystroke the composer at the live bottom of the pane must be the harness's
 # empty composer (limit-banner.py --composer-clear), and it must read the same
 # twice, MUX_QUIET_S apart, on every pane (focused or not, herdr or tmux): a
-# change between the reads is a key the person just pressed. Text in the
-# composer, a placeholder the detector does not know, a screen it cannot read,
+# change between the reads is a key the person just pressed. Before a send of
+# text, a composer that holds only Claude Code's faint suggested prompt counts as
+# empty (I-1494, _mux_suggestion_region). Text in the composer, a placeholder the detector does not know, a screen it cannot read,
 # and a scrolled pane (unless MUX_SCROLLED_OK lets an unfocused one through,
 # I-1023 below) all refuse with reason composer-busy. Callers defer that
 # like a dialog and retry on their next tick; a send deferred that way for
@@ -1152,14 +1153,29 @@ _mux_view_held(){ # $1 = the view both reads agreed on
   return 1
 }
 
-# One read of the composer: 0 when it is empty (or holds exactly $1), with the
+# Print the composer region of the plain read $1 when the composer in it holds
+# nothing but Claude Code's faint suggested prompt; else non-zero (I-1494). Plain
+# text cannot tell a suggestion from a draft, so the pane is read once more, from
+# the same source, with its codes; limit-banner.py's only_suggestion judges the
+# pair. No bash variable can hold a NUL, so the NUL between the two is certain.
+_mux_suggestion_region(){ # $1 = the plain read, $2 = its MUX_SCREEN_SOURCE
+  local coded lines=(--lines 200)
+  [ "$MUX" = herdr ] && [ "$(_mux_harness)" = claude ] || return 1
+  [ "$2" = visible ] && lines=()
+  coded=$("$MUX_HERDR" pane read "$PANE" --source "$2" "${lines[@]}" --format ansi 2>/dev/null) || return 1
+  printf '%s\n\0%s\n' "$1" "$coded" |
+    python3 "$MUX_BANNER_PY" --composer-clear --suggestion --region --harness claude --exact-spaces 2>/dev/null
+}
+
+# One read of the composer: 0 when it is empty (or holds exactly $1; or, with
+# "suggestion" as $2, holds only a faint suggested prompt), with the
 # composer region left in MUX_COMPOSER_REGION and the view in MUX_COMPOSER_VIEW;
 # MUX_COMPOSER_WHY says why not. On a `text` refusal MUX_COMPOSER_CLASS holds
 # limit-banner.py's "class=<kind> len=<n>": what it read as text, for the log,
 # never the text itself (I-1046), and MUX_COMPOSER_SAW the same in words, for
 # a person reading the log or a notice. Both empty after any other outcome.
-_mux_composer_read(){ # [$1 = expected text]
-  local screen out line exact=()
+_mux_composer_read(){ # [$1 = expected text], [$2 = suggestion]
+  local screen source out line exact=()
   local re='^composer-clear: refused (class=[a-z-]+ len=[0-9]+)(: ([a-z0-9 ,:;()-]+))?$'
   # herdr's read carries no row padding: a space past the one after ❯ was typed.
   [ "$MUX" = herdr ] && exact=(--exact-spaces)
@@ -1167,6 +1183,7 @@ _mux_composer_read(){ # [$1 = expected text]
   MUX_COMPOSER_CLASS="" MUX_COMPOSER_SAW=""
   MUX_COMPOSER_WHY=unreadable
   mux_read_screen 200 screen || return 1
+  source=$MUX_SCREEN_SOURCE
   [ -n "$(printf '%s' "$screen" | tr -d '[:space:]')" ] || return 1
   MUX_COMPOSER_WHY=scrolled
   _mux_composer_view || return 1
@@ -1186,17 +1203,25 @@ _mux_composer_read(){ # [$1 = expected text]
     MUX_COMPOSER_CLASS=${BASH_REMATCH[1]} MUX_COMPOSER_SAW=${BASH_REMATCH[3]}
     break
   done <<< "$out"
+  if [ "${2:-}" = suggestion ] && [[ $MUX_COMPOSER_CLASS == "class=box-text "* ]] &&
+     out=$(_mux_suggestion_region "$screen" "$source"); then
+    MUX_COMPOSER_REGION=$out
+    MUX_COMPOSER_CLASS="" MUX_COMPOSER_SAW="" MUX_COMPOSER_WHY=""
+    return 0
+  fi
   return 1
 }
 
 # The whole composer guard. Run last, just before the keystroke: two reads with
 # the quiet wait between, and the dialog/ownership guard again after the wait,
 # since what it proved before the wait is stale by then. A composer-busy
-# refusal counts toward the long-wait notice; $1 names the send for it.
-_mux_refuse_composer_busy(){ # $1 = what is sent, [$2 = our staged text, expected in the composer]
+# refusal counts toward the long-wait notice; $1 names the send for it. Only a
+# send of text passes "suggestion": a key such as Enter or Tab may accept the
+# suggested prompt, so before a bare key it still refuses (I-1494).
+_mux_refuse_composer_busy(){ # $1 = what is sent, [$2 = our staged text, expected in the composer], [$3 = suggestion]
   local first first_view
   MUX_COMPOSER_WAIT=""
-  if _mux_composer_read "${2:-}"; then
+  if _mux_composer_read "${2:-}" "${3:-}"; then
     first=$MUX_COMPOSER_REGION
     first_view=$MUX_COMPOSER_VIEW
     MUX_COMPOSER_WAIT=$MUX_QUIET_S
@@ -1207,7 +1232,7 @@ _mux_refuse_composer_busy(){ # $1 = what is sent, [$2 = our staged text, expecte
     # while its turn runs; that Enter was a key in the wait.
     if mux_working; then
       MUX_COMPOSER_WHY=turn-started
-    elif _mux_composer_read "${2:-}"; then
+    elif _mux_composer_read "${2:-}" "${3:-}"; then
       [ "$MUX_COMPOSER_REGION" = "$first" ] && [ "$MUX_COMPOSER_VIEW" = "$first_view" ] &&
         _mux_view_held "$first_view" && return 0
       MUX_COMPOSER_WHY=changed
@@ -1529,7 +1554,7 @@ mux_send_line(){ # $1 = text
   MUX_STAGED_PANE=""
   _mux_refuse_staged_attempt && { _mux_refused_reset; return "$MUX_REFUSED"; }
   _mux_refuse_if_awaiting || { _mux_refused_reset; return "$MUX_REFUSED"; }
-  _mux_refuse_composer_busy "$1" || { _mux_refused_reset; return "$MUX_REFUSED"; }
+  _mux_refuse_composer_busy "$1" "" suggestion || { _mux_refused_reset; return "$MUX_REFUSED"; }
   _mux_refuse_past_deadline || return "$MUX_REFUSED"
   case "$MUX" in
     tmux)  MUX_LINE_STAGED=1
@@ -1554,7 +1579,7 @@ mux_stage_text(){ # $1 = text
   MUX_STAGED_PANE=""
   _mux_refuse_staged_attempt && { _mux_refused_reset; return "$MUX_REFUSED"; }
   _mux_refuse_if_awaiting || { _mux_refused_reset; return "$MUX_REFUSED"; }
-  _mux_refuse_composer_busy "$1" || { _mux_refused_reset; return "$MUX_REFUSED"; }
+  _mux_refuse_composer_busy "$1" "" suggestion || { _mux_refused_reset; return "$MUX_REFUSED"; }
   case "$MUX" in
     tmux)  tmux send-keys -t "$PANE" -l "$1" || return 1 ;;
     herdr) "$MUX_HERDR" pane send-text "$PANE" "$1" >/dev/null 2>&1 || return 1 ;;

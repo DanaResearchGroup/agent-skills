@@ -71,6 +71,17 @@ Other modes:
                      <words>": the kind of row read as text, its length, and
                      the same in words (CLASS_WORDS), never the text (I-1046).
                      The send guard logs it.
+                     --suggestion (Claude Code only) reads two screens from
+                     stdin, the plain read, a NUL, then the same pane read with
+                     its codes, and also takes a composer that holds nothing but
+                     the harness's faint suggested prompt (only_suggestion,
+                     I-1494). Only the send guard asks for it, before it types
+                     text. The other users of --composer-clear
+                     (mux_presence_flag_recheck, the sweep's
+                     _limit_wait_screen_check_locked, and composer_clear in
+                     session-resume-watch.sh) stay on plain text, where a
+                     suggestion refuses: they only keep a flag, or a pane's line
+                     on needs-owner.list, longer.
   --describe         print "key=<Escape|Ctrl-C> screen=<one line>": what the
                      bottom of the screen shows and the key that would clear it
   --evidence         after the one line above, a second line for the log-only
@@ -816,6 +827,24 @@ def squeeze(text):
     return re.sub(r"\s+", "", text)
 
 
+def claude_region(lines, heads, segs, idx, box):
+    """The rows of Claude's composer region that two reads compare (composer() says
+    which and why). `box` is composer_box's, and under_refusal let the rows under it
+    pass, so one of them is known."""
+    low = box[1] + 1
+    region = segs[idx[box[0]]:idx[box[1]] + 1]
+    parts = [(low + k, part) for k, part in
+             first_parts(lines[low:], heads[low:], len(lines[box[1]]))]
+    known = [k for k in range(low, len(lines)) if claude_status_row(lines[k])]
+    last = max([k for k, _ in parts] + known)
+    for i in range(idx[box[1]] + 1, idx[last] + 1):
+        if not segs[i].strip() or claude_status_row(segs[i]):
+            region.append(segs[i])
+        else:
+            region += [part for k, part in parts if idx[k] == i]
+    return region
+
+
 def composer(lines, heads, harness, expect, segs, idx, exact):
     """(region, None): the rows of the composer region when the composer is empty (or
     holds exactly `expect`). Else (None, (class, length)), naming what was read
@@ -852,17 +881,7 @@ def composer(lines, heads, harness, expect, segs, idx, exact):
             r = box_space_draft(segs[idx[box[0]] + 1:idx[box[1]]], expect, exact)
             if r is not None:
                 return None, ("box-space", len(r))
-            region = segs[idx[box[0]]:idx[box[1]] + 1]
-            parts = [(low + k, part) for k, part in
-                     first_parts(lines[low:], heads[low:], len(lines[box[1]]))]
-            known = [k for k in range(low, len(lines)) if claude_status_row(lines[k])]
-            last = max([k for k, _ in parts] + known)
-            for i in range(idx[box[1]] + 1, idx[last] + 1):
-                if not segs[i].strip() or claude_status_row(segs[i]):
-                    region.append(segs[i])
-                else:
-                    region += [part for k, part in parts if idx[k] == i]
-            return region, None
+            return claude_region(lines, heads, segs, idx, box), None
         if harness == "claude":
             return None, ("no-box", 0)
     found = codex_composer(lines)
@@ -889,6 +908,111 @@ def composer(lines, heads, harness, expect, segs, idx, exact):
     if exact and expect is None and body == "" and not re.fullmatch(r" *› ?", raw[0]):
         return None, ("box-space", len(raw[0]))
     return segs[idx[found[0]]:], None
+
+
+# The codes of a read with `--format ansi`: SGR (its parameters captured), then,
+# all unknown here, OSC, any other CSI, and an escape sign alone.
+CODE = re.compile(r"\x1b(?:\[([0-9;:]*)m|\][^\x07\x1b\n]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|)")
+# The SGR parameters that leave the attribute faint as it is. 38, 48 and 58 are
+# here with ":" only: with ";" they take the parameters after them (sgr_faint).
+SGR_OTHER = re.compile(
+    r"[13-9]|21|2[3-57-9]|[34][0-79]|5[359]|(?:9|10)[0-7]|4:[0-5]"
+    r"|[345]8:(?:5:\d+|2:(?:\d*:)?\d+:\d+:\d+)")
+
+
+def sgr_faint(params, faint):
+    """The attribute faint after one SGR code, or None for a code not known here.
+    Only 2 sets it; 0 (or no number) and 22 end it. The numbers of a colour are
+    no attributes: the 2 in "38;5;2" and in "38;2;8;8;8" is not faint."""
+    todo = params.split(";")
+    while todo:
+        p = todo.pop(0)
+        if p in ("38", "48", "58"):
+            size = {"5": 1, "2": 3}.get(todo.pop(0) if todo else "")
+            if size is None or len(todo) < size or not all(map(str.isdigit, todo[:size])):
+                return None
+            del todo[:size]
+        elif p in ("", "0", "22"):
+            faint = False
+        elif p == "2":
+            faint = True
+        elif not SGR_OTHER.fullmatch(p):
+            return None
+    return faint
+
+
+def read_codes(coded):
+    """(text without its codes, whether each character is faint, the indexes in
+    the text where a code stands that is not known here). Each row starts not
+    faint: whether a row takes over the attribute of the row above is not known,
+    so a row must carry its own code."""
+    text, faint, unknown = [], [], []
+    now, at = False, 0
+    for m in list(CODE.finditer(coded)) + [None]:
+        for c in coded[at:m.start() if m else len(coded)]:
+            now = now and c != "\n"
+            text.append(c)
+            faint.append(now)
+        if m:
+            at = m.end()
+            after = None if m[1] is None else sgr_faint(m[1], now)
+            if after is None:
+                unknown.append(len(text))
+            else:
+                now = after
+    return "".join(text), faint, unknown
+
+
+def segment_starts(text):
+    """The index in `text` of each raw segment that raw_rows gives for it."""
+    starts, at = [], 0
+    for line in text.splitlines(keepends=True):
+        inside = at
+        for piece, _ in segments(line):
+            starts.append(inside)
+            inside += len(piece)
+        at += len(line)
+    return starts
+
+
+def only_suggestion(plain, coded):
+    """Whether Claude's composer holds nothing but a suggested prompt: every
+    character after the prompt glyph and its one separator is faint, blanks too
+    (I-1494). `plain` is the read already judged box-text, `coded` the same pane
+    read with its codes just after it. Any doubt is a no: no box in either, a box
+    that is not the same (a key came between the two), a code not known here in it
+    or after it (a cursor move there can draw into the box), a blank row or an odd
+    space. herdr trims the padding of a plain row, so a row of `coded` may have
+    more blanks at its end; they must be faint too.
+
+    Limits. A suggestion on two rows whose second row carries no code of its own
+    refuses (read_codes). A caller that names no session (MUX_SESSION empty, as in
+    pm-nudge-sweep.sh) has no known harness, so the guard never asks here and a
+    suggestion refuses. A key pressed after the guard's last read is not seen, as
+    before."""
+    text, faint, unknown = read_codes(coded)
+    boxes = []
+    for screen in (plain, text):
+        lines, heads, segs, idx = raw_rows(screen)
+        box = composer_box(lines, heads, MAX_UNDER)
+        if box is None:
+            return False
+        upper, lower = idx[box[0]], idx[box[1]]
+        boxes.append(segs[upper:lower + 1])
+    seen, shown = boxes
+    if len(seen) != len(shown) or not all(s in (c, c.rstrip(" ")) for s, c in zip(seen, shown)):
+        return False
+    inside = shown[1:-1]
+    prompt = PROMPT_SEP.sub(r"\1 ", inside[0], count=1)
+    if not prompt.startswith("❯ ") or len(prompt) < 3 or box_space_draft(inside, "", False) is not None:
+        return False
+    starts = segment_starts(text)
+    # From the start of the raw row that holds the upper rule: what stands before
+    # a glued rule on that row can still act in the box.
+    first = text.rfind("\n", 0, starts[upper]) + 1
+    if any(i >= first for i in unknown):
+        return False
+    return all(faint[i] or text[i] == "\n" for i in range(starts[upper + 1] + 2, starts[lower]))
 
 
 def live_banner(lines, heads, extra=()):
@@ -1014,11 +1138,14 @@ def main(argv=None):
     ap.add_argument("--expect")
     ap.add_argument("--region", action="store_true")
     ap.add_argument("--exact-spaces", action="store_true")
+    ap.add_argument("--suggestion", action="store_true")
     ap.add_argument("--describe", action="store_true")
     ap.add_argument("--evidence", action="store_true")
     a = ap.parse_args(argv)
     now = a.now if a.now is not None else time.time()
     text = sys.stdin.read()
+    if a.suggestion:
+        text, _, coded = text.partition("\0")
     lines, heads, segs, idx = raw_rows(text)
 
     if a.describe:
@@ -1026,6 +1153,9 @@ def main(argv=None):
         return 0
     if a.composer_clear:
         region, why = composer(lines, heads, a.harness, a.expect, segs, idx, a.exact_spaces)
+        if (a.suggestion and a.harness == "claude" and a.expect is None
+                and region is None and why[0] == "box-text" and only_suggestion(text, coded)):
+            region = claude_region(lines, heads, segs, idx, composer_box(lines, heads, MAX_UNDER))
         if region is None:
             print("composer-clear: refused class=%s len=%d: %s"
                   % (why + (CLASS_WORDS[why[0]] % why[1],)), file=sys.stderr)

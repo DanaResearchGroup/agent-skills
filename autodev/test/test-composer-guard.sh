@@ -1982,7 +1982,7 @@ v6 's/| \[↑↓\] \\d+ more")/")/' status-row "$RL" "$PR" "$RL" "$SL" "$MR" "$S
 # The unknown rows, and so the clock, in the compared region.
 region_of() { seat "$PR" 2 "$1" | python3 "$BIN/limit-banner.py" --composer-clear --region --exact-spaces; }
 cp "$SKILL_DIR/bin/limit-banner.py" "$BIN/limit-banner.py"
-sed -i -e 's/^            last = max(.*/            last = len(lines) - 1/' \
+sed -i -e 's/^    last = max(.*/    last = len(lines) - 1/' \
        -e 's/region += \[part for .*/region.append(segs[i])/' "$BIN/limit-banner.py"
 assert_contains "V7: the region with the unknown rows holds the clock" "$(region_of 6)" "6s · ↓ 7.5k tokens"
 assert_contains "V7: and another one at the second read" "$(region_of 36)" "36s · ↓ 37.5k tokens"
