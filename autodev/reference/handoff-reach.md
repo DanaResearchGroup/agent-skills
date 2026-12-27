@@ -62,7 +62,9 @@ The implementation follows this order:
    each block is recorded in `<sid>.stop-block`, and the next Stop takes the
    record away. When that Stop has `stop_hook_active: true`, our own block
    continued the turn, so it is silent, starts the watchers and logs one
-   `STOP silent` line. This holds for the step 6 notice too.
+   `STOP silent` line. This holds for the step 6 notice too. A block whose
+   record cannot be written is given all the same, with one `WARN` line: its
+   receipt would keep it from coming again.
 
 6. The PreToolUse handoff gate (`cc-handoff-gate.sh`) stands down while
    `<sid>.unreachable` exists for a herdr binding, as it does with no pane: a

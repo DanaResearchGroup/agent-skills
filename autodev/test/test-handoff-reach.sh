@@ -445,8 +445,16 @@ printf '%s\n' "$(( $(date +%s) - 901 ))" > "$STATE/$SID.fallback-cooldown"
 assert_eq 'an active Stop that another hook led to can be blocked' "$(block "$(stop true)")" block
 sandbox_rm
 
+# A block that cannot be put on record is given all the same: its receipt is written,
+# so it would never come again.
 setup; panes; mkdir "$STATE/$SID.stop-block"
-assert_eq 'a block that cannot be put on record is not given' "$(stop 2>&1)" ''
+assert_contains 'no record possible: the handoff block is printed' "$(why "$(stop 2>&1)")" 'Run /handoff'
+assert_eq 'and one log line says so' "$(log_text | grep -c 'WARN cannot write .*stop-block')" 1
+sandbox_rm
+setup; busy; mkdir "$STATE/$SID.stop-block"
+handoff_pointer "$SID"; touch "$STATE/$SID.compact-request"
+assert_contains 'no record possible: the once-per-request block is printed' "$(why "$(stop 2>&1)")" 'type /compact'
+assert_eq 'and its receipt keeps the next Stop silent' "$(stop true 2>&1)" ''
 sandbox_rm
 
 setup; panes

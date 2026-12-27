@@ -171,13 +171,14 @@ own_block="$STATE/$sid.stop-block"
 own_chain=0
 [ -f "$own_block" ] && [ "$(printf '%s' "$input" | jq -r '.stop_hook_active == true' 2>/dev/null)" = true ] && own_chain=1
 rm -f "$own_block" 2>/dev/null
-# Print a block, but only one that is on record: without the record the next Stop
-# could block again.
+# Put the block on record and print it. It is printed without a record too: its
+# receipt is written by now, so the instruction would never come again, and a second
+# block in a row is the smaller harm.
 emit_block(){ # $1 = the block's JSON
   if [ -d "$own_block" ] ||
      ! { printf '%s\n' "$(date +%s)" > "$own_block.tmp.$$" && mv -f "$own_block.tmp.$$" "$own_block"; } 2>/dev/null; then
     rm -f "$own_block.tmp.$$" 2>/dev/null
-    return 1
+    fallback_log "WARN cannot write $own_block — this block is given with no record, so the next Stop can block again"
   fi
   printf '%s\n' "$1"
 }
