@@ -1228,9 +1228,11 @@ else
   # its handoff just before. Any other goes, and the reload says that there is no
   # handoff. No other file is looked at: the shared .latest names whichever
   # session handed off last (I-1473).
-  if drop_spent_pointer "$STATE" "$AUTODEV_HOME/handoffs" "$sid"; then
-    log "WARN no handoff of its own: .latest.$sid is missing, names no handoff, or is older than the last compaction — dropped"
-  fi
+  drop_spent_pointer "$STATE" "$AUTODEV_HOME/handoffs" "$sid"
+  case $? in
+    0) log "WARN no handoff of its own: .latest.$sid is missing, names no handoff, or is older than the last compaction — dropped" ;;
+    2) log "WARN no handoff of its own: .latest.$sid is not a plain file — left where it is" ;;
+  esac
 fi
 
 # The handoff is done (or was written by the session): from here until /compact

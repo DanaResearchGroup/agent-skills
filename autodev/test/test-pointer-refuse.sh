@@ -7,9 +7,10 @@
 # resumed the wrong mission.
 #
 # Contract pinned here: without --handoff, --compact-only files a marker only
-# when this seat's own .latest.<sid> already names an existing regular file. It
-# never copies the shared .latest. Otherwise it refuses — non-zero, one stderr
-# line naming the fix, no marker — on the mid-cycle path too.
+# when this seat's own .latest.<sid> already names an existing regular file, and no
+# compaction has used that pointer up. It never copies the shared .latest.
+# Otherwise it refuses — non-zero, one stderr line naming the fix, no marker — on
+# the mid-cycle path too.
 
 . "$(dirname "$0")/lib.sh"
 
@@ -133,6 +134,65 @@ assert_no_file "--handoff, mid-cycle: no marker" "$REQ"
 assert_eq "--handoff, mid-cycle: pointer recorded" "$(cat "$PER")" "$OURS"
 sandbox_rm
 
+echo "== --handoff names a link: refused, and the pointer stays as it was =="
+setup
+pointer "$OURS"
+before=$(pointer_state)
+for target in "$FOREIGN" "$H/no-such-handoff.md"; do
+  ln -sfn "$target" "$H/linked.md"
+  run_rh --handoff "$H/linked.md"
+  assert_eq "--handoff <link to ${target##*/}>: exits 2" "$rc" 2
+  assert_eq "--handoff <link to ${target##*/}>: its own message" "$err" \
+    "--handoff names a symbolic link, pass the path of the handoff file itself: '$H/linked.md'"
+  assert_no_file "--handoff <link to ${target##*/}>: no compact-request filed" "$REQ"
+  assert_eq "--handoff <link to ${target##*/}>: pointer unchanged" "$(pointer_state)" "$before"
+done
+ln -s "$H" "$SB/linked-folder"
+run_rh --handoff "$SB/linked-folder/${OURS##*/}"
+assert_eq "--handoff below a linked folder: exits 0" "$rc" 0
+assert_eq "--handoff below a linked folder: pointer recorded" "$(cat "$PER")" "$SB/linked-folder/${OURS##*/}"
+sandbox_rm
+
+echo "== no --handoff, and the last compaction used the pointer up =="
+# pointer() dates the pointer 2026-01-03.
+compacted_on() { date -d "$1" +%s > "$STATE/$SID.compacted"; touch -d "$1" "$STATE/$SID.compacted"; }
+used_up_refused() { # $1 = label
+  assert_refused "$1"
+  assert_eq "$1: exits 2, as with no pointer" "$rc" 2
+  assert_contains "$1: says that the compaction used it up" "$err" "the last compaction used up .latest.$SID"
+  assert_eq "$1: pointer unchanged" "$(pointer_state)" "$before"
+  assert_contains "$1: logged" "$(cat "$AUTODEV_HOME/logs/auto-handoff.log" 2>/dev/null)" \
+    "COMPACT-REQUEST refused — no --handoff and no valid .latest.$SID"
+}
+setup
+pointer "$OURS"; compacted_on '2026-01-03 00:00:01'
+before=$(pointer_state)
+run_rh
+used_up_refused "used-up pointer"
+hold_cycle_lock "$SID"
+run_rh
+release_cycle_lock
+used_up_refused "used-up pointer, mid-cycle"
+run_rh --handoff "$OURS"
+assert_eq "used-up pointer, then --handoff: exits 0" "$rc" 0
+assert_file "used-up pointer, then --handoff: compact-request filed" "$REQ"
+sandbox_rm
+for when in '2026-01-03 00:00:00' '2026-01-02 00:00:00'; do
+  setup
+  pointer "$OURS"; compacted_on "$when"
+  run_rh
+  assert_eq "pointer of 2026-01-03, compaction at $when: exits 0" "$rc" 0
+  assert_file "pointer of 2026-01-03, compaction at $when: compact-request filed" "$REQ"
+  sandbox_rm
+done
+setup
+pointer "$H/2026.01.04 00.00.00 handoff-deleted.md"; compacted_on '2026-01-03 00:00:01'
+run_rh
+assert_refused "pointer to a missing file, after a compaction"
+assert_contains "pointer to a missing file, after a compaction: the missing file is the reason" \
+  "$err" "does not name an existing handoff"
+sandbox_rm
+
 echo "== --cancel needs no pointer =="
 setup
 : > "$REQ"
@@ -187,6 +247,20 @@ ln -s "$H/.latest" "$PER"
 run_rh
 assert_refused ".latest.<sid> is a symlink to the shared .latest"
 assert_eq ".latest.<sid> symlink: the shared .latest is untouched" "$(cat "$H/.latest")" "$FOREIGN"
+sandbox_rm
+
+# A hard link to the shared .latest is a plain file by every look but the count of
+# its links. A handoff path that is itself a link says nothing about whose it is.
+setup
+ln "$H/.latest" "$PER"
+run_rh
+assert_refused ".latest.<sid> is a hard link to the shared .latest"
+sandbox_rm
+setup
+ln -s "$FOREIGN" "$H/linked.md"
+pointer "$H/linked.md"
+run_rh
+assert_refused "pointer names a symlink to a file"
 sandbox_rm
 
 # 4. A path that starts with an unexpanded ~ (resolvable if a reader expanded it).
