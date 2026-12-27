@@ -1,18 +1,12 @@
 #!/usr/bin/env bash
-# alert-lib.sh — the covered-pane Slack line, shared by auto-handoff-sweep.sh
-# (its stuck-seat alert) and cc-handoff-gate.sh (the bound on a request held
-# under a covered screen). Both send the SAME line and record it in the same
-# <sid>.covered-alert, keyed by the episode (<sid>.covered's <since>), so one
-# episode gets one Slack line whichever of them sends first.
+# alert-lib.sh — the covered-pane Slack line of auto-handoff-sweep.sh (its
+# stuck-seat alert), and the label, host name and Slack send that its other
+# notices use too. One line per episode (<sid>.covered's <since>), recorded in
+# <sid>.covered-alert. The handoff gate sends nothing (I-1485).
 #
 # <sid>.covered-alert: "episode=<since>", "slack=<state>", "lane=<state>", one
 # per line; a state is "sent <epoch>[ <id>]", "unposted <epoch> no-channel" or
 # "failed <epoch> <why>" (retried).
-#
-# The gate also releases a request whose sends were refused (I-1485). It sends one
-# Slack line and one lane line, recorded in <sid>.compact-wait-alert under the
-# request's mtime: the record of the sweep's alarm for a request pending 30 min,
-# which so does not tell of the same request again and retries a failed send.
 #
 # Callers set STATE and AUTODEV_HOME, and $now (epoch) for the line's minutes;
 # alert_seat_label needs mux_init, and alert_covered_text autodev_ctx_over
@@ -24,22 +18,21 @@ alert_log(){
   printf '%s [%s] %s\n' "$(date +'%Y.%m.%d %H.%M.%S')" "$1" "$2" >> "$AUTODEV_HOME/logs/auto-handoff.log"
 }
 
-# alert_record_read <sid> [<kind>]: sets al_episode, al_slack, al_lane from
-# <sid>.<kind>-alert (kind: covered, the default, or compact-wait).
+# alert_record_read <sid>: sets al_episode, al_slack, al_lane from <sid>.covered-alert.
 alert_record_read(){
-  local key val rec="$STATE/$1.${2:-covered}-alert"
+  local key val
   al_episode=""; al_slack=""; al_lane=""
-  [ -f "$rec" ] || return 0
+  [ -f "$STATE/$1.covered-alert" ] || return 0
   while IFS='=' read -r key val; do
     case "$key" in
       episode) al_episode=$val ;;
       slack) al_slack=$val ;;
       lane) al_lane=$val ;;
     esac
-  done < "$rec"
+  done < "$STATE/$1.covered-alert"
 }
-alert_record_write(){ # $1 sid, [$2 kind]; writes al_episode, al_slack, al_lane
-  local rec="$STATE/$1.${2:-covered}-alert" tmp="$STATE/$1.${2:-covered}-alert.tmp.$$"
+alert_record_write(){ # $1 sid; writes al_episode, al_slack, al_lane
+  local rec="$STATE/$1.covered-alert" tmp="$STATE/$1.covered-alert.tmp.$$"
   { printf 'episode=%s\nslack=%s\nlane=%s\n' "$al_episode" "$al_slack" "$al_lane" > "$tmp" &&
     mv -f "$tmp" "$rec"; } 2>/dev/null && return 0
   rm -f "$tmp" 2>/dev/null
@@ -138,53 +131,12 @@ alert_covered_text(){
   esac
 }
 
-# alert_refused_text <sid> <minutes> <what>: sets alert_text, the line for a request
-# the gate released after refused sends. <what> is a "class=<word> len=<n>", never a
-# text of the screen. Needs mux_init.
-# shellcheck disable=SC2034,SC2154  # sets alert_text for the caller; ctx_* come from autodev_ctx_over
-alert_refused_text(){
-  local ctxtxt=""
-  command -v autodev_ctx_over >/dev/null 2>&1 && { autodev_ctx_over "$STATE" "$1" gt; ctxtxt=" (context ${ctx_pct:-?}%)"; }
-  alert_text="seat $(alert_seat_label "$1") has a handoff request pending$ctxtxt, and each send to its pane was refused for $2 min (last refusal: $3). Its tools pass again and the watcher goes on trying; if no compaction comes, type /compact in that pane."
-}
-
-# alert_send_lane <text> <message id>: one session-lane line to the Method
-# Persona; sets alert_out. QUEUED (75) is success.
-ALERT_LANE_TO=${AUTODEV_ALERT_LANE_TO:-persona:method}
-alert_send_lane(){
-  local cmd=${AUTODEV_LANE_CMD:-} rc
-  if [ -z "$cmd" ]; then
-    cmd=$(command -v session-send 2>/dev/null) || cmd="$HOME/.local/bin/session-send"
-  fi
-  local -a runner=(); command -v timeout >/dev/null 2>&1 && runner=(timeout "${AUTODEV_ALERT_TIMEOUT:-30}")
-  alert_out=$("${runner[@]}" "$cmd" --to "$ALERT_LANE_TO" --from autodev-sweep --id "$2" --wait 1 "$1" 2>&1 </dev/null); rc=$?
-  [ "$rc" = 75 ] && rc=0
-  return "$rc"
-}
-
-# alert_lane_once <sid> <text> <id seed> [<kind>]: as alert_slack_once, for the lane
-# line. One id per seed: a retry after a timeout resumes the same message.
-# shellcheck disable=SC2154  # $now is the caller's
-alert_lane_once(){
-  local sid=$1 text=$2 kind=${4:-covered} mid rc why
-  alert_sent "$al_lane" && return 0
-  mid="m-$(printf '%s' "$3" | sha256sum | cut -c1-12)"
-  alert_send_lane "autodev: $text" "$mid"; rc=$?
-  if [ "$rc" = 0 ]; then
-    al_lane="sent $now $mid"; alert_log "$sid" "ALERT lane sent to $ALERT_LANE_TO ($mid)"
-  else
-    why=$(alert_why "$alert_out" "$rc")
-    al_lane="failed $now $why"; alert_log "$sid" "ALERT lane failed: $why — retry next tick"
-  fi
-  alert_record_write "$sid" "$kind"
-}
-
-# alert_slack_once <sid> <text> [<kind>]: send the Slack line unless this episode's
+# alert_slack_once <sid> <text>: send the Slack line unless this episode's
 # record (al_* from alert_record_read, al_episode set by the caller) already
 # holds one, then record the outcome. 1 when the record cannot be kept. The
 # caller holds <sid>.page.lock.
 alert_slack_once(){
-  local sid=$1 text=$2 kind=${3:-covered} rc why
+  local sid=$1 text=$2 rc why
   alert_sent "$al_slack" && return 0
   alert_send_slack "⚠️ *$(alert_host)* — \`autodev\` $text"; rc=$?
   if [ "$rc" = 0 ]; then
@@ -198,5 +150,5 @@ alert_slack_once(){
     why=$(alert_why "$alert_out" "$rc")
     al_slack="failed $now $why"; alert_log "$sid" "ALERT slack failed: $why — retry next tick"
   fi
-  alert_record_write "$sid" "$kind"
+  alert_record_write "$sid"
 }

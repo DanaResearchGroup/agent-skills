@@ -158,12 +158,16 @@ first, or it was superseded) checks the cooldown again under the lock.
 notice per episode through the stuck-seat alert's route: one Slack line to the owner (cc-comm)
 and one session-lane line to `persona:method`. So does a seat whose valid `<sid>.compact-request`
 has waited more than 30 minutes. Both name the last abort reason and the tab to type `/compact`
-in. The overshoot episode is keyed by `<sid>.compacted`, so it ends when the seat compacts; the
-compact-wait episode by the request's mtime, which the watcher's re-file keeps and the
-compaction consumes. `<sid>.overshoot-alert` and `<sid>.compact-wait-alert` record what was sent,
-and a failed send is retried on the next sweep. Notices the sweep's alert budget skipped go first
-on the next sweep (`$STATE/.episode-skipped`), so a seat whose sends time out cannot starve the
-seats after it.
+in. A pending request of either kind that the handoff gate released (`<sid>.gate-released.<key>`,
+I-1485) is due at the next sweep, whatever its age: its notice says that the tools pass again and
+names the class and length of the last refusal. It is the same episode, so a request gets one
+notice, for the claim or for its age. When the pane is covered, the stuck-seat alert and this
+notice count for each other, route by route. The overshoot episode is keyed by `<sid>.compacted`,
+so it ends when the seat compacts; the compact-wait episode by the request's mtime, which the
+watcher's re-file keeps and the compaction consumes. `<sid>.overshoot-alert` and
+`<sid>.compact-wait-alert` record what was sent, and a failed send is retried on the next sweep.
+Notices the sweep's alert budget skipped go first on the next sweep (`$STATE/.episode-skipped`),
+so a seat whose sends time out cannot starve the seats after it.
 
 **The decline reason.** When the Stop hook tells a seat to type `/compact` or to run `/handoff`
 itself ("Auto-handoff cannot drive this session"), the block reason says why (the pane is

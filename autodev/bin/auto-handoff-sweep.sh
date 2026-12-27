@@ -146,7 +146,7 @@ _HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # limit-lib.sh: whether a session's usage-limit wait is still active (a stale
 # <sid>.limit-wait is ignored and removed). Without it, fall back to presence.
 [ -f "$_HERE/limit-lib.sh" ] && . "$_HERE/limit-lib.sh"
-# alert-lib.sh: the covered-pane Slack line, shared with the handoff gate.
+# alert-lib.sh: the covered-pane Slack line, and the label and Slack send of the others.
 [ -f "$_HERE/alert-lib.sh" ] && . "$_HERE/alert-lib.sh" || exit 0
 command -v autodev_limit_wait_active >/dev/null 2>&1 ||
   autodev_limit_wait_active(){ [ -f "$1/$2.limit-wait" ]; }
@@ -430,6 +430,7 @@ STUCK_ALERT_AFTER=600
 # The latest refusal must be this recent: an unreachable seat is retried every
 # tick, so an older one says nothing about the pane now.
 COVER_FRESH=${AUTODEV_COVER_GAP:-900}
+ALERT_LANE_TO=${AUTODEV_ALERT_LANE_TO:-persona:method}
 
 # Alerts are delivered after the loop has re-armed every watcher, so a slow
 # Slack or lane send never holds up a handoff. At most ALERT_PARALLEL run at
@@ -445,11 +446,11 @@ alert_queue=()
 # early sends cannot starve the seats after them (one sid per line).
 ALERT_SKIPPED="$STATE/.alert-skipped"
 
-# covered_due <sid>: the file-only half of the alert's checks. 0 when the seat
-# is past its line and its unreachable episode is over STUCK_ALERT_AFTER old and
-# still current. Sets cov_line, cov_since, cov_kind and the ctx_* readings.
-covered_due(){
-  local sid=$1 f="$STATE/$1.covered" comp=0 _rest
+# cover_current <sid>: 0 when the seat's unreachable episode is still current: its
+# last refusal is fresh and no compaction came since it began. Sets cov_line,
+# cov_since, cov_last and cov_kind.
+cover_current(){
+  local f="$STATE/$1.covered" comp=0 _rest
   cov_line=""; cov_since=""; cov_last=""; cov_kind=""
   [ -f "$f" ] || return 1
   cov_line=$(head -n1 "$f" 2>/dev/null) || return 1
@@ -457,14 +458,20 @@ covered_due(){
   case "$cov_since" in ''|*[!0-9]*) return 1 ;; esac
   case "$cov_last" in ''|*[!0-9]*) return 1 ;; esac
   case "$cov_kind" in menu|login|other|owner|nopane) ;; *) cov_kind=other ;; esac
-  [ $(( now - cov_since )) -gt "$STUCK_ALERT_AFTER" ] || return 1
   [ $(( now - cov_last )) -le "$COVER_FRESH" ] || return 1
-  [ -f "$STATE/$sid.compacted" ] && comp=$(head -n1 "$STATE/$sid.compacted" 2>/dev/null)
+  [ -f "$STATE/$1.compacted" ] && comp=$(head -n1 "$STATE/$1.compacted" 2>/dev/null)
   case "$comp" in ''|*[!0-9]*) comp=0 ;; esac
-  [ "$comp" -lt "$cov_since" ] || return 1
+  [ "$comp" -lt "$cov_since" ]
+}
+
+# covered_due <sid>: the file-only half of the alert's checks. 0 when the seat
+# is past its line and its unreachable episode is over STUCK_ALERT_AFTER old and
+# still current. Sets what cover_current sets and the ctx_* readings.
+covered_due(){
+  cover_current "$1" && [ $(( now - cov_since )) -gt "$STUCK_ALERT_AFTER" ] || return 1
   # Past its line, or with a compact/handoff request pending over 10 minutes
   # (I-449: a request below the line on a covered pane reached nobody).
-  autodev_ctx_over "$STATE" "$sid" gt || request_pending_over "$sid" 600
+  autodev_ctx_over "$STATE" "$1" gt || request_pending_over "$1" 600
 }
 
 # request_pending_over <sid> <seconds>: a compact/handoff request no compaction
@@ -553,8 +560,19 @@ alert_stuck_now(){
   return 0
 }
 
+alert_send_lane(){ # $1 text, $2 message id; sets alert_out. QUEUED (75) is success.
+  local cmd=${AUTODEV_LANE_CMD:-} rc
+  if [ -z "$cmd" ]; then
+    cmd=$(command -v session-send 2>/dev/null) || cmd="$HOME/.local/bin/session-send"
+  fi
+  local -a runner=(); command -v timeout >/dev/null 2>&1 && runner=(timeout "${AUTODEV_ALERT_TIMEOUT:-30}")
+  alert_out=$("${runner[@]}" "$cmd" --to "$ALERT_LANE_TO" --from autodev-sweep --id "$2" --wait 1 "$1" 2>&1 </dev/null); rc=$?
+  [ "$rc" = 75 ] && rc=0
+  return "$rc"
+}
+
 _alert_covered_locked(){ # $1 sid; caller holds <sid>.page.lock
-  local sid=$1 label text rc nscreen ndesc nkey
+  local sid=$1 label text mid rc why nscreen ndesc nkey
   # Re-check under the lock: a send may have landed, or another sweep may have
   # sent the alert, while this one waited.
   covered_due "$sid" || return 0
@@ -585,9 +603,20 @@ _alert_covered_locked(){ # $1 sid; caller holds <sid>.page.lock
     autodev_needs_owner_set "$STATE" "$sid" "${label//\'/}" "${nkey:-Escape}" "${ndesc#* screen=}" ||
       log "$sid" "ALERT-SKIP cannot write $STATE/needs-owner.list"
   fi
-  # One Slack line per episode, shared with the handoff gate's bound.
+  # One Slack line per episode, shared with the notice of a released request.
   alert_slack_once "$sid" "$text" || return 0
-  alert_lane_once "$sid" "$text" "$sid:$cov_since" || return 0
+  if ! alert_sent "$al_lane"; then
+    # One id per episode: a retry after a timeout resumes the same message.
+    mid="m-$(printf '%s:%s' "$sid" "$cov_since" | sha256sum | cut -c1-12)"
+    alert_send_lane "autodev: $text" "$mid"; rc=$?
+    if [ "$rc" = 0 ]; then
+      al_lane="sent $now $mid"; log "$sid" "ALERT lane sent to $ALERT_LANE_TO ($mid)"
+    else
+      why=$(alert_why "$alert_out" "$rc")
+      al_lane="failed $now $why"; log "$sid" "ALERT lane failed: $why — retry next tick"
+    fi
+    alert_record_write "$sid" || return 0
+  fi
 }
 
 alert_covered(){ # $1 sid; caller ran mux_init
@@ -676,8 +705,13 @@ alert_deliver(){
 #                 seat's last compaction stamp (<sid>.compacted): it ends when
 #                 the seat compacts.
 #   compact-wait  a compact-request pending more than COMPACT_WAIT_ALERT
-#                 seconds. The episode is the request's mtime: the watcher's
+#                 seconds, or a pending request of either kind that the handoff
+#                 gate released (<sid>.gate-released.<key>, I-1485), whichever
+#                 comes first. The episode is the request's mtime: the watcher's
 #                 re-file restores it, and compaction consumes the request.
+#                 A released request on a covered pane is one matter with the
+#                 stuck-seat alert: on each route, a line that one of the two sent
+#                 counts for the other.
 # <sid>.<kind>-alert records an episode: "episode=<key>", "slack=<state>",
 # "lane=<state>" (states as in alert-lib.sh); a failed send is retried on the
 # next tick, a sent one never again in that episode.
@@ -715,12 +749,13 @@ overshoot_measure(){
   os_tok=$tok os_win=$win os_line_tok=$line_tok os_over=$(( tok - line_tok ))
 }
 
-# episode_key <kind> <sid>: the episode this alarm belongs to.
+# episode_key <kind> <sid>: the episode this alarm belongs to. For compact-wait it
+# is the time, in seconds, of the request that wait_request found.
 episode_key(){
   local c=0
   case "$1" in
     overshoot) [ -f "$STATE/$2.compacted" ] && c=$(head -n1 "$STATE/$2.compacted" 2>/dev/null) ;;
-    compact-wait) c=$(mtime "$STATE/$2.compact-request") ;;
+    compact-wait) c=${wait_key%?????????} ;;
   esac
   case "$c" in ''|*[!0-9]*) c=0 ;; esac
   printf '%s\n' "$c"
@@ -770,18 +805,49 @@ overshoot_due(){
   episode_unsettled overshoot "$1"
 }
 
-# compact_wait_due <sid>: 0 when the watcher is armed, the seat's
-# compact-request is valid (its handoff pointer stands, no compaction since)
-# and older than COMPACT_WAIT_ALERT, and this episode's notice is not yet
-# settled on both routes. File reads only.
+# wait_request <sid>: the request that the compact-wait notice is about: the newest
+# pending one that the gate released, else the compact-request. Sets wait_kind,
+# wait_key (its mtime in ns, the gate's key) and wait_claim (the gate's file, empty
+# when it is not released). 1 when no valid request is pending (a compact-request
+# needs its handoff pointer, and no compaction may be newer).
+wait_kind="" wait_key="" wait_claim=""
+wait_request(){
+  local k f key
+  wait_kind=""; wait_key=""; wait_claim=""
+  for k in compact-request handoff-request; do
+    f="$STATE/$1.$k"
+    [ -f "$f" ] || continue
+    [ "$STATE/$1.compacted" -nt "$f" ] && continue
+    request_valid "$STATE" "$AUTODEV_HOME/handoffs" "$1" "$k" || continue
+    key=$(date -r "$f" +%s%N 2>/dev/null) || continue
+    if [ -e "$STATE/$1.gate-released.$key" ]; then
+      [ -n "$wait_claim" ] && [ "$key" -lt "$wait_key" ] && continue
+      wait_claim="$STATE/$1.gate-released.$key"
+    else
+      [ "$k" = compact-request ] || continue
+    fi
+    wait_kind=$k wait_key=$key
+  done
+  [ -n "$wait_key" ]
+}
+
+# compact_wait_due <sid>: 0 when the watcher is armed, the request of wait_request
+# is released or older than COMPACT_WAIT_ALERT, and this episode's notice is not
+# yet settled on both routes. File reads only.
 compact_wait_due(){
-  local rf="$STATE/$1.compact-request"
+  local f ep
   [ -f "$STATE/auto-handoff.armed" ] || return 1
-  [ -f "$rf" ] || return 1
-  [ "$STATE/$1.compacted" -nt "$rf" ] && return 1
-  request_valid "$STATE" "$AUTODEV_HOME/handoffs" "$1" compact-request || return 1
-  [ $(( $(date +%s) - $(mtime "$rf") )) -gt "$COMPACT_WAIT_ALERT" ] || return 1
-  episode_unsettled compact-wait "$1"
+  wait_request "$1" || return 1
+  ep=$(episode_key compact-wait "$1")
+  [ -n "$wait_claim" ] || [ $(( $(date +%s) - ep )) -gt "$COMPACT_WAIT_ALERT" ] || return 1
+  episode_unsettled compact-wait "$1" || return 1
+  # The watcher takes a request away for the length of a send. When people were told
+  # of a newer, released request and it is away, an older one beside it must not take
+  # its episode: the two would tell in turns for as long as both wait.
+  case "$ep_episode" in ''|*[!0-9]*) return 0 ;; esac
+  [ "$ep_episode" -gt "$ep" ] || return 0
+  for f in "$STATE/$1.gate-released.$ep_episode"?????????; do [ -e "$f" ] && return 1; done
+  return 0
 }
 
 # The last reason a cycle stopped short, with its age.
@@ -807,7 +873,7 @@ compact_where(){ # $1 label (from alert_seat_label), $2 sid
 }
 
 _episode_alert_locked(){ # $1 kind, $2 sid; caller holds <sid>.page.lock
-  local kind=$1 sid=$2 tag ep why label text mid rc age alert_out=""   # alert_out: set by alert_send_*
+  local kind=$1 sid=$2 tag ep why label text mid rc age since shared=0
   tag=$(episode_tag "$kind")
   # Re-check under the lock: the seat may have compacted, or another sweep may
   # have sent this episode's notice, while this one waited.
@@ -825,7 +891,21 @@ _episode_alert_locked(){ # $1 kind, $2 sid; caller holds <sid>.page.lock
       text="seat $label is $(( os_over / 1000 ))k tokens past its handoff line (context ${os_tok} of ${os_win} tokens, line ${os_line_tok}) and has not compacted. Last abort reason: $why. The watcher keeps retrying /compact; if it cannot land, a person must type /compact $(compact_where "$label" "$sid")." ;;
     compact-wait)
       age=$(( ($(date +%s) - ep) / 60 ))
-      text="seat $label has had a /compact pending for $age min (its handoff is written) and it has not landed. Last abort reason: $why. The watcher keeps retrying; if it cannot land, type /compact $(compact_where "$label" "$sid")." ;;
+      text="seat $label has had a /compact pending for $age min (its handoff is written) and it has not landed. Last abort reason: $why. The watcher keeps retrying; if it cannot land, type /compact $(compact_where "$label" "$sid")."
+      if [ -n "$wait_claim" ]; then
+        since=$(gate_refused_since "$wait_claim" "$now") || since=$ep
+        text="a /compact pending for $age min (its handoff is written)"
+        [ "$wait_kind" = handoff-request ] && text="a handoff request pending for $age min"
+        text="seat $label has had $text, and each send to its pane was refused for $(( (now - since) / 60 )) min (last refusal: $(gate_refused_what "$wait_claim")). Its tools pass again. The watcher keeps retrying; if it cannot land, type /compact $(compact_where "$label" "$sid")."
+        # The stuck-seat alert of a cover on this pane is the same matter.
+        if cover_current "$sid"; then
+          shared=1
+          alert_record_read "$sid"
+          [ "$al_episode" = "$cov_since" ] || { al_episode=$cov_since; al_slack=""; al_lane=""; }
+          alert_sent "$ep_slack" || { alert_sent "$al_slack" && ep_slack=$al_slack; }
+          alert_sent "$ep_lane" || { alert_sent "$al_lane" && ep_lane=$al_lane; }
+        fi
+      fi ;;
   esac
   # Record the episode before sending: a send whose record cannot be kept would
   # repeat on every tick.
@@ -853,6 +933,10 @@ _episode_alert_locked(){ # $1 kind, $2 sid; caller holds <sid>.page.lock
     fi
     episode_record_write "$kind" "$sid" || return 0
   fi
+  [ "$shared" = 1 ] || return 0
+  alert_sent "$al_slack" || al_slack=$ep_slack
+  alert_sent "$al_lane" || al_lane=$ep_lane
+  alert_record_write "$sid" || return 0
 }
 
 episode_alert(){ # $1 kind, $2 sid
