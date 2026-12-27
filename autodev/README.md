@@ -631,7 +631,9 @@ its panes sit in `.../scm-pm2`, and the ticket label on `wH:p28` is what makes `
   Fixtures: `test/fixtures/panes/`; tests: `test/test-awaiting-human.sh`.
 - **A pane where a person is typing is never typed into** (I-970). Right before the keystroke the
   same three senders read the composer twice, 30 s apart, on every pane. Both reads must show the
-  harness's empty composer (`limit-banner.py --composer-clear`), unchanged. Text, an unknown
+  harness's empty composer (`limit-banner.py --composer-clear`), unchanged. For a send of text into
+  a Claude pane under herdr, a composer that holds only the harness's faint suggested prompt counts
+  as empty (I-1494): every character in it is faint in one more read with its codes. Text, an unknown
   placeholder or layout, an unreadable screen, a scrolled pane, or a turn that started during the
   wait refuses with `MUX_REFUSAL_REASON=composer-busy`. Callers log `DEFER composer-busy` and retry
   on their next tick. One quiet window covers a line sent in two parts (tmux's text then Enter, or
