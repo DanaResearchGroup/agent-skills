@@ -18,11 +18,17 @@
 # hook-driven watchers only wake when a turn ends, which is exactly the blind spot
 # that produced 36 h stalls"). This is that same lesson applied to auto-handoff.
 #
-# The sweeper makes NO decisions of its own. It applies a cheap file-only
-# prefilter (200+ dead sessions accumulate in ~/agents/state, and must cost
-# nothing), confirms the pane is live and still OURS, then re-invokes the real
-# watcher — which re-applies every safety gate exactly as it does from the Stop
-# hook. Anything this script gets wrong, the watcher still refuses.
+# The sweeper makes NO decisions of its own. It applies a cheap prefilter,
+# confirms the pane is live and still OURS, then re-invokes the real watcher —
+# which re-applies every safety gate exactly as it does from the Stop hook.
+# Anything this script gets wrong, the watcher still refuses.
+#
+# Dead sessions accumulate in ~/agents/state by the thousand and must cost
+# nothing. The main loop passes one by before it starts any program for it
+# (passed_by): nothing is pending or flagged, its files are all older than
+# DEAD_SESSION_HOURS, and its pane is not in this pass's pane listing. A parked
+# session is never passed by: its files may be days old, but its pane is still
+# listed. When there is no good listing, nobody is passed by.
 
 set -u
 
@@ -119,10 +125,12 @@ publish_herdr_panes(){
     return 0
   fi
   PANES_PUBLISHED=1   # this run's listing: session_live reads it
+  PASS_PANES=$pane_json   # read_pass_facts: another pass may replace the file
   snapshot_recovered
 }
 
 PANES_PUBLISHED=0
+PASS_PANES=""
 HERDR_PRESENT=0
 publish_herdr_panes
 FLAGS_CLEARED_HERE=0
@@ -245,9 +253,10 @@ pane_absence_proven(){
   esac
 }
 
+PENDING_MARKERS="handoff-request compact-request reload-pending reload-attempt reload-owed"
 has_pending_marker(){
   local sid=$1 kind
-  for kind in handoff-request compact-request reload-pending reload-attempt reload-owed; do
+  for kind in $PENDING_MARKERS; do
     [ -f "$STATE/$sid.$kind" ] && return 0
   done
   return 1
@@ -1191,15 +1200,127 @@ sweep_summary(){
   printf '%s\n' "$line"
 }
 
+# --- the pass-by of dead sessions (I-1415) -----------------------------------
+# Most pane files belong to sessions that ended long ago, and each program
+# started for one of them is paid on every pass. The loop passes a session by,
+# with shell built-ins only, when nothing below could act on it:
+#   - no pending marker, and no file that a branch of the loop acts on;
+#   - its ctx, heartbeat and idle are each absent or older than DEAD_SESSION_AGE;
+#   - its pane is not in this pass's listing of its multiplexer.
+# The last one keeps a parked session: after days over its line its files are
+# old, but its pane is still there. Without a good listing (the call failed, or
+# gave no valid answer, no pane at all or a pane without an id) no session is
+# passed by for its age. The listing is the one that this pass got itself, not
+# the shared herdr-panes.json, which another pass may have replaced since.
+# The facts are read once, before the loop. A ctx, heartbeat or idle written
+# after that is seen by the next pass, one timer interval later; this is meant.
+# The markers are looked at fresh, in the loop.
+declare -A FILE_TIME=()   # "<sid>.<ctx|heartbeat|idle>" -> mtime in seconds
+declare -A HERE=()        # "pane <id>", "session <sid>", "tmux <id>" -> 1
+FILE_TIMES_READ=0; HERDR_LISTED=0; TMUX_LISTED=0
+read_pass_facts(){
+  local rec t kind name line timeout_cmd listing bad=0 count=0 ended=0
+  local -a tmux_bound=("$STATE"/*.tmux-pane)
+  # Each reader ends its output with "end" only when its program succeeded, so
+  # a listing that failed or was cut short is not taken for a complete one.
+  # No file can forge the "end" of this one: each record of find starts with a
+  # time, and a name holds no NUL.
+  while IFS= read -r -d '' rec; do
+    [ "$rec" = end ] && { FILE_TIMES_READ=1; continue; }
+    t=${rec%% *}; rec=${rec#* }; kind=${rec%% *}; name=${rec#* }
+    case "$name" in *[!A-Za-z0-9._-]*) continue ;; esac
+    t=${t%%.*}
+    # Not a regular file (a link, say): this time is not the time the checks
+    # below would read, so it counts as new and the session is not passed by.
+    [ "$kind" = f ] || t=$now
+    case "${t#-}" in ''|*[!0-9]*) t=$now ;; esac
+    FILE_TIME[$name]=$t
+  done < <(find "$STATE/" -maxdepth 1 -ignore_readdir_race \
+             \( -name '*.ctx' -o -name '*.heartbeat' -o -name '*.idle' \) \
+             -printf '%T@ %y %f\0' 2>/dev/null && printf 'end\0')
+  # An inherited socket may have sent the listing to a named server, while the
+  # checks below ask the default one (mux_select_server).
+  if [ "$PANES_PUBLISHED" = 1 ] && [ -z "${HERDR_SOCKET_PATH:-}" ]; then
+    while IFS= read -r line; do
+      case "$line" in
+        end) HERDR_LISTED=1 ;;
+        'pane '*|'session '*) HERE[$line]=1 ;;
+      esac
+    done < <(printf '%s\n' "$PASS_PANES" | jq -rs 'if length == 1 then .[0].result.panes else empty end
+      | if type == "array" and length > 0 and
+           all(.[]; type == "object" and (.pane_id | type == "string" and . != ""))
+        then (.[] | "pane \(.pane_id)", ((.agent_session.value? // empty) | "session \(.)")), "end"
+        else empty end' 2>/dev/null)
+  fi
+  if [ "${#tmux_bound[@]}" -gt 0 ] && timeout_cmd=$(command -v timeout 2>/dev/null); then
+    # tmux can print a line "end" itself, so its exit status is read first, and
+    # the listing is judged after its last line, which only our "end" may be.
+    listing=$("$timeout_cmd" -k 5 "$(positive_integer_or_default "${AUTODEV_HERDR_TIMEOUT:-10}" 10)" \
+                tmux list-panes -a -F '#{pane_id}' 2>/dev/null && printf 'end') || listing=""
+    while IFS= read -r line; do
+      [ "$ended" = 0 ] || bad=1
+      case "$line" in
+        end) ended=1 ;;
+        %|%*[!0-9]*) bad=1 ;;
+        %*) HERE["tmux $line"]=1; count=$(( count + 1 )) ;;
+        *) bad=1 ;;
+      esac
+    done < <(printf '%s\n' "$listing")
+    [ "$bad" = 0 ] && [ "$ended" = 1 ] && [ "$count" -gt 0 ] && TMUX_LISTED=1
+  fi
+}
+file_long_quiet(){ # $1 = "<sid>.<kind>": 0 when absent, or older than DEAD_SESSION_AGE
+  local t=${FILE_TIME[$1]:-}
+  # Not in the listing: absent then. When it is there now, it is new.
+  [ -n "$t" ] || { [ ! -e "$STATE/$1" ] && [ ! -L "$STATE/$1" ]; return; }
+  [ "$(( now - t ))" -gt "$DEAD_SESSION_AGE" ]
+}
+# binding_gone <file> <kind> <listed>: 0 when the pane that <file> names is
+# proved absent, or when there is no such file. A binding that cannot be read
+# proves nothing.
+binding_gone(){
+  local id=""
+  [ -e "$1" ] || [ -L "$1" ] || return 0
+  [ "$3" = 1 ] || return 1
+  [ -s "$1" ] || return 0   # names no pane
+  { IFS= read -r id < "$1"; } 2>/dev/null
+  [ -n "$id" ] && [ -z "${HERE["$2 $id"]:-}" ]
+}
+# A session that is quiet for longer than DEAD_SESSION_AGE, over its line,
+# without a pane and without a flag gets no first unreachable flag: nobody is in
+# it, and when it lives again its files are new and it goes the whole way.
+passed_by(){ # $1 sid: 0 when the loop has nothing to do for it
+  local sid=$1 f="$STATE/$1" k n=""
+  [ "$FILE_TIMES_READ" = 1 ] || return 1
+  # Any kind of file counts here, also a dangling link; has_pending_marker
+  # looks for regular files only.
+  for k in $PENDING_MARKERS limit-wait unreachable covered busy-since; do
+    [ -e "$f.$k" ] || [ -L "$f.$k" ] && return 1
+  done
+  # Enough aborts and not yet marked: the loop writes <sid>.stuck.
+  if [ -f "$f.abort-count" ] && [ ! -f "$f.stuck" ]; then
+    { IFS= read -r n < "$f.abort-count"; } 2>/dev/null
+    case "$n" in ''|*[!0-9]*) ;; *) [ "$n" -ge "$MAX_ABORTS" ] 2>/dev/null && return 1 ;; esac
+  fi
+  for k in ctx heartbeat idle; do file_long_quiet "$sid.$k" || return 1; done
+  # A pane that was renumbered still carries its session's label. A named herdr
+  # server has no listing in this pass.
+  [ -z "${HERE["session $sid"]:-}" ] && [ ! -s "$f.herdr-socket" ] &&
+    binding_gone "$f.herdr-pane" pane "$HERDR_LISTED" &&
+    binding_gone "$f.tmux-pane" tmux "$TMUX_LISTED"
+}
+
 shopt -s nullglob
-seen=" "
+read_pass_facts
+declare -A seen=()
 for pf in "$STATE"/*.herdr-pane "$STATE"/*.tmux-pane; do
   sid=${pf##*/}; sid=${sid%.herdr-pane}; sid=${sid%.tmux-pane}
   # sid becomes part of file paths and is written verbatim into a shared log.
   case "$sid" in ""|*[!A-Za-z0-9._-]*) continue ;; esac
   # A session registered under both multiplexers appears twice.
-  case "$seen" in *" $sid "*) continue ;; esac
-  seen="$seen$sid "
+  [ -n "${seen[$sid]:-}" ] && continue
+  seen[$sid]=1
+  passed_by "$sid" && continue
   reload_marker="$STATE/$sid.reload-pending"
   reload_attempt="$STATE/$sid.reload-attempt"
   lock="$STATE/$sid.cycle.lock"

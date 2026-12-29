@@ -162,6 +162,12 @@ sweep
 assert_eq "a second sweep: still one needs-owner line" "$(grep -c "^$SID" "$STATE/needs-owner.list" 2>/dev/null)" "1"
 assert_eq "a second sweep: no second Slack line" "$(wc -l < "$SB/slack.log" 2>/dev/null)" "1"
 assert_contains "the summary counts the live pending request" "$(cat "$SB/sweep.out")" "pending_over_10m=1"
+# The timer leaves 3 minutes between two sweeps. A watcher of the sweeps above
+# that still holds the cycle lock would make the next sweep leave the seat alone,
+# so wait until each of them has deferred on the covered screen and has ended.
+end=$(( $(date +%s) + 20 ))
+until [ "$(LOG auto-handoff | grep -c 'DEFER awaiting-human (')" -ge "$(LOG auto-handoff | grep -c 'SWEEP re-arming')" ] &&
+      [ ! -L "$STATE/$SID.cycle.lock" ] || [ "$(date +%s)" -ge "$end" ]; do sleep 0.1; done
 assert_eq "nothing is typed into the covered pane" "$(typed)" ""
 cp "$FX/presence-clear.txt" "$SB/herdr/screen.txt"
 sweep

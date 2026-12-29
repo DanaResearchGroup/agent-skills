@@ -47,20 +47,13 @@ When composing **Standing items**, cross-reference by path:
 - latest sparring artifacts under `~/agents/adversarial/{slug}/`, including `.session-id`,
   `sparring-log.md`, and the latest round Q/A if present;
 
-After writing the handoff, update the deterministic reload pointer, then file a
-compact-request so the auto-handoff watcher (if installed) finishes the cycle:
+After writing the handoff, record the reload pointer and file a compact-request, so the
+auto-handoff watcher (if installed) finishes the cycle. One command does both:
 
 ```bash
 hf="<full handoff path>"
 
-# .latest is a SHARED, machine-wide, last-writer-wins pointer. It is for humans
-# ("what handed off most recently on this box"), and it is NOT what your session
-# reloads from — with several sessions running concurrently, whoever writes last
-# wins and everyone else would resume the wrong mission.
-tmp="${AUTODEV_HOME:-$HOME/agents}/handoffs/.latest.tmp"
-printf '%s\n' "$hf" > "$tmp" && mv "$tmp" "${AUTODEV_HOME:-$HOME/agents}/handoffs/.latest"
-
-# This is the one that matters. --handoff records the PER-SESSION reload pointer
+# --handoff records the PER-SESSION reload pointer
 # (.latest.<sid>) naming the file you just wrote, which is the only thing the
 # watcher and the SessionStart hook will read back after compaction. Pass it
 # ALWAYS: without it the helper refuses (no marker) unless .latest.<sid> already

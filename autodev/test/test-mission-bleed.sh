@@ -81,8 +81,7 @@ sandbox_rm
 # /handoff, its cycle lock is live while the handoff skill runs — so "deferred,
 # no marker filed" is the NORMAL threshold-path outcome, not an edge case. With
 # the pointer write behind that deferral it never happened on that route, and the
-# reload silently degraded to the mtime-proof bridge, which a concurrent session
-# writing the shared .latest can defeat. Recording our own handoff is idempotent
+# reload would have no handoff to name. Recording our own handoff is idempotent
 # and races nothing, so it must happen before any early return.
 setup
 hold_cycle_lock "$S2"
