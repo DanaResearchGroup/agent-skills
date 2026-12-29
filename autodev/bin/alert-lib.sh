@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
-# alert-lib.sh — the covered-pane Slack line, shared by auto-handoff-sweep.sh
-# (its stuck-seat alert) and cc-handoff-gate.sh (the bound on a request held
-# under a covered screen). Both send the SAME line and record it in the same
-# <sid>.covered-alert, keyed by the episode (<sid>.covered's <since>), so one
-# episode gets one Slack line whichever of them sends first.
+# alert-lib.sh — the covered-pane Slack line of auto-handoff-sweep.sh (its
+# stuck-seat alert), and the label, host name and Slack send that its other
+# notices use too. One line per episode (<sid>.covered's <since>), recorded in
+# <sid>.covered-alert. The handoff gate sends nothing (I-1485).
 #
 # <sid>.covered-alert: "episode=<since>", "slack=<state>", "lane=<state>", one
 # per line; a state is "sent <epoch>[ <id>]", "unposted <epoch> no-channel" or

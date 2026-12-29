@@ -384,12 +384,78 @@ for active in false true; do
     assert_contains "$kind active=$active: asks via AskUserQuestion" "$(why "$out")" 'call the AskUserQuestion tool now'
     assert_contains "$kind active=$active: says to type /compact" "$(why "$out")" 'type /compact in this pane'
     assert_no_file "$kind active=$active: no prose receipt" "$STATE/$SID.fallback-request"
+    # The Stop of the turn that our own notice continued is silent (I-1485); the
+    # repeat comes at the next one that something else led to.
+    [ "$active" = false ] ||
+      assert_eq "$kind active=$active: no second block in a row" "$(stop true)" ''
     assert_contains "$kind active=$active: no question asked, one repeat" "$(why "$(stop "$active")")" 'Your turn ended without asking'
     assert_eq "$kind active=$active: then silent" "$(stop "$active")" ''
+    assert_eq "$kind active=$active: and stays silent" "$(stop "$active")" ''
     assert_eq "$kind active=$active: no keys sent" "$(cat "$SB/typed")" ''
     sandbox_rm
   done
 done
+
+echo '== one block in a chain of continued turns (I-1485) =='
+# Seen on one evening, 96 s apart: a block for the in-session handoff, then, at the
+# end of the turn that this block had continued, a block for the request the handoff
+# had filed. Claude Code overrides the second one and says so to the person.
+silents() { log_text | grep -c 'STOP silent: '; }
+fallbacks() { log_text | grep -c 'FALLBACK '; }
+setup; busy
+first=$(stop)
+assert_contains 'the first Stop asks for the in-session handoff' "$(why "$first")" 'Run /handoff'
+handoff_pointer "$SID"; touch "$STATE/$SID.compact-request"   # what that turn did
+# This Stop starts the watchers, as every silent Stop does.
+for w in auto-handoff-watch session-resume-watch cache-warm-watch; do
+  # shellcheck disable=SC2016  # the stub's own variables
+  printf '#!/usr/bin/env bash\necho "%s $1" >> "$SB/started"\n' "$w" > "$BIN/$w.sh"
+done
+second=$(AUTODEV_NO_WATCHERS=0 stop true)
+assert_eq 'the Stop of the turn our block continued is silent' "$second" ''
+assert_eq 'one block in the chain' "$(printf '%s%s' "$first" "$second" | jq -s length)" 1
+assert_eq 'the log holds one FALLBACK line' "$(fallbacks)" 1
+assert_eq 'and one line that says why the second is silent' "$(silents)" 1
+for _ in $(seq 50); do [ "$(sort -u "$SB/started" 2>/dev/null | wc -l)" = 3 ] && break; sleep 0.1; done
+assert_eq 'the silent Stop starts the three watchers' "$(sort "$SB/started" | paste -sd, -)" \
+  "auto-handoff-watch $SID,cache-warm-watch $SID,session-resume-watch $SID"
+assert_contains 'a new turn of the user after the chain can be blocked again' "$(why "$(stop)")" 'type /compact'
+sandbox_rm
+
+# A /goal loop continues each turn itself: the Stop after ours is silent, and from
+# then on the last block is the loop's, so the counts are the present ones.
+setup; busy
+assert_eq '/goal: the fallback blocks an active Stop' "$(block "$(stop true)")" block
+handoff_pointer "$SID"; touch "$STATE/$SID.compact-request"
+assert_eq '/goal: the next Stop is silent' "$(stop true)" ''
+assert_contains '/goal: the filed request gets its one notice' "$(why "$(stop true)")" 'type /compact'
+assert_eq '/goal: then silent' "$(stop true)$(stop true)$(stop true)" ''
+assert_eq '/goal: two notices in all, as before' "$(fallbacks)" 2
+assert_eq '/goal: a Stop that no block of ours led to writes no line' "$(silents)" 2
+sandbox_rm
+
+# A turn that a person ended leaves the record behind. The next turn is the user's:
+# it takes the record away, so another hook's chain after it is not silenced.
+setup; panes
+assert_eq 'a block, then the person ends the turn' "$(block "$(stop)")" block
+assert_file 'the block is on record' "$STATE/$SID.stop-block"
+assert_eq 'the Stop of a new user turn, within the cooldown' "$(stop)" ''
+assert_no_file 'takes the record away' "$STATE/$SID.stop-block"
+printf '%s\n' "$(( $(date +%s) - 901 ))" > "$STATE/$SID.fallback-cooldown"
+assert_eq 'an active Stop that another hook led to can be blocked' "$(block "$(stop true)")" block
+sandbox_rm
+
+# A block that cannot be put on record is given all the same: its receipt is written,
+# so it would never come again.
+setup; panes; mkdir "$STATE/$SID.stop-block"
+assert_contains 'no record possible: the handoff block is printed' "$(why "$(stop 2>&1)")" 'Run /handoff'
+assert_eq 'and one log line says so' "$(log_text | grep -c 'WARN cannot write .*stop-block')" 1
+sandbox_rm
+setup; busy; mkdir "$STATE/$SID.stop-block"
+handoff_pointer "$SID"; touch "$STATE/$SID.compact-request"
+assert_contains 'no record possible: the once-per-request block is printed' "$(why "$(stop 2>&1)")" 'type /compact'
+assert_eq 'and its receipt keeps the next Stop silent' "$(stop true 2>&1)" ''
+sandbox_rm
 
 setup; panes
 stop > "$SB/first" & p1=$!

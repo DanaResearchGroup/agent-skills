@@ -8,6 +8,8 @@
 # Second exception: a refused herdr pane with a pending request gets the gate's
 # AskUserQuestion instruction instead of the prose fallback: once if no tool call
 # gave it, once more if the turn ended without the question (cc-handoff-gate.sh --stop).
+# Never two blocks one after the other (I-1485): the Stop that ends a turn which our
+# own block continued is silent, whatever is pending. See own_block below.
 input=$(cat)
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${AUTODEV_HOME:=$HOME/agents}"; export AUTODEV_HOME
@@ -157,10 +159,37 @@ stop_fallback() (
   jq -nc --arg reason "Auto-handoff cannot drive this session ($why). Run /handoff to write $hf, then run $command." \
     '{decision:"block",reason:$reason}'
 )
-gate_stop
-if [ "$gate_rc" = 3 ]; then
-  [ -n "$gate_out" ] && { printf '%s\n' "$gate_out"; exit 0; }
-elif stop_fallback; then exit 0; fi
+# <sid>.stop-block: the last Stop of this session was blocked by this hook. Claude
+# Code says in stop_hook_active that a Stop hook continued the turn, but not which
+# one: a /goal loop has it true at every Stop. The file tells the two apart. It is
+# written with each block and taken away by the next Stop, so it speaks only of the
+# Stop just before. Then: active and the file there = our own block continued this
+# turn, and a second block in a row is what Claude Code overrides; active without
+# the file = another hook continued it, and the cooldown and the receipts decide as
+# before; not active = a new turn of the user, which can be blocked again.
+own_block="$STATE/$sid.stop-block"
+own_chain=0
+[ -f "$own_block" ] && [ "$(printf '%s' "$input" | jq -r '.stop_hook_active == true' 2>/dev/null)" = true ] && own_chain=1
+rm -f "$own_block" 2>/dev/null
+# Put the block on record and print it. It is printed without a record too: its
+# receipt is written by now, so the instruction would never come again, and a second
+# block in a row is the smaller harm.
+emit_block(){ # $1 = the block's JSON
+  if [ -d "$own_block" ] ||
+     ! { printf '%s\n' "$(date +%s)" > "$own_block.tmp.$$" && mv -f "$own_block.tmp.$$" "$own_block"; } 2>/dev/null; then
+    rm -f "$own_block.tmp.$$" 2>/dev/null
+    fallback_log "WARN cannot write $own_block — this block is given with no record, so the next Stop can block again"
+  fi
+  printf '%s\n' "$1"
+}
+if [ "$own_chain" = 1 ]; then
+  fallback_log "STOP silent: this hook's own block continued the turn; no second block in a row"
+else
+  gate_stop
+  if [ "$gate_rc" = 3 ]; then
+    [ -n "$gate_out" ] && emit_block "$gate_out" && exit 0
+  elif fallback_out=$(stop_fallback) && emit_block "$fallback_out"; then exit 0; fi
+fi
 
 # Test seam shared with the Codex Stop hook; production launches normally.
 [ "${AUTODEV_NO_WATCHERS:-0}" = 1 ] && exit 0

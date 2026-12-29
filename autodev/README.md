@@ -158,12 +158,16 @@ first, or it was superseded) checks the cooldown again under the lock.
 notice per episode through the stuck-seat alert's route: one Slack line to the owner (cc-comm)
 and one session-lane line to `persona:method`. So does a seat whose valid `<sid>.compact-request`
 has waited more than 30 minutes. Both name the last abort reason and the tab to type `/compact`
-in. The overshoot episode is keyed by `<sid>.compacted`, so it ends when the seat compacts; the
-compact-wait episode by the request's mtime, which the watcher's re-file keeps and the
-compaction consumes. `<sid>.overshoot-alert` and `<sid>.compact-wait-alert` record what was sent,
-and a failed send is retried on the next sweep. Notices the sweep's alert budget skipped go first
-on the next sweep (`$STATE/.episode-skipped`), so a seat whose sends time out cannot starve the
-seats after it.
+in. A pending request of either kind that the handoff gate released (`<sid>.gate-released.<key>`,
+I-1485) is due at the next sweep, whatever its age: its notice says that the tools pass again and
+names the class and length of the last refusal. It is the same episode, so a request gets one
+notice, for the claim or for its age. When the pane is covered, the stuck-seat alert and this
+notice count for each other, route by route. The overshoot episode is keyed by `<sid>.compacted`,
+so it ends when the seat compacts; the compact-wait episode by the request's mtime, which the
+watcher's re-file keeps and the compaction consumes. `<sid>.overshoot-alert` and
+`<sid>.compact-wait-alert` record what was sent, and a failed send is retried on the next sweep.
+Notices the sweep's alert budget skipped go first on the next sweep (`$STATE/.episode-skipped`),
+so a seat whose sends time out cannot starve the seats after it.
 
 **The decline reason.** When the Stop hook tells a seat to type `/compact` or to run `/handoff`
 itself ("Auto-handoff cannot drive this session"), the block reason says why (the pane is
@@ -267,7 +271,8 @@ withheld record shows its counts only.
 
 - `threshold-lib.sh`: the handoff line for the watcher, the sweep and the Stop hook —
   `AUTODEV_PCT_LINE=35`, and `AUTODEV_PERSONA_TOKENS=200000` for a Persona seat (working folder
-  under `~/Persona/<name>/`; `compact_at_tokens` in its `PI/model.toml` overrides).
+  under `~/Persona/<name>/`, or the session id in `~/agents/lane/registry/persona.<name>.json`;
+  `compact_at_tokens` in its `PI/model.toml` overrides).
 - `auto-handoff-watch.sh`: `COOLDOWN=900`, `WAIT_IDLE=420`, `WAIT_COMPACT=900` (a legacy cycle
   lock goes stale at their sum, 1320 s), `SETTLE`, `COMPACT_IDLE_WAIT=60` (idle wait before
   `/compact`), `COMPACT_POLL=0.2` (compaction stamp poll).
@@ -657,7 +662,9 @@ its panes sit in `.../scm-pm2`, and the ticket label on `wH:p28` is what makes `
   Fixtures: `test/fixtures/panes/`; tests: `test/test-awaiting-human.sh`.
 - **A pane where a person is typing is never typed into** (I-970). Right before the keystroke the
   same three senders read the composer twice, 30 s apart, on every pane. Both reads must show the
-  harness's empty composer (`limit-banner.py --composer-clear`), unchanged. Text, an unknown
+  harness's empty composer (`limit-banner.py --composer-clear`), unchanged. For a send of text into
+  a Claude pane under herdr, a composer that holds only the harness's faint suggested prompt counts
+  as empty (I-1494): every character in it is faint in one more read with its codes. Text, an unknown
   placeholder or layout, an unreadable screen, a scrolled pane, or a turn that started during the
   wait refuses with `MUX_REFUSAL_REASON=composer-busy`. Callers log `DEFER composer-busy` and retry
   on their next tick. One quiet window covers a line sent in two parts (tmux's text then Enter, or
@@ -686,11 +693,22 @@ its panes sit in `.../scm-pm2`, and the ticket label on `wH:p28` is what makes `
   still refuses a scrolled pane. Known limits, held by no check here: herdr reports no input
   events, so two equal reads cannot prove that nobody scrolled, focused, typed and erased, and put
   everything back in between (the at-bottom two-read rule has the same limit); and a scrollback
-  read is trusted to be current: the parser requires the composer to be the lowest box, with at
-  most 6 rows under it, each matching the whole shape of a status row it knows (the status line,
-  the context bar, the mode footer, the update and `/clear` notices, the `Context:` and
-  `Background tasks:` rows), never just its start, and the seat's tag must sit in the last 12
-  rows, but a stale read of the same session that meets both would pass. For this watcher, every
+  read is trusted to be current: the parser requires the composer to be the lowest box, with a
+  row under it that proves it live, and the seat's tag must sit in the last 12
+  rows, but a stale read of the same session that meets both would pass. The box decides, not the
+  rows under it (I-1485): the first or the second row under the box must match the whole shape of
+  a status row the parser knows (the status line, the context bar, the mode footer, the update and
+  `/clear` notices, the `Context:` and `Background tasks:` rows), never just its start. An unknown
+  row, such as Claude Code's list of running agents, is no draft and no proof. It refuses only
+  when it can be another composer, a dialog, another agent's view or a person at work (a history
+  search, a paste, speech, a stashed draft): a rule, a prompt glyph, a numbered option, the words of
+  these states (also when a narrow pane wraps them over two rows), `◯ main`, or a row at column 0.
+  A row that herdr's unwrapped read glues to the end of a full row counts as a row: `row_starts`
+  works out from the columns where one can start, and in a doubt a marker there refuses.
+  The compared region holds the box, the known rows, and the first part of the first two unknown
+  rows over the agent list, which names the mode, also when the status line has two rows; so a
+  changed mode is a change, and the clock and the token counts of that list are none. For this
+  watcher, every
   `pane get` after a screen read refuses when herdr reports the pane `blocked` (a menu opened
   after the read), at the live bottom as well as scrolled (`composer-busy (blocked)`; the last
   check of a scrolled pane, right before the keys, logs it as `changed`).

@@ -8,7 +8,9 @@
 #                 Every session has it.
 #   token line    only for a Persona seat: a session whose working folder is
 #                 under $AUTODEV_PERSONA_ROOT/<name>/ (default ~/Persona), at any
-#                 depth. 200,000 tokens by default, set in code so a seat needs no
+#                 depth, or one that works elsewhere (in a repository) and that the
+#                 lane registry names: persona.<name>.json holds its session id
+#                 (I-1485). 200,000 tokens by default, set in code so a seat needs no
 #                 config; `compact_at_tokens = <n>` in <root>/<name>/PI/model.toml
 #                 overrides it. A missing, unreadable or malformed value falls back
 #                 to 200,000, never to "no line".
@@ -19,18 +21,55 @@
 # COLD_MIN (25%) in the watcher and the sweep, so a Persona seat reaches the
 # token line first; that branch is left unchanged.
 #
-# The working folder is read from <sid>.workdir, which cc-statusline.sh writes.
+# The working folder is read from <sid>.workdir, which cc-statusline.sh writes; the
+# registry is ${AUTODEV_HOME:-~/agents}/lane/registry.
 
 AUTODEV_PCT_LINE=35
 AUTODEV_PERSONA_TOKENS=200000
 
-# autodev_persona_name <workdir>: print <name> when <workdir> lies under
-# $AUTODEV_PERSONA_ROOT/<name>/, or nothing when it is not a Persona seat.
+# autodev_persona_name <workdir> [<sid>]: print the name of the Persona whose seat
+# this is, or nothing when it is none. The folder decides first; only when it names
+# no Persona is the lane registry asked for the session <sid>.
+autodev_persona_name() {
+  local _ap=""   # set by the two functions below: no subshell on every turn
+  _autodev_folder_persona "$1"
+  [ -n "$_ap" ] || _autodev_recorded_persona "${2:-}"
+  [ -z "$_ap" ] || printf '%s\n' "$_ap"
+}
+
+# _autodev_recorded_persona <sid>: set _ap to <name> when the lane registry's record
+# persona.<name>.json is one JSON object whose `session` is exactly <sid>. The working
+# folder is not looked at: another session in the same one is no seat. A record that is
+# missing, unreadable, malformed, a symbolic link, or that names another session, says
+# nothing, and nothing of it is printed. bash reads the records itself, so jq runs only
+# when one of them holds the id, and then once for all of those.
+_autodev_recorded_persona() {
+  local sid=$1 f name body found=()
+  case "$sid" in ''|*[!A-Za-z0-9._-]*) return 0 ;; esac
+  for f in "${AUTODEV_HOME:-$HOME/agents}"/lane/registry/persona.*.json; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    name=${f##*/persona.}; name=${name%.json}
+    case "$name" in ''|*[!A-Za-z0-9_-]*) continue ;; esac
+    body=""
+    # 0 only when a NUL ends the read: no JSON text holds one. 1 at the end of the file.
+    { IFS= read -r -d '' body < "$f"; } 2>/dev/null && continue
+    case "$body" in *"\"$sid\""*) found+=("$name" "$body") ;; esac
+  done
+  [ "${#found[@]}" -gt 0 ] || return 0
+  _ap=$(printf '%s\0' "${found[@]}" | jq -Rrs --arg sid "$sid" '
+    split("\u0000") as $f
+    | [range(0; ($f | length) - 1; 2)
+       | select($f[. + 1] | (try fromjson catch null) | type == "object" and .session == $sid)
+       | $f[.]][0] // empty' 2>/dev/null)
+}
+
+# _autodev_folder_persona <workdir>: set _ap to <name> when <workdir> lies under
+# $AUTODEV_PERSONA_ROOT/<name>/.
 # Both paths are resolved first (realpath -m: symbolic links, "." and ".."), so
 # a spelling cannot move a seat: Persona/method/../grants is grants, and a link
 # into a Persona folder is that Persona. A relative <workdir> (an unexpanded
 # "~" included) or one that does not resolve (a link loop) is no Persona seat.
-autodev_persona_name() {
+_autodev_folder_persona() {
   local dir=$1 root=${AUTODEV_PERSONA_ROOT:-$HOME/Persona} rel name
   [ -n "$dir" ] && [ -n "$root" ] || return 0
   case "$dir" in /*) ;; *) return 0 ;; esac
@@ -41,15 +80,15 @@ autodev_persona_name() {
   case "$dir/" in "$root"/?*/*) ;; *) return 0 ;; esac
   rel=${dir#"$root"/}; name=${rel%%/*}
   case "$name" in .|..) return 0 ;; esac
-  printf '%s\n' "$name"
+  _ap=$name
 }
 
-# autodev_token_line <workdir>: print the token line for a session working in
-# <workdir>, or nothing when it is not a Persona seat.
+# autodev_token_line <workdir> [<sid>]: print the token line for the session <sid>
+# working in <workdir>, or nothing when it is not a Persona seat.
 autodev_token_line() {
   local root=${AUTODEV_PERSONA_ROOT:-$HOME/Persona} name n
   root=${root%/}
-  name=$(autodev_persona_name "$1")
+  name=$(autodev_persona_name "$1" "${2:-}")
   [ -n "$name" ] || return 0
   # Top-level TOML key only (stop at the first [table]); `200_000` is a valid
   # TOML integer. Anything else leaves n empty and takes the default.
@@ -67,19 +106,19 @@ autodev_token_line() {
 }
 
 # autodev_persona_seat <state-dir> <sid>: 0 when the session is a Persona seat,
-# judged from <sid>.workdir by the same test as its token line. The handoff gate
+# judged from <sid>.workdir and its id by the same test as its token line. The handoff gate
 # and the sweep's stuck-seat alert both ask this, so they cannot disagree.
 autodev_persona_seat() {
   local wd=""
   [ -f "$1/$2.workdir" ] && wd=$(head -n1 "$1/$2.workdir" 2>/dev/null)
-  [ -n "$(autodev_token_line "$wd")" ]
+  [ -n "$(autodev_token_line "$wd" "$2")" ]
 }
 
 # autodev_ctx_lines <state-dir> <sid>: print "<token line or -> <percent line>".
 autodev_ctx_lines() {
   local wd="" tl
   [ -f "$1/$2.workdir" ] && wd=$(head -n1 "$1/$2.workdir" 2>/dev/null)
-  tl=$(autodev_token_line "$wd")
+  tl=$(autodev_token_line "$wd" "$2")
   printf '%s %s\n' "${tl:--}" "$AUTODEV_PCT_LINE"
 }
 

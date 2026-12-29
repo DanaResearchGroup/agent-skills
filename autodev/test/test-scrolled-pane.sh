@@ -121,6 +121,13 @@ still_file() {
 
 live() { cp "$FX/$1.txt" "$SB/herdr/recent.txt"; }   # the live bottom (scrollback)
 typed() { cat "$SB/typed.log"; }
+# The parser's exit code for an empty box with this one row under it. One known row
+# there is enough for the send (I-1485), so only alone does a row show that it is one.
+row_alone() { # $1 = the row
+  { head -n 7 "$FX/composer-clear-a.txt"; printf '%s\n' "$1"; } |
+    python3 "$SKILL_DIR/bin/limit-banner.py" --composer-clear --exact-spaces >/dev/null 2>&1
+  echo $?
+}
 # Run at the quiet wait: model what a person does during it.
 at_wait() { printf '#!/usr/bin/env bash\n%s\n' "$1" > "$SB/on-sleep"; chmod +x "$SB/on-sleep"; }
 # One sender against the fake pane in a subshell; prints "rc reason (why)".
@@ -354,9 +361,9 @@ assert_eq "control: idle on the final get, the send goes" "${out%% *}" 0
 assert_eq "control: no pane get added" "$(grep -c . "$SB/gets.log")" 10
 sandbox_rm
 
-echo "== rework 3: the composer must be the last box, with only status rows under it =="
-# A read whose clear composer is not the lowest thing on the screen (more than
-# MAX_STATUS rows under it, or a lower box with a draft) is no clear composer.
+echo "== rework 3: the composer must be the last box, with no output under it =="
+# A read whose clear composer is not the lowest thing on the screen (rows at column 0
+# under it, or a lower box with a draft) is no clear composer.
 setup
 { cat "$FX/composer-clear-a.txt"; for i in 1 2 3 4 5 6 7; do printf 'later output row %s\n' "$i"; done; } \
   > "$SB/herdr/recent.txt"
@@ -371,8 +378,8 @@ assert_eq "a clear box above a lower box with a draft refuses" "$out" "3 compose
 assert_eq "two boxes: nothing typed" "$(typed)" ""
 sandbox_rm
 
-echo "== rework r2-1: every row under the composer must be a known status row =="
-# An old empty box with a draft prompt drawn under it, within MAX_STATUS rows:
+echo "== rework r2-1: no row under the composer may be another composer =="
+# An old empty box with a draft prompt drawn under it, a few rows down:
 # the presence check passes (the seat tag is there), the box reads empty, and
 # only the row check can see the draft.
 setup
@@ -458,6 +465,7 @@ while IFS= read -r row; do
   { cat "$FX/composer-clear-a.txt"; printf '%s\n' "${row//⟨cc:*⟩/⟨cc:sess-a⟩}"; } > "$SB/herdr/recent.txt"
   out=$(send 1 mux_send_line /handoff)
   assert_eq "a real status row under the box sends: ${row:0:60}" "$out" "0  ()"
+  assert_eq "parser: it is a known row, alone under the box: ${row:0:60}" "$(row_alone "$row")" 0
   sandbox_rm
 done <<< "$real_list"
 assert_eq "the real rows were found (26 distinct in the fixtures, 8 more)" "$n_real" 34
@@ -1247,11 +1255,10 @@ done
 # Not anything goes: what git cannot hold in a branch, or a draft after the
 # location, still refuses.
 status_loc() { # $1 = the location; prints the parser's exit code
-  { cat "$FX/composer-clear-a.txt"
-    printf '   🔴 AUTO-HANDOFF: ARMED  ⟨cc:sess-a⟩  Opus 4.8 172.3k (17.0%%)  %s\n' "$1"; } |
-    lb --exact-spaces
+  row_alone "   🔴 AUTO-HANDOFF: ARMED  ⟨cc:sess-a⟩  Opus 4.8 172.3k (17.0%)  $1"
 }
-for loc in 'demo@fix#123 [primary]' 'demo@feat=foo [wt:demo-feat=foo]'; do
+for loc in 'demo@fix#123 [primary]' 'demo@feat=foo [wt:demo-feat=foo]' \
+           'my repo@main [primary]' 'demo@feature+ok [wt:trial+1]'; do
   assert_eq "parser: '$loc' reads as a status row" "$(status_loc "$loc")" 0
 done
 # (A worktree folder "a  b" is a name cc_location renders: rework r7-1 below.)
@@ -1327,7 +1334,7 @@ for nc in '' 1; do
     sandbox_rm
   done
   assert_eq "parser, NO_COLOR=[$nc]: the zero-token bar reads as a status row" \
-    "$( { cat "$FX/composer-clear-a.txt"; printf '%s\n' "$bar"; } | lb --exact-spaces)" 0
+    "$(row_alone "$bar")" 0
 done
 assert_eq "parser: a bare '0/200k' with a typed tail is no status row" \
   "$( { cat "$FX/composer-clear-a.txt"; printf '%s\n' '0/200k and then some'; } | lb --exact-spaces)" 1

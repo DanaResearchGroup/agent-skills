@@ -177,11 +177,19 @@ done
 setup
 cp "$SKILL_DIR/test/fixtures/panes/session-a-extra-footers.txt" "$SB/screen"
 mux_send_line reload > "$SB/send.out" 2>&1; rc=$?
-# Presence holds (the loop below), but nine footer rows put the composer box
-# past the detector's status window: a layout it cannot read refuses (I-970).
-assert_eq 'extra-footers pane: composer out of reach refuses reload' "$rc" 3
-assert_eq 'extra-footers pane: refusal names the composer' "$MUX_REFUSAL_REASON" composer-busy
-assert_eq 'extra-footers pane: nothing typed' "$(cat "$SB/typed")" ''
+# Presence holds (the loop below), and the empty box over a known status row is the
+# live composer, whatever indented rows stand under that (I-1485). Before, the nine
+# extra rows put the box out of the reader's reach.
+assert_eq 'extra-footers pane: the reload goes' "$rc" 0
+assert_eq 'extra-footers pane: exactly the reload line is typed' "$(cat "$SB/typed")" 'pane run w1:pX reload'
+sandbox_rm
+# The same pane with a draft in the box: found, and refused (I-970).
+setup
+sed 's/^❯.*/❯ unsent draft/' "$SKILL_DIR/test/fixtures/panes/session-a-extra-footers.txt" > "$SB/screen"
+mux_send_line reload > "$SB/send.out" 2>&1; rc=$?
+assert_eq 'extra-footers pane with a draft: refused' "$rc" 3
+assert_eq 'extra-footers pane with a draft: refusal names the composer' "$MUX_REFUSAL_REASON" composer-busy
+assert_eq 'extra-footers pane with a draft: nothing typed' "$(cat "$SB/typed")" ''
 sandbox_rm
 
 # The tag is twelve non-empty rows from the bottom, with blank lines and

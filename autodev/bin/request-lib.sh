@@ -28,6 +28,77 @@ request_valid() {
   own_pointer_stands "$state" "$handoffs" "$sid"
 }
 
+# The keys of the requests that hold a session's tools, one per line: the mtime in
+# ns of each compact-request and handoff-request that no compaction has satisfied.
+# A re-filed request gets its old mtime back, so its key stays; a new request has
+# a new one. The one rule for the gate (cc-handoff-gate.sh) and for the stamps the
+# watcher writes for it. 1 when a time cannot be read.
+pending_request_keys() { # $1 = state dir, $2 = sid
+  local k f
+  for k in compact-request handoff-request; do
+    f="$1/$2.$k"
+    [ -f "$f" ] || continue
+    [ -f "$1/$2.compacted" ] && [ "$1/$2.compacted" -nt "$f" ] && continue
+    date -r "$f" +%s%N 2>/dev/null || return 1
+  done
+}
+
+# <sid>.gate-refused.<key> (I-1485): a send for a pending request was refused.
+#   line 1  epoch seconds of the first refusal for the request with that key
+#   line 2  the last refusal, "class=<word> len=<n>", never a text of the screen
+# The watcher writes it; the gate releases the request AUTODEV_GATE_REFUSED_BOUND
+# seconds after line 1. A landed send removes it, a new request has another key.
+#
+# Print line 1 when the stamp is a plain file that holds a time not later than
+# now; 1 for a link, an unreadable file, no number, or a time in the future.
+gate_refused_since() { # $1 = stamp, $2 = now
+  local t=""
+  [ -f "$1" ] && ! [ -L "$1" ] || return 1
+  { IFS= read -r t < "$1"; } 2>/dev/null
+  case "$t" in ''|*[!0-9]*) return 1 ;; esac
+  [ "${#t}" -le 12 ] || return 1
+  t=$(( 10#$t ))
+  [ "$t" -le "$2" ] || return 1
+  printf '%s\n' "$t"
+}
+# Print line 2 when it has its shape, else class=unknown len=0.
+gate_refused_what() { # $1 = stamp
+  local w="" _
+  [ -f "$1" ] && ! [ -L "$1" ] && { { IFS= read -r _ && IFS= read -r w; } < "$1"; } 2>/dev/null
+  [[ $w =~ ^class=[a-z-]{1,40}\ len=[0-9]{1,9}$ ]] || w="class=unknown len=0"
+  printf '%s\n' "$w"
+}
+# Write a stamp. 1 when it cannot be written (a folder in its place). The dot before
+# the temporary name keeps it out of each glob over the session's markers.
+gate_refused_write() { # $1 = stamp, $2 = first refusal epoch, $3 = "class=... len=..."
+  local tmp="${1%/*}/.${1##*/}.tmp.$$"
+  [ -L "$1" ] && rm -f "$1" 2>/dev/null
+  if [ ! -d "$1" ] && { printf '%s\n%s\n' "$2" "$3" > "$tmp" && mv -f "$tmp" "$1"; } 2>/dev/null; then
+    return 0
+  fi
+  rm -f "$tmp" 2>/dev/null
+  return 1
+}
+
+# <sid>.gate-released.<key> (I-1485): the gate released the request with that key, so
+# the session's tools pass. The same two lines as the stamp: since when the request
+# was held or its sends refused, and what the last refusal saw. The sweep reads it
+# with the two readers above and tells people.
+
+# Print the paths of a session's markers <sid>.<kind>.<key>, one per line, for each
+# given kind. A key is a plain number right after the kind; any other name is not a
+# marker, and no loop over the markers may touch it.
+gate_markers() { # $1 = state dir, $2 = sid, $3... = kinds
+  local dir=$1 sid=$2 k f
+  shift 2
+  for k in "$@"; do
+    for f in "$dir/$sid.$k".*; do
+      case "${f#"$dir/$sid.$k."}" in ''|*[!0-9]*) continue ;; esac
+      printf '%s\n' "$f"
+    done
+  done
+}
+
 # Remove a stale request without ever deleting a valid one. Judging then rm'ing is
 # a race: between the two, the session can land a new handoff pointer (or file a
 # new request), and a plain rm would destroy it. So: claim the file with an atomic

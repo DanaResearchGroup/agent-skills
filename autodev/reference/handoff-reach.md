@@ -58,6 +58,13 @@ The implementation follows this order:
    `<sid>.unreachable` exists for a herdr binding, step 6 owns the request and
    the Stop gets the `AskUserQuestion` instruction instead, without the
    fallback's arming or threshold conditions.
+   No notice of this hook follows another one of its own directly (I-1485):
+   each block is recorded in `<sid>.stop-block`, and the next Stop takes the
+   record away. When that Stop has `stop_hook_active: true`, our own block
+   continued the turn, so it is silent, starts the watchers and logs one
+   `STOP silent` line. This holds for the step 6 notice too. A block whose
+   record cannot be written is given all the same, with one `WARN` line: its
+   receipt would keep it from coming again.
 
 6. The PreToolUse handoff gate (`cc-handoff-gate.sh`) stands down while
    `<sid>.unreachable` exists for a herdr binding, as it does with no pane: a
@@ -77,16 +84,16 @@ The implementation follows this order:
    turn ends with no question after the notice, the next Stop repeats it once;
    after a question, or after the repeat, Stops are silent. The user sees at
    most the question, never the step 5 prose. A Persona seat (working folder
-   under `~/Persona/<name>/`, the test `threshold-lib.sh` uses for the 200k
-   line) is the exception. It runs unattended, and an open menu is the cover
-   that parks it and holds its lane messages. Its notice says not to call
-   `AskUserQuestion` and to end its turn. Its Stop is never blocked: the Stop
+   under `~/Persona/<name>/`, or the session that the lane registry names, the
+   test `threshold-lib.sh` uses for the 200k line) is the exception. It runs
+   unattended, and an open menu is the cover that parks it and holds its lane
+   messages. Its notice says not to call `AskUserQuestion` and to end its turn. Its Stop is never blocked: the Stop
    claims the notice silently and launches the watcher, and step 7's alert
    reaches a person if the pane stays unreachable, for every reason in the
    flag (covered screen, ownership, missing or detached pane, unproved
-   presence). The sweep judges a Persona seat from `<sid>.workdir` alone, so
-   the gate writes the hook's cwd there when the file is missing. Each time
-   the gate spares a Persona seat the menu it touches `<sid>.spared`, the
+   presence). The sweep judges a Persona seat from `<sid>.workdir` and
+   the registry, so the gate writes the hook's cwd there when the file is
+   missing. Each time the gate spares a Persona seat the menu it touches `<sid>.spared`, the
    proof step 7 needs that the seat was alive while its flag stood. The flag is not compared with the request's mtime: it is
    written once per episode, so it usually predates the request. For an
    ownership, no-pane or pane-gone refusal, a successful herdr reachability
@@ -105,11 +112,29 @@ The implementation follows this order:
    (step 7). That gating is bounded: it ends at the compaction, at the flag
    clearing, or 10 minutes (`AUTODEV_GATE_BOUND`) after the first call it
    held the request, measured from the epoch in `<sid>.gate-bound.<key>`, a
-   stamp only the gate writes. At the bound the gate logs one `GATE-RELEASE`
-   line, sends the same covered-pane Slack line (`alert-lib.sh`, one per
-   episode, shared with the sweep through `<sid>.covered-alert`), and lets
+   stamp only the gate writes. At the bound the gate releases the request: it
+   writes `<sid>.gate-released.<key>`, logs one `GATE-RELEASE` line, and lets
    tools pass for that request. The tmux path never clears the flag, so a
    tmux-only binding ignores it.
+   A second bound holds on every pane (I-1485). When the send guard refuses a
+   send while a request is pending, for whatever reason, the watcher writes
+   `<sid>.gate-refused.<key>`: the time of the first refusal for that request,
+   then the class and length of the last one. 15 minutes after the first
+   refusal (`AUTODEV_GATE_REFUSED_BOUND`, 900) with no compaction, the gate
+   releases the request in the same way. The request stays filed and the
+   watcher goes on trying. A landed send ends the count, and a new request has
+   its own. A pane that is only busy refuses no send: that session stays gated
+   until its turn ends.
+   The gate itself tells nobody: a tool call must not wait for a lock or a
+   send. The claim file holds since when the request was held or refused, and
+   the class and length of the last refusal. The next sweep finds the claim of
+   a pending request and sends one Slack line and one lane line to
+   `persona:method`, through its compact-wait notice (one per request, in
+   `<sid>.compact-wait-alert`, failed sends retried), so a claim that lost its
+   log line still reaches a person. After the first bound the pane is covered,
+   and step 7's alert is the same matter: a route that carried one of the two
+   notices does not carry the other. As a rule that alert goes first, since
+   the cover is older than the release, and nothing more is sent.
 
 7. A covered pane keeps its handoff queued, and a stuck seat is made loud.
    The watcher never types under a menu or overlay. On a dialog refusal or a

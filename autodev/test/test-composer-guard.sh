@@ -490,9 +490,20 @@ assert_eq "neither send typed anything" "$(typed)" ""
 sandbox_rm
 
 echo "== G12: #155's status shapes hold only their own shape (P2, P3) =="
-# Prose before or after the /goal marker or the shells mode row, under an empty
-# box, is a draft-like row the guard has not seen: it refuses. Widening the
-# standalone /goal pattern to "◎ /goal .*" turns the first case red.
+# Prose before or after the /goal marker or the shells mode row is a row the guard
+# has not seen. Beside a known row it does not matter (I-1485), so each such row
+# stands alone under the box here: it proves nothing, and the box refuses.
+# Widening the standalone /goal pattern to "◎ /goal .*" turns the first case red.
+alone() { # the screen on stdin with one row under its box: the piece that holds $1
+  T=$1 python3 -c '
+import os, re, sys
+rows = sys.stdin.read().splitlines()
+low = max(i for i, r in enumerate(rows) if r.startswith("───"))
+pieces = [p for r in rows[low + 1:] for p in re.split(r"\s{24,}", r) if os.environ["T"] in p]
+print("\n".join(rows[:low + 1] + ["  " + pieces[0].strip()]))'
+}
+SR="composer-clear: refused class=status-row"
+cls() { lb_err --region --exact-spaces "$@" | sed 's/ len=.*//'; }   # the refusal, without its length
 goal_row() { # $1 = sed expression on the status row of composer-clear-goal
   sed "s|$1|" "$FX/composer-clear-goal.txt"
 }
@@ -501,15 +512,17 @@ for case in '◎ /goal active (5d)$|◎ /goal active (5d) and some prose' \
             '\[primary\] *◎|[primary] and some prose ◎' \
             '◎ /goal active (5d)$|◎ /goal active (5d)  and more' ; do
   assert_eq "prose with the /goal marker refuses: ${case#*|}" \
-    "$(goal_row "$case" | lb --exact-spaces)" 1
+    "$(goal_row "$case" | alone "${case##*[|\]]}" | cls)" "$SR"
 done
 shell_row() { sed "s|$1|" "$FX/composer-clear-goal-shell.txt"; }
 for case in '↓ to manage$|↓ to manage and some prose' \
             '⏵⏵ auto mode on · 1 shell|some prose ⏵⏵ auto mode on · 1 shell' \
             '· 1 shell ·|· 1 shell and prose ·'; do
   assert_eq "prose with the shells mode row refuses: ${case#*|}" \
-    "$(shell_row "$case" | lb --exact-spaces)" 1
+    "$(shell_row "$case" | alone "${case#*|}" | cls)" "$SR"
 done
+assert_eq "control: a known row alone under the box reads empty" \
+  "$(goal_row 'x|x' | alone '◎ /goal' | lb --exact-spaces)" 0
 assert_eq "control: the /goal fixture reads empty" "$(lb --exact-spaces < "$FX/composer-clear-goal.txt")" 0
 assert_eq "control: the shells fixture reads empty" \
   "$(lb --exact-spaces < "$FX/composer-clear-goal-shell.txt")" 0
@@ -528,7 +541,7 @@ gn="$FX/composer-live-goal-notice.txt"
 for case in 'tokens · ◎|tokens and prose · ◎' '(5d)$|(5d) and prose' \
             'new task?|some prose new task?' 'tokens · ◎|tokens · · ◎'; do
   assert_eq "prose with the joined notice and /goal marker refuses: ${case#*|}" \
-    "$(sed "s|$case|" "$gn" | lb --exact-spaces)" 1
+    "$(sed "s|$case|" "$gn" | alone "${case#*|}" | cls)" "$SR"
 done
 assert_eq "the joined notice alone, without the marker, still reads empty" \
   "$(sed 's| · ◎ /goal active (5d)$||' "$gn" | lb --exact-spaces)" 0
@@ -546,12 +559,13 @@ assert_eq "the credits screen writes no refusal" \
 assert_eq "a draft of the notice's words refuses as box text" \
   "$(twin composer-live-credits "$NOTICE" | lb_err --region --harness claude --exact-spaces)" \
   "composer-clear: refused class=box-text len=${#NOTICE}: text in the composer (length ${#NOTICE})"
-# An unknown word of the same length, or a near miss, in the notice's place.
+# An unknown word of the same length, or a near miss, in the notice's place, alone
+# under the box (alone, G12).
 for word in "xxxxxxxxxxxxxxxxxxxxxxx" "Now using usage dollars" "now using usage credits" \
             "Now using usage credits!" "Now  using usage credits" "Now using usage credits and prose" \
             "some prose Now using usage credits"; do
   assert_eq "an unknown status segment refuses: $word" \
-    "$(sed "s|$NOTICE\$|$word|" "$cr" | lb_err --region --harness claude --exact-spaces)" \
+    "$(sed "s|$NOTICE\$|$word|" "$cr" | alone "$word" | lb_err --region --harness claude --exact-spaces)" \
     "composer-clear: refused class=status-row len=${#word}: a row under the composer that is not a known status row (length ${#word}); $SR_WORDS"
 done
 # Pad spaces before the notice: under 24 keep it glued to the status line, the
@@ -563,8 +577,8 @@ for pad in 1 23 24; do
   assert_eq "pad $pad before the notice: empty composer reads empty" \
     "$(printf '%s' "$glued" | lb --region --harness claude --exact-spaces)" 0
   assert_eq "pad $pad before the notice: prose glued after it refuses" \
-    "$(printf '%s' "$glued" | sed "s|$NOTICE\$|$NOTICE and prose|" |
-       lb --region --harness claude --exact-spaces)" 1
+    "$(printf '%s' "$glued" | sed "s|$NOTICE\$|$NOTICE and prose|" | alone "and prose" |
+       cls --harness claude)" "$SR"
 done
 # Beside the /goal marker, joined by " · " as the "new task?" notice is
 # (I-1046): split off or glued, it reads empty; prose in the joint refuses.
@@ -576,7 +590,7 @@ for pad in 3 30; do
        lb --region --harness claude --exact-spaces)" 0
   assert_eq "pad $pad: prose between the notice and the marker refuses" \
     "$(sed "s|\[!primary\] *$NOTICE\$|[!primary]$sp$NOTICE · prose · $GOALM|" "$cr" |
-       lb --region --harness claude --exact-spaces)" 1
+       alone "· prose ·" | cls --harness claude)" "$SR"
 done
 
 echo "== G14: a raw model id in the status row's model place is a status row =="
@@ -614,16 +628,18 @@ for id in 'claude-opus-5-6[1m]' 'claude-opus-5-6'; do
     "$(with_id "$lg" "$id" | sed $'s/^❯ $/❯ half a sentence/' |
        lb_err --region --exact-spaces | sed 's/ len=.*//')" "composer-clear: refused class=box-text"
 done
-# A person's text on a row under the box: it holds the id, or starts like the
-# status line and goes on in prose. Each is still a row of typed text.
+# A person's text on a row at column 0 under the box, which holds the id.
 under=$(tail -n 2 "$FX/composer-clear-a.txt" | head -n 1)   # its status row
-for row in "see claude-opus-5-6 for this" "claude-opus-5-6" "claude-opus-5-6 210.4k" \
-           "${under/Opus/claude-opus-5-6} and then some prose" \
+for row in "see claude-opus-5-6 for this" "claude-opus-5-6" "claude-opus-5-6 210.4k"; do
+  assert_eq "a typed row under the box refuses: $row" \
+    "$({ cat "$FX/composer-clear-a.txt"; printf '%s\n' "$row"; } | cls)" "$SR"
+done
+# A row that starts like the status line and goes on in prose is no status row.
+for row in "${under/Opus/claude-opus-5-6} and then some prose" \
            "${under/Opus 210.4k (21.0%)/claude-opus-5-6 is the one I want}" \
            "${under/Opus/claude-opus-5-6 and prose}"; do
-  assert_eq "a typed row under the box refuses: $row" \
-    "$({ cat "$FX/composer-clear-a.txt"; printf '%s\n' "$row"; } | lb_err --region --exact-spaces |
-       sed 's/ len=.*//')" "composer-clear: refused class=status-row"
+  assert_eq "such a row alone under the box refuses: $row" \
+    "$({ cat "$FX/composer-clear-a.txt"; printf '%s\n' "$row"; } | alone "$row" | cls)" "$SR"
 done
 assert_eq "control: composer-clear-a's status row with the id reads empty" \
   "$(with_id "$FX/composer-clear-a.txt" claude-opus-5-6 | lb --region --exact-spaces)" 0
@@ -632,9 +648,8 @@ for id in 'Claude-Opus-5-6' 'claude-Opus-5-6' 'CLAUDE-OPUS-5-6' 'claude opus 5 6
           'claude-opus-5-6 [1m]' 'claude-opus-5-6[1m][1m]' 'claude-opus-5-6[1M]' 'claude-' \
           'claude-opus_5_6'; do
   assert_contains "$id: the variant is placed" "$(with_id "$lg" "$id")" "⟩  $id 420.6k"
-  assert_eq "a variant of the id refuses: $id" \
-    "$(with_id "$lg" "$id" | lb_err --region --exact-spaces | sed 's/ len=.*//')" \
-    "composer-clear: refused class=status-row"
+  assert_eq "a variant of the id refuses, its row alone under the box: $id" \
+    "$(with_id "$lg" "$id" | alone "⟩  $id 420.6k" | cls)" "$SR"
 done
 # The id is bounded (I-1198): a letter after "claude-", and at most 64
 # characters without its bracket suffix.
@@ -646,9 +661,8 @@ for id in "$id64" "${id64}[1m]"; do
 done
 for id in "$id65" "${id65}[1m]" 'claude-5-6' 'claude-.opus-5-6' 'claude--opus-5-6'; do
   assert_contains "$id: the bad id is placed" "$(with_id "$lg" "$id")" "⟩  $id 420.6k"
-  assert_eq "a bad id refuses: $id" \
-    "$(with_id "$lg" "$id" | lb_err --region --exact-spaces | sed 's/ len=.*//')" \
-    "composer-clear: refused class=status-row"
+  assert_eq "a bad id refuses, its row alone under the box: $id" \
+    "$(with_id "$lg" "$id" | alone "⟩  $id 420.6k" | cls)" "$SR"
 done
 
 echo "== G16: every background-work label of the harness is a status row (I-1198) =="
@@ -708,9 +722,8 @@ for row in "${A}2 background tasks$M please" "${A}2 background tasks please$M" \
            "${A}◆ 1 cloud session$M" "⏵⏵ some mode on · 2 background tasks$M" \
            "${A}2 background tasks · ↓ to stop"; do
   assert_contains "the row is placed: $row" "$(bg_row "$row")" "  $row"
-  assert_eq "an unknown row refuses as a status row: $row" \
-    "$(bg_row "$row" | lb_err --exact-spaces | sed 's/ len=.*//')" \
-    "composer-clear: refused class=status-row"
+  assert_eq "an unknown row alone under the box refuses as a status row: $row" \
+    "$(bg_row "$row" | alone "  $row" | cls)" "$SR"
 done
 
 echo "== G18: the footer's pull-request segment is part of the mode row (I-1204) =="
@@ -771,9 +784,8 @@ for row in "PR #123" "MR !45" "← for agents" "gh auth login for PR status" \
            "$C · ← 100 agents" "$C · ← 0 done" "$C · ← 100 done" "$C · ← done" \
            "$N · ← for agents" "⏵⏵ some mode on · PR #123 · 4 shells$M"; do
   assert_contains "the row is placed: $row" "$(bg_row "$row")" "  $row"
-  assert_eq "an unknown row refuses as a status row: $row" \
-    "$(bg_row "$row" | lb_err --exact-spaces | sed 's/ len=.*//')" \
-    "composer-clear: refused class=status-row"
+  assert_eq "an unknown row alone under the box refuses as a status row: $row" \
+    "$(bg_row "$row" | alone "  $row" | cls)" "$SR"
 done
 
 echo "== G17: Claude's context notices at the right end of the status row (I-1198) =="
@@ -826,9 +838,8 @@ for n in "101% context used" "58 context used" "58.5% context used" "058% contex
   for pad in 1 30; do
     sp=$(printf '%*s' "$pad" '')
     assert_contains "pad $pad: the row is placed: $n" "$(cn_row "$n" "$sp")" "[!primary]$sp$n"
-    assert_eq "pad $pad: an unknown notice refuses as a status row: $n" \
-      "$(cn_row "$n" "$sp" | lb_err --region --harness claude --exact-spaces | sed 's/ len=.*//')" \
-      "composer-clear: refused class=status-row"
+    assert_eq "pad $pad: an unknown notice, its row alone, refuses as a status row: $n" \
+      "$(cn_row "$n" "$sp" | alone "$n" | cls --harness claude)" "$SR"
   done
 done
 
@@ -877,7 +888,7 @@ sandbox_rm
 # mode row. NM is what the guard sees of it once the padding is split off.
 SN="$SL$(printf '%*s' 99 '')◎ /goal active (13d)"
 NM="◎ /goal active (13d)  $MR"
-jv() { gv "$RL" "$PR" "$RL" "$SL" "  $1"; }   # an empty box over the status row, then row $1
+jv() { gv "$RL" "$PR" "$RL" "  $1"; }   # an empty box over row $1 alone
 assert_eq "notice + mode row" "$(gv "$RL" "$PR" "$RL" "$SN  $MR")" clear
 assert_eq "both joints on one screen" "$(gv "$RL" "$PR" "$RL$SN  $MR")" clear
 assert_eq "status row + mode row, no notice" "$(gv "$RL" "$PR" "$RL" "$SL  $MR")" clear
@@ -906,7 +917,9 @@ assert_eq "a one-word draft" "$(gv "$RL" "${PR}draft" "$RL$SL" "$MR")" box-text
 assert_eq "a draft of spaces alone" "$(gv "$RL" "$PR   " "$RL$SL" "$MR")" box-space
 assert_eq "a draft of a tab alone" "$(gv "$RL" "$PR"$'\t' "$RL$SL" "$MR")" box-space
 assert_eq "a draft of a newline alone" "$(gv "$RL" "$PR" "  " "$RL$SL" "$MR")" box-space
-assert_eq "an unknown row glued to the rule" "$(gv "$RL" "$PR" "$RL   some words" "$MR")" status-row
+assert_eq "an unknown row glued to the rule, alone" "$(gv "$RL" "$PR" "$RL   some words")" status-row
+assert_eq "an unknown row glued to the rule, over the mode row" \
+  "$(gv "$RL" "$PR" "$RL   some words" "$MR")" clear
 assert_eq "an open dialog under a glued rule" \
   "$(gv "$RL Bash command" "   make demo" " Do you want to proceed?" " ❯ 1. Yes" "   2. No" " Esc to cancel")" no-box
 assert_eq "a menu inside the box" "$(gv "$RL" " ❯ 1. Yes" "   2. No" "$RL$SL" "$MR")" no-box
@@ -1199,6 +1212,437 @@ assert_eq "draft: the upper rule run into a row, after a full row of wide charac
 assert_eq "two full rows of rule signs over a command are no edge" \
   "$(gv "$IND$IND" "$RL" "${C2[@]}" "${BOX[@]}")" clear
 
+echo "== G23: the box decides, not the rows under it (I-1485) =="
+# While background agents run, Claude Code 2.1.332 draws a list of them under the
+# mode row. No row of it is known, so the seat was refused for over an hour. Now an
+# empty box with a known row first or second under it is the live composer, and the
+# other rows matter only when they can be another composer or a dialog.
+WK='  ⏵⏵ auto mode on · 2 background tasks · esc to interrupt · ↓ to manage'   # not a known row
+agents() { # $1 = how many agents run, $2 = the seconds on the clock; a window of 5, as drawn
+  local i
+  [ "$1" -gt 0 ] || return 0
+  printf '\n  ● main\n'
+  for i in $(seq "$(( $1 < 5 ? $1 : 5 ))"); do
+    printf '  ◯ helper-%s  Read the notes%s%ss · ↓ %s.5k tokens\n' "$i" "$(sp 120)" "${2:-6}" "$(( ${2:-6} + i ))"
+  done
+  [ "$1" -le 5 ] || printf ' ↓ %s more\n' "$(( $1 - 5 ))"
+}
+# The verdict on a box that holds the rows $2..., over the rows of the array named $1.
+under() { local -n rows_=$1; gv "$RL" "${@:2}" "$RL" "${rows_[@]}"; }
+# An empty box is clear, and each kind of draft in it refuses with its class.
+box_cases() { # $1 = what stands under the box, $2 = the name of the array of its rows
+  assert_eq "$1: an empty composer" "$(under "$2" "$PR")" clear
+  assert_eq "$1: a draft of one letter" "$(under "$2" "${PR}x")" box-text
+  assert_eq "$1: a draft of two rows" "$(under "$2" "${PR}one" "  two")" box-text
+  assert_eq "$1: a draft of a blank row" "$(under "$2" "$PR" "  ")" box-space
+  assert_eq "$1: a draft of a tab" "$(under "$2" "$PR"$'\t')" box-space
+}
+for n in 0 1 5 12; do
+  mapfile -t U < <(printf '%s\n' "$SL$RN" "$WK"; agents "$n")
+  box_cases "$n agents" U
+done
+mapfile -t U < <(printf '%s\n' "$SL" "$MR" "  ● main"; for i in $(seq 12); do
+  printf '  ◯ helper-%s  Read the notes%s6s · ↓ 35.5k tokens\n' "$i" "$(sp 120)"; done)
+box_cases "12 agent rows with no window" U
+mapfile -t U < <(printf '%s\n' "$SL" "$MR"; for i in $(seq 40); do printf '  row %s\n' "$i"; done)
+assert_eq "more rows than the harness can draw there: no box" "$(under U "$PR")" no-box
+# One unknown row of each length the refusal log held, first, between and last.
+WORDS=$(printf 'amber birch cedar dunes %.0s' $(seq 7))
+for n in 50 55 6 117 59 16 39 103 60 102 58 118 116 100 70 140 108; do
+  row="  ${WORDS:0:$((n - 1))}z"
+  assert_eq "the row holds $n characters" "$(( ${#row} - 2 ))" "$n"
+  U=("$SL" "$row" "$MR"); box_cases "an unknown row of $n characters" U
+  assert_eq "a row of $n characters over the mode row alone" "$(gv "$RL" "$PR" "$RL" "$row" "$MR")" clear
+  assert_eq "a row of $n characters last" "$(gv "$RL" "$PR" "$RL" "$SL" "$MR" "$row")" clear
+done
+# The proof is a known row, first or second under the box.
+assert_eq "no row under the box" "$(gv "$RL" "$PR" "$RL")" status-row
+assert_eq "no row under the box: its length is 0" "$(gs "$RL" "$PR" "$RL" | lb_err | sed 's/:  *a row.*//')" \
+  "composer-clear: refused class=status-row len=0"
+mapfile -t U < <(agents 2)
+assert_eq "an old box with an agent list under it and no status row" "$(under U "$PR")" status-row
+assert_eq "the refusal names the first unknown row's length" \
+  "$(gs "$RL" "$PR" "$RL" "${U[@]}" | lb_err | sed 's/.*\(len=[0-9]*\):.*/\1/')" len=6
+assert_eq "a known row only third" "$(gv "$RL" "$PR" "$RL" "  one" "  two" "$MR")" status-row
+# A row that can be another composer, a dialog or another agent's view.
+for row in "  ◯ ❯ helper" "❯ ● main" "  ❯ ◯ helper  Read" "  › Ask" "  a word › Ask" "❯ draft" \
+           "   1. Go on" "   2. No" "  10. Other" "  ◯ main" "  ◯ main                          ↑ 2 more" \
+           "  $DR" "  ──── seat ─" "  a ─── b" "● Done." "later output" $'\tword' "$NBSP word" "  Esc to cancel" \
+           "  Enter to select · ↑/↓ to navigate" "  enter to confirm" "  Tab to amend" \
+           "  Press Enter to continue" "  Go on? (y/n)" "  Go on? [Y/n]" \
+           "  search prompts: fix the" "  no matching prompt: fix the" "  Pasting…" "  Press Ctrl-C again to exit" \
+           "  Press Ctrl-C again to detach (session keeps running)" "  listening…" "  keep holding…" \
+           "  -- VISUAL LINE -- ⏵⏵ auto mode on" "  ⏵⏵ auto mode on · 2 background tasks · enter to view tasks" \
+           "  ↑/↓ to select · enter to view · x to stop" "  ⏵⏵ auto mode on · draft stashed"; do
+  assert_eq "a row that can be a composer or a dialog, last: $row" \
+    "$(gv "$RL" "$PR" "$RL" "$SL" "$MR" "$row")" status-row
+  assert_eq "the same between the known rows: $row" \
+    "$(gv "$RL" "$PR" "$RL" "$SL" "$row" "$MR")" status-row
+done
+assert_eq "a rule at column 0 under the box" "$(gv "$RL" "$PR" "$RL" "$SL" "$MR" "$RL")" no-box
+assert_eq "a short rule at column 0 under the box" "$(gv "$RL" "$PR" "$RL" "$SL" "$MR" "$DR")" no-box
+assert_eq "a row at column 0, glued to a padded row before it" \
+  "$(gv "$RL" "$PR" "$RL" "$SL$(sp $((219 - ${#SL})))later output" "$MR")" status-row
+assert_eq "control: the right end of such a row" \
+  "$(gv "$RL" "$PR" "$RL" "$SL$(sp 60)later output" "$MR")" clear
+assert_eq "a dialog with numbered options under an old box" \
+  "$(gv "$RL" "$PR" "$RL" "$SL" "$MR" "" " Do you want to proceed?" "   1. Go on" "   2. Stop")" status-row
+assert_eq "a dialog with its rule and cursor under an old box" \
+  "$(gv "$RL" "$PR" "$RL" "$SL" "$MR" "$RL" " Bash command" " ❯ 1. Yes" "   2. No" " Esc to cancel")" no-box
+# A narrow pane wraps such words over two rows, or three.
+for pair in "search|prompts: fix the" "no matching|prompt: fix the" "no|matching prompt: fix the" \
+            "↑/↓ to select · enter to|view · x to stop" "Enter|to confirm" "Enter to|select · ↑/↓ to navigate" \
+            "Esc to|cancel" "Tab|to amend" "Press Enter to|continue" "Press Ctrl-C|again to exit now" \
+            "Press Ctrl-C again to|detach (session keeps running)" "keep|holding…" "--|VISUAL LINE --" \
+            "⏵⏵ auto mode on · draft|stashed"; do
+  assert_eq "wrapped words, last: $pair" \
+    "$(gv "$RL" "$PR" "$RL" "$SL" "$MR" "  ${pair%|*}" "  ${pair#*|}")" status-row
+  assert_eq "wrapped words with a known row between: $pair" \
+    "$(gv "$RL" "$PR" "$RL" "$SL" "  ${pair%|*}" "$MR" "  ${pair#*|}")" status-row
+done
+assert_eq "words wrapped over three rows" \
+  "$(gv "$RL" "$PR" "$RL" "$SL" "$MR" "  Press Enter" "  to" "  continue")" status-row
+assert_eq "wrapped words: the length is that of the row where they start" \
+  "$(gs "$RL" "$PR" "$RL" "$SL" "$MR" "  other words" "  search" "  prompts: x" | lb_err | sed 's/.*\(len=[0-9]*\):.*/\1/')" len=6
+assert_eq "control: two rows whose joint makes none of the words" \
+  "$(gv "$RL" "$PR" "$RL" "$SL" "$MR" "  search" "  the notes" "  to enter")" clear
+# A whole copy of the screen: in a tool's output, in a draft, in the conversation.
+mapfile -t COPY < <(printf '%s\n' "$RL" "$PR" "$RL" "$SL$RN" "$WK"; agents 2)
+assert_eq "a copy in a tool's output, the real composer holds a draft" \
+  "$(gv "● Bash(cat screen)" "  ⎿  ${COPY[0]}" "${COPY[@]/#/     }" "" "$RL" "${PR}draft" "$RL" "$SL" "$MR")" box-text
+assert_eq "a copy in a tool's output, the real composer is empty" \
+  "$(gv "● Bash(cat screen)" "  ⎿  ${COPY[0]}" "${COPY[@]/#/     }" "" "$RL" "$PR" "$RL" "$SL" "$MR")" clear
+assert_eq "a copy in a tool's output, a dialog hides the composer" \
+  "$(gv "● Bash(cat screen)" "  ⎿  ${COPY[0]}" "${COPY[@]/#/     }" "" "$RL" " Bash command" " ❯ 1. Yes" "   2. No")" no-box
+assert_eq "a copy in a draft" "$(gv "$RL" "${PR}see" "${COPY[@]/#/  }" "$RL" "$SL" "$MR")" box-text
+assert_eq "a copy in a draft, its first row empty" "$(gv "$RL" "$PR" "${COPY[@]/#/  }" "$RL" "$SL" "$MR")" box-text
+assert_eq "a short copy in a draft" "$(gv "$RL" "${PR}see" "  $DR" "  ❯" "  $DR" "  $MR" "$RL" "$SL" "$MR")" box-text
+assert_eq "an older box with an agent list, a reply, then a draft" \
+  "$(gv "${COPY[@]}" "● Reply." "$RL" "${PR}draft" "$RL" "$SL" "$MR")" box-text
+assert_eq "an older box with an agent list, a reply, no composer" "$(gv "${COPY[@]}" "● Reply.")" status-row
+# limit-banner.py's words of a dialog are mux-lib.sh's.
+assert_eq "each word of MUX_AWAIT_FOOTER_RE is in the reader's pattern" "$(
+  # shellcheck disable=SC1091
+  re=$(. "$SKILL_DIR/bin/mux-lib.sh"; printf '%s' "$MUX_AWAIT_FOOTER_RE")
+  python3 -B -c '
+import re, sys
+src = open(sys.argv[1], encoding="utf-8").read()
+src = re.search(r"^FOREIGN_WORDS = .*?\)\"\)$", src, re.M | re.S).group(0)
+words = sys.argv[2].split("|")
+print(len(words) > 5, [w for w in words if w not in src])' "$SKILL_DIR/bin/limit-banner.py" "$re")" "True []"
+
+# Through the send guard, two reads 30 s apart.
+seat() { gs "$RL" "$1" "$RL" "${SL/0a1b2c3d/$SID}$RN" "$WK"; agents "${@:2}"; }   # $1 prompt row, then agents' arguments
+two_reads() { # $1 = the second screen's file content; prints the send's answer, then what was typed
+  setup claude; seat "$PR" 2 6 > "$SB/herdr/screen.txt"
+  printf '%s\n' "$1" > "$SB/herdr/later.txt"; later_at_wait
+  out=$(send herdr mux_send_line /handoff)
+  printf '%s|%s' "${out%% *}" "$(typed)"
+  sandbox_rm
+}
+assert_eq "two reads, the same screen: the send goes" "$(two_reads "$(seat "$PR" 2 6)")" "0|RUN /handoff"
+assert_eq "two reads, another clock and other token counts: the send goes" \
+  "$(two_reads "$(seat "$PR" 2 36)")" "0|RUN /handoff"
+assert_eq "two reads, one agent ended: the send goes" "$(two_reads "$(seat "$PR" 1 36)")" "0|RUN /handoff"
+assert_eq "two reads, all agents ended: the send goes" "$(two_reads "$(seat "$PR" 0)")" "0|RUN /handoff"
+assert_eq "two reads, a letter typed between them: refused" "$(two_reads "$(seat "${PR}x" 2 36)")" "3|"
+assert_eq "two reads, a blank row typed between them: refused" \
+  "$(two_reads "$(seat "$PR"$'\n  ' 2 36)")" "3|"
+assert_eq "two reads, the cursor in the agent list at the second: refused" \
+  "$(two_reads "$(seat "$PR" 2 36 | sed 's/^  ● main/❯ ● main/')")" "3|"
+assert_eq "two reads, a mode key with a known mode row: refused" "$(
+  setup claude; seat "$PR" 2 6 | sed 's/ · esc to interrupt//' > "$SB/herdr/screen.txt"
+  sed 's/auto mode on/plan mode on/' "$SB/herdr/screen.txt" > "$SB/herdr/later.txt"; later_at_wait
+  out=$(send herdr mux_send_line /handoff); printf '%s|%s' "${out%% *}" "$(typed)"; sandbox_rm)" "3|"
+assert_eq "two reads, a mode key with an unknown mode row: refused" \
+  "$(two_reads "$(seat "$PR" 2 36 | sed 's/auto mode on/plan mode on/')")" "3|"
+assert_eq "two reads, a mode key that leaves no mode in the unknown row: refused" \
+  "$(two_reads "$(seat "$PR" 2 36 | sed 's/⏵⏵ auto mode on · //')")" "3|"
+assert_eq "two reads, a vim key with an unknown mode row: refused" \
+  "$(two_reads "$(seat "$PR" 2 36 | sed 's/⏵⏵ auto mode on/-- INSERT -- &/')")" "3|"
+assert_eq "two reads, another count of tasks in the unknown mode row: the send goes" \
+  "$(two_reads "$(seat "$PR" 2 36 | sed 's/2 background tasks/1 background task/')")" "0|RUN /handoff"
+# The mode row glued to a status row that a notice fills to the pane's edge: 220
+# columns, of which the red sign takes two.
+region() { gs "$RL" "$PR" "$RL" "$@" | python3 "$SKILL_DIR/bin/limit-banner.py" --composer-clear --region --exact-spaces 2>&1; }
+FULL="$SL$(sp $(( 219 - ${#SL} - ${#GOALM} )))$GOALM"
+a=$(region "$FULL$WK" "  ● main"); b=$(region "$FULL${WK/auto/plan}" "  ● main")
+assert_contains "a glued unknown mode row: its mode is in the region" "$a" "⏵⏵ auto mode on"
+assert_contains "and the other mode at the second read" "$b" "⏵⏵ plan mode on"
+assert_not_contains "but not the rest of that row" "$a" "background tasks"
+a=$(region "$SL" "$MR" "  ◯ helper  Read the notes$(sp 60)6s · ↓ 7.5k tokens")
+assert_eq "a third row is not in the region" "$a" "$(region "$SL" "$MR")"
+region_glued() { gs "$RL" "$PR" "$RL$SL" "$@" | python3 "$SKILL_DIR/bin/limit-banner.py" --composer-clear --region --exact-spaces 2>&1; }
+assert_eq "nor with the status row glued to the lower rule" "$(region_glued "$WK" "  ● main")" "$(region_glued "$WK")"
+assert_contains "whose mode row is in it" "$(region_glued "$WK" "  ● main")" "⏵⏵ auto mode on"
+assert_eq "nor with a status row indented by 5" "$(region "  $SL" "$WK" "  ● main")" "$(region "  $SL" "$WK")"
+a=$(region "$MR" "  ◯ helper  Read the notes$(sp 60)6s · ↓ 7.5k tokens")
+assert_not_contains "a second row gives no clock" "$a" "6s"
+# A word in an unknown row reaches no output, clear or refused.
+MK=quartzfinch
+out=$(gs "$RL" "$PR" "$RL" "$SL" "$MR" "  ◯ helper  $MK" | python3 "$SKILL_DIR/bin/limit-banner.py" \
+      --composer-clear --region --exact-spaces 2>&1); rc=$?
+assert_eq "an agent row with a marker word: clear" "$rc" 0
+assert_not_contains "the region does not hold the word" "$out" "$MK"
+out=$(gs "$RL" "$PR" "$RL" "  ◯ helper  $MK" | python3 "$SKILL_DIR/bin/limit-banner.py" \
+      --composer-clear --region --exact-spaces 2>&1); rc=$?
+assert_eq "the same with no known row: refused" "$rc" 1
+assert_not_contains "the refusal does not hold the word" "$out" "$MK"
+
+echo "== G24: a row glued to the end of a full row is a row (I-1485) =="
+# The unwrapped read joins two rows when the first one fills the pane. "◯ main", a
+# numbered option and text at column 0 were looked for only at the start of the
+# string, so behind a full mode row each of them passed.
+fill() { # $1 cut, or filled with words, to $3 - $2 columns, then $2 blanks: a full row of a pane $3 wide
+  local r="$1 $WORDS$WORDS"
+  printf '%sz%*s' "${r:0:$(( $3 - $2 - 1 ))}" "$2" ''
+}
+# The reader itself on made-up screens, many in one process. $1 names what it prints:
+#   glued  one line for each row in front and each marker behind it: the panes and
+#          counts of blanks at which the reader accepts the screen
+#   sweep  over all screens made of the parts: how many it accepts with another agent
+#          in view, and how many with a proof it refuses with none in view
+#   wraps  one line for each text that starts with a wide sign, behind a row that
+#          leaves one column of the pane: the panes at which the reader accepts it
+#   terminal  row_starts against a model terminal (G25)
+screens() {
+  python3 -B - "${GUARD:-$SKILL_DIR/bin/limit-banner.py}" "$1" <<'PY'
+import importlib.util
+import itertools
+import math
+import random
+import sys
+import time
+spec = importlib.util.spec_from_file_location("limit_banner", sys.argv[1])
+lb = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(lb)
+WORDS = " amber birch cedar dunes" * 12
+KNOWN, MODE = "  Context: 87.4k / 200k", "  ⏵⏵ auto mode on (shift+tab to cycle)"
+WORK = "  ⏵⏵ auto mode on · 2 background tasks · esc to interrupt · ↓ to manage"
+
+
+def clear(width, rows):
+    rule = "─" * width
+    lines, heads, segs, idx = lb.raw_rows("\n".join(["● Done.", "", rule, "❯ ", rule] + rows))
+    return lb.composer(lines, heads, "claude", None, segs, idx, True)[0] is not None
+
+
+def fill(row, blanks, width):
+    return (row + WORDS)[:width - blanks - 1] + "z" + " " * blanks
+
+
+def glued():
+    fronts = {
+        "the mode row": lambda b, w, m: [KNOWN, fill("  ⏵⏵ auto mode on ·", b, w) + m],
+        "the status row": lambda b, w, m: [fill("  Context:", b, w) + m, MODE],
+        "another unknown row": lambda b, w, m: [KNOWN, MODE, fill("  other", b, w) + m],
+    }
+    for (front, rows), marker in itertools.product(
+            fronts.items(), ("  ◯ main", "   1. Go on", "Do you want to go on?", "● Done.")):
+        passed = ["%d/%d" % (w, b) for w in (60, 80, 130) for b in (0, 1, 9, 21, 22, 40)
+                  if clear(w, rows(b, w, marker))]
+        print("%s, then [%s]: accepted at [%s]" % (front, marker.strip(), " ".join(passed)))
+
+
+def sweep():
+    away = refused = served = 0
+    for status, second, mode, who, blanks, width in itertools.product(
+            (KNOWN, "  a status row"), ([], ["  0/200k · run /context for categories"], ["  a note"]),
+            (MODE, WORK), ("●", "◯", None), (None, 0, 1, 9, 21, 22, 40), (60, 80, 100, 130, 220)):
+        main = ["  %s main" % who] if who else []
+        if blanks is None:
+            rows = [status] + second + [mode[:width], ""] + main
+        else:
+            rows = [status] + second + ["".join([fill(mode, blanks, width)] + main)]
+        ok, proof = clear(width, rows), any(lb.claude_status_row(r) for r in rows[:2])
+        served += ok
+        away += ok and who == "◯"
+        refused += not ok and proof and who != "◯"
+    print("served some: %s; another agent in view, accepted: %d; none in view, refused: %d"
+          % (served > 0, away, refused))
+
+
+def wraps():
+    for tail in "漢output", "漢 1. Go on", "漢   1. Go on", "⚠️output", "⚠️   1. Go on":
+        passed = [str(w) for w in (60, 80, 130)
+                  if clear(w, [KNOWN, MODE, "  " + "x" * (w - 5) + "  " + tail])]
+        print("[%s]: accepted at [%s]" % (tail, " ".join(passed)))
+
+
+def signs(steps, pick, whole):
+    """(index, columns) of each sign, when the code point i takes pick[i] columns. With
+    `whole`, a code point that can only widen the sign before it is a part of it."""
+    out = []
+    for i, w in enumerate(pick):
+        if whole and steps[i] == (0, 1) and out:
+            out[-1] = out[-1][0], min(2, out[-1][1] + w)
+        elif w:
+            out.append((i, w))
+    return out
+
+
+def starts(drawn, width):
+    """(index, whether it is a wide sign that wrapped) of each sign at column 0 of a
+    terminal: a sign that does not fit in what is left of the row starts the next one."""
+    col = 0
+    for i, w in drawn:
+        if col + w > width:
+            yield i, col < width
+            col = 0
+        col += w
+
+
+def terminal():
+    """Random rows on small panes, each doubtful code point with each count of columns
+    that widths() allows (all the ways when they are few, else some of them)."""
+    rnd, begin = random.Random(1485), time.process_time()
+    parts = ["x", "x", " ", "漢", "\u26a0\ufe0f", "\U0001f44d\U0001f3fd", "\U0001f469\u200d\U0001f4bb", "e\u0301"]
+    seen = wrapped = missed = 0
+    first = None
+    for width in (12, 23, 60):
+        for _ in range(900):
+            text = "".join(rnd.choices(parts, k=rnd.randint(width // 2, 3 * width)))
+            w = list(lb.widths(text))
+            steps = [(b[0] - a[0], b[1] - a[1]) for a, b in zip(w, w[1:])]
+            ways = [range(lo, hi + 1) for lo, hi in steps]
+            if math.prod(map(len, ways)) <= 12:
+                picks = list(itertools.product(*ways))
+            else:
+                picks = [[way[0] for way in ways], [way[-1] for way in ways]]
+                picks += [[rnd.choice(way) for way in ways] for _ in range(6)]
+            found = lb.row_starts(text, width)
+            for pick, whole in itertools.product(picks, (False, True)):
+                for edge, (i, wrap) in enumerate(starts(signs(steps, pick, whole), width), 1):
+                    seen += 1
+                    wrapped += wrap
+                    if edge >= len(found) or i not in found[edge]:
+                        missed += 1
+                        first = first or (width, edge, i, text)
+    print("%d true starts, %d of them wrapped wide signs, %.1f s" % (
+        seen, wrapped, time.process_time() - begin))
+    print("enough: %s %s; missed: %d; in time: %s" % (
+        seen >= 20000, wrapped >= 50, missed, time.process_time() - begin < 10))
+    if first:
+        print("the first one missed: %r" % (first,))
+
+
+{"glued": glued, "sweep": sweep, "wraps": wraps, "terminal": terminal}[sys.argv[2]]()
+PY
+}
+GLUED=$(screens glued)
+assert_eq "all the glued forms were read" "$(grep -c 'accepted at' <<< "$GLUED")" 12
+while IFS= read -r line; do
+  assert_contains "glued behind ${line%%: accepted*}: refused at each width and count of blanks" \
+    "$line" "accepted at []"
+done <<< "$GLUED"
+assert_eq "screens made of the parts" "$(screens sweep)" \
+  "served some: True; another agent in view, accepted: 0; none in view, refused: 0"
+# "◯ main" behind a known row, whose blanks make the pane's width.
+for b in 0 9 21; do
+  K='  Context: 87.4k / 200k'; w=$(( ${#K} + b ))
+  assert_eq "◯ main glued behind a known row and $b blanks" \
+    "$(gv "$(rep ─ "$w")" "$PR" "$(rep ─ "$w")" "$K$(sp "$b")  ◯ main" "$MR")" status-row
+done
+assert_eq "◯ main where no row can start" "$(gv "$RL" "$PR" "$RL" "$SL" "$MR" "  one word ◯ main")" status-row
+assert_eq "control: a number and a point where no row can start" \
+  "$(gv "$RL" "$PR" "$RL" "$SL" "$MR" "  a word, step 2. of it")" clear
+# A doubt about the columns: a wide sign, after which a terminal can leave the last
+# column empty, or signs that terminals count differently.
+SHORT=$(fill "  漢 other" 0 218); WIDE=$(fill "  漢 other" 0 219)   # 219 and 220 columns
+VARY=$(fill "  ⚠️⚠️ other" 0 220)                                   # 218 to 220 columns
+for front in "$SHORT" "$WIDE" "$VARY"; do
+  for m in "   1. Go on" "1. Go on" "● Done." "later output"; do
+    assert_eq "a doubt, ${front:2:2}, ${#front} characters: [$m] glued behind" \
+      "$(gv "$RL" "$PR" "$RL" "$SL" "$MR" "$front$m")" status-row
+  done
+  assert_eq "a doubt, ${front:2:2}, ${#front} characters: an agent's row glued behind" \
+    "$(gv "$RL" "$PR" "$RL" "$SL" "$MR" "$front  ◯ helper  Read")" clear
+  assert_eq "a doubt, ${front:2:2}, ${#front} characters: the list's last row glued behind" \
+    "$(gv "$RL" "$PR" "$RL" "$SL" "$MR" "$front ↓ 3 more")" clear
+done
+# The full row ends in padding: two of its blanks look like the harness's indent.
+# Each of its two signs takes 2 columns or 4, so it fills the pane at 222 characters or
+# at 218 (220 stands between).
+for n in 218 220 222; do
+  PADVARY=$(fill "  👩‍💻👩‍💻 other" 5 "$n")
+  for m in "● Done." "Do you want to go on?" "   1. Go on"; do
+    assert_eq "a doubt, $n characters, the last five blank: [$m] glued behind" \
+      "$(gv "$RL" "$PR" "$RL" "$SL" "$MR" "$PADVARY$m")" status-row
+  done
+  for m in "  ◯ helper  Read" "  ● main" " ↓ 3 more" "$WK"; do
+    assert_eq "a doubt, $n characters, the last five blank: the harness's own [${m# }]" \
+      "$(gv "$RL" "$PR" "$RL" "$SL" "$MR" "$PADVARY$m")" clear
+  done
+done
+FARDOUBT="  ⚠️⚠️ built$(sp 209)later output"   # its last part starts at column 219 to 221
+assert_eq "a doubt: a row at column 0 behind long padding" \
+  "$(gv "$RL" "$PR" "$RL" "$SL" "$MR" "$FARDOUBT")" status-row
+# Agents' rows fill the pane with the clock at its right end, so the whole list is one
+# raw row, and the doubt grows with each sign in it.
+AG="  ◯ helper  ⚠️ Read 漢"
+AG="$AG$(sp $(( 201 - ${#AG} )))6s · ↓ 7.5k tokens"
+assert_eq "five agents' rows glued, with signs of a doubtful width" \
+  "$(gv "$RL" "$PR" "$RL" "$SL" "$MR" "  ● main$(sp 212)$AG$AG$AG$AG$AG ↓ 3 more")" clear
+# The words of a dialog, wrapped, their two rows glued with the padding between.
+WRAP="$(fill "  other" 0 208) Esc to$(sp 5)  cancel"
+assert_eq "wrapped words glued with their padding" "$(gv "$RL" "$PR" "$RL" "$SL" "$MR" "$WRAP")" status-row
+
+# Two reads through the send guard. $1 and $2 are files with the two screens.
+reads() {
+  setup claude; cp "$1" "$SB/herdr/screen.txt"; cp "$2" "$SB/herdr/later.txt"; later_at_wait
+  out=$(send herdr mux_send_line /handoff)
+  printf '%s|%s' "${out%% *}" "$(typed)"
+  sandbox_rm
+}
+# $1 = the circle on the main row, glued behind a mode row that fills the pane
+glued_seat() { gs "$RL" "$PR" "$RL" "${SL/0a1b2c3d/$SID}" "$(fill "$WK" 9 220)  $1 main"; }
+assert_eq "two reads, ● main glued behind the mode row: the send goes" \
+  "$(reads <(glued_seat ●) <(glued_seat ●))" "0|RUN /handoff"
+assert_eq "two reads, ● main then ◯ main glued behind the mode row: refused" \
+  "$(reads <(glued_seat ●) <(glued_seat ◯))" "3|"
+# A status line of two rows (cc-statusline.sh's context bar): the mode row is third.
+three() { # $1 = the second status row, $2 = the mode, $3 = the clock
+  gs "$RL" "$PR" "$RL" "${SL/0a1b2c3d/$SID}" "$1" "${WK/auto/$2}"; agents 2 "$3"
+}
+for second in "   0/200k · run /context for categories" "   a note of the owner"; do
+  assert_eq "the mode row third under [${second#   }]: another mode is a change" \
+    "$(reads <(three "$second" auto 6) <(three "$second" plan 6))" "3|"
+  assert_eq "the mode row third under [${second#   }]: another clock is none" \
+    "$(reads <(three "$second" auto 6) <(three "$second" auto 36))" "0|RUN /handoff"
+done
+
+echo "== G25: a wide sign that wraps starts a row; the mode row under two notices (I-1485) =="
+# A sign of two columns that meets the last column of a row wraps, and stands at column 0
+# itself. row_starts named only the index after it, so the row passed.
+WRAPS=$(screens wraps)
+assert_eq "all the wrapped forms were read" "$(grep -c 'accepted at' <<< "$WRAPS")" 5
+while IFS= read -r line; do
+  assert_contains "a wide sign that wraps, ${line%%: accepted*}: refused at each width" "$line" "accepted at []"
+done <<< "$WRAPS"
+# The class, not the case: each true start of a model terminal is among the candidates
+# of its edge.
+TERMINAL=$(screens terminal)
+echo "  the model terminal: ${TERMINAL%%$'\n'*}"
+assert_eq "the model terminal: no start of a row is missed" "$(sed 1d <<< "$TERMINAL")" \
+  "enough: True True; missed: 0; in time: True"
+# Two unknown notices, then an unknown mode row: it is the third unknown row.
+UM='  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt'
+noticed() { # $1 = the mode row, $2 = the clock, $3 = a third notice
+  gs "$RL" "$PR" "$RL" "${SL/0a1b2c3d/$SID}" "  notice one" "  notice two" ${3:+"$3"} "$1"; agents 2 "$2"
+}
+assert_eq "the mode row under two notices: another mode is a change" \
+  "$(reads <(noticed "$UM" 6) <(noticed "${UM/auto/plan}" 6))" "3|"
+assert_eq "the mode row under two notices: no mode any more is a change" \
+  "$(reads <(noticed "$UM" 6) <(noticed "  esc to interrupt" 6))" "3|"
+assert_eq "the mode row under two notices: another clock is none" \
+  "$(reads <(noticed "$UM" 6) <(noticed "$UM" 36))" "0|RUN /handoff"
+assert_eq "the mode row under two notices: a vim key is a change" \
+  "$(reads <(noticed "  -- INSERT -- ${UM#  }" 6) <(noticed "  -- NORMAL -- ${UM#  }" 6))" "3|"
+assert_eq "the mode row under three notices: another mode is a change" \
+  "$(reads <(noticed "$UM" 6 "  notice three") <(noticed "${UM/auto/plan}" 6 "  notice three"))" "3|"
+assert_eq "a third notice that is no mode row is not compared" \
+  "$(reads <(noticed "$UM" 6 "  notice 6s") <(noticed "$UM" 6 "  notice 7s"))" "0|RUN /handoff"
+
 echo "== G15: a refusal says what it saw in words, with its length, never the text =="
 MK=zebracorn   # a marker word placed in the text; it must reach no output
 row="auto mode on $MK draft"
@@ -1293,17 +1737,18 @@ setup claude
 sed -i 's/|" + _MODEL_ID + r")/)/' "$BIN/limit-banner.py"
 grep -q '_MODEL_ID + r")' "$BIN/limit-banner.py" && _fail "V4: the patch did not apply" ""
 for id in 'claude-opus-5-6[1m]' 'claude-opus-5-6'; do
-  assert_eq "V4 $id: the empty composer refuses as a status row" \
-    "$(with_id "$lg" "$id" | python3 "$BIN/limit-banner.py" --composer-clear --region --exact-spaces 2>&1 |
-       sed 's/ len=.*//')" "composer-clear: refused class=status-row"
+  assert_eq "V4 $id: the empty composer over that row alone refuses as a status row" \
+    "$(with_id "$lg" "$id" | alone "⟩  $id" |
+       python3 "$BIN/limit-banner.py" --composer-clear --region --exact-spaces 2>&1 |
+       sed 's/ len=.*//')" "$SR"
   for pad in 1 24; do
     sp=$(printf '%*s' "$pad" '')
     assert_eq "V4 $id, pad $pad: with the /goal marker it refuses" \
-      "$(with_id "$gl" "$id" | sed "s|\[primary\] *◎|[primary]$sp◎|" |
-         python3 "$BIN/limit-banner.py" --composer-clear --exact-spaces >/dev/null 2>&1; echo $?)" 1
+      "$(with_id "$gl" "$id" | sed "s|\[primary\] *◎|[primary]$sp◎|" | alone "⟩  $id" |
+         python3 "$BIN/limit-banner.py" --composer-clear --exact-spaces 2>&1 | sed 's/ len=.*//')" "$SR"
   done
 done
-with_id "$lg" claude-opus-5-6 > "$SB/herdr/screen.txt"
+with_id "$lg" claude-opus-5-6 | alone "⟩  claude-opus-5-6" > "$SB/herdr/screen.txt"
 out=$(send herdr mux_send_line /handoff)
 assert_eq "V4: the send to the empty composer refuses" "${out%% *}" 3
 assert_eq "V4: nothing typed" "$(typed)" ""
@@ -1341,8 +1786,8 @@ for i in "${!V5_SED[@]}"; do
     _fail "V5: the patch did not apply: ${V5_SED[$i]}" ""
   # The class, not the exit code: a patch that broke the file would exit 1 too.
   assert_eq "V5 without [${V5_SED[$i]}]: the row refuses: ${V5_ROW[$i]}" \
-    "$(bg_row "${V5_ROW[$i]}" | python3 "$BIN/limit-banner.py" --composer-clear --exact-spaces \
-       2>&1 >/dev/null | sed 's/ len=.*//')" "composer-clear: refused class=status-row"
+    "$(bg_row "${V5_ROW[$i]}" | alone "  ${V5_ROW[$i]}" |
+       python3 "$BIN/limit-banner.py" --composer-clear --exact-spaces 2>&1 >/dev/null | sed 's/ len=.*//')" "$SR"
 done
 # The pull-request segment and the agents hint (G18): each alternative, each place.
 PR_SED=('/^    r"PR #/d' '/^    r"MR !/d' '/^    r"gh auth login/d' '/^    r"install gh/d'
@@ -1366,8 +1811,8 @@ for i in "${!PR_SED[@]}"; do
   cmp -s "$SKILL_DIR/bin/limit-banner.py" "$BIN/limit-banner.py" &&
     _fail "V5: the patch did not apply: ${PR_SED[$i]}" ""
   assert_eq "V5 without [${PR_SED[$i]}]: the row refuses: ${PR_ROW[$i]}" \
-    "$(bg_row "${PR_ROW[$i]}" | python3 "$BIN/limit-banner.py" --composer-clear --exact-spaces \
-       2>&1 >/dev/null | sed 's/ len=.*//')" "composer-clear: refused class=status-row"
+    "$(bg_row "${PR_ROW[$i]}" | alone "  ${PR_ROW[$i]}" |
+       python3 "$BIN/limit-banner.py" --composer-clear --exact-spaces 2>&1 >/dev/null | sed 's/ len=.*//')" "$SR"
 done
 # The context notices (G17): each alternative, glued (pad 1) or split off (pad 30).
 CN_SED=('/^    _PCT + r" context used",$/d' '/until auto-compact",$/d' '/^    r"auto-compact next",$/d'
@@ -1389,9 +1834,9 @@ for i in "${!CN_SED[@]}"; do
     _fail "V5: the patch did not apply: ${CN_SED[$i]}" ""
   sp=$(printf '%*s' "${CN_PAD[$i]}" '')
   assert_eq "V5 without [${CN_SED[$i]}]: pad ${CN_PAD[$i]}, the notice refuses: ${CN_ROW[$i]}" \
-    "$(cn_row "${CN_ROW[$i]}" "$sp" |
+    "$(cn_row "${CN_ROW[$i]}" "$sp" | alone "${CN_ROW[$i]}" |
        python3 "$BIN/limit-banner.py" --composer-clear --region --harness claude --exact-spaces \
-       2>&1 >/dev/null | sed 's/ len=.*//')" "composer-clear: refused class=status-row"
+       2>&1 >/dev/null | sed 's/ len=.*//')" "$SR"
 done
 # The id's bounds: the first letter, and the length.
 for case in 's/claude-\[a-z\]\[a-z0-9.-\]/claude-[a-z0-9.-][a-z0-9.-]/|claude-5-6' \
@@ -1401,7 +1846,7 @@ for case in 's/claude-\[a-z\]\[a-z0-9.-\]/claude-[a-z0-9.-][a-z0-9.-]/|claude-5-
   cmp -s "$SKILL_DIR/bin/limit-banner.py" "$BIN/limit-banner.py" &&
     _fail "V5: the patch did not apply: ${case%%|*}" ""
   assert_eq "V5 without [${case%%|*}]: the bad id reads empty" \
-    "$(with_id "$lg" "${case#*|}" |
+    "$(with_id "$lg" "${case#*|}" | alone "⟩  ${case#*|}" |
        python3 "$BIN/limit-banner.py" --composer-clear --region --exact-spaces >/dev/null 2>&1; echo $?)" 0
 done
 sandbox_rm
@@ -1487,13 +1932,84 @@ v6 's/most += c == "\\ufe0f"/pass/' box-text \
   "$RL" "❯ earlier" "  ⚠️ built$(sp 210)● Reply." "$RL" "$PR" "$RL$SL" "$MR"
 v6 's/2 if unicodedata.east_asian_width(c) in "WF" or /2 if /' box-text \
   "$RL" "❯ earlier" "  $(rep 漢 90)$(sp 38)● Reply." "$RL" "$PR" "$RL$SL" "$MR"
-v6 's/MODE_ROW.fullmatch(s, m.end()) and/False and/' status-row "$RL" "$PR" "$RL" "$SN  $MR"
-v6 's/MODE_ROW.fullmatch(s, m.end()) and/True and/' clear "$RL" "$PR" "$RL" "$SL" "  $GOALM  word"
-v6 's/ and not MODE_ROW.fullmatch(s, 0, m.start())$//' clear "$RL" "$PR" "$RL" "$SL" "$MR  $MR"
+# The joined row alone under the box: beside a known row it does not matter (I-1485).
+v6 's/MODE_ROW.fullmatch(s, m.end()) and/False and/' status-row "$RL" "$PR" "$RL" "  $NM"
+v6 's/MODE_ROW.fullmatch(s, m.end()) and/True and/' clear "$RL" "$PR" "$RL" "  $GOALM  word"
+v6 's/ and not MODE_ROW.fullmatch(s, 0, m.start())$//' clear "$RL" "$PR" "$RL" "$MR  $MR"
 v6 's/and any(r.fullmatch(s, 0, m.start()) for r in CLAUDE_STATUS)//' clear \
-  "$RL" "$PR" "$RL" "$SL" "  unknown  $MR"
-v6 's/" {2,}", s/" +", s/' clear "$RL" "$PR" "$RL" "$SL" "  $GOALM ${MR#  }"
+  "$RL" "$PR" "$RL" "  unknown  $MR"
+v6 's/" {2,}", s/" +", s/' clear "$RL" "$PR" "$RL" "  $GOALM ${MR#  }"
 v6 's/if lines\[lo\]\[0\] != "─" or /if /' clear "$RL" "$PR" "  $DR" "$SL" "$MR"
+
+echo "== V7: without each part of the rule for the rows under the box, a G23 case fails =="
+v6 's/^    if any(known\[:2\]):$/    if True:/' clear "$RL" "$PR" "$RL" "  one"
+v6 's/^    if any(known\[:2\]):$/    if any(known):/' clear "$RL" "$PR" "$RL" "  one" "  two" "$MR"
+v6 's/|\[❯›\]|/|/' clear "$RL" "$PR" "$RL" "$SL" "$MR" "  ◯ ❯ helper"
+v6 's/r"─{3,}|/r"/' clear "$RL" "$PR" "$RL" "$SL" "$MR" "  $DR"
+v6 's/^OPTION_ROW = .*/OPTION_ROW = re.compile("(?!)")/' clear "$RL" "$PR" "$RL" "$SL" "$MR" "   2. No"
+v6 's/^AWAY = .*/AWAY = re.compile("(?!)")/' clear "$RL" "$PR" "$RL" "$SL" "$MR" "  ◯ main"
+v6 's/esc to cancel|//' clear "$RL" "$PR" "$RL" "$SL" "$MR" "  Esc to cancel"
+v6 's/ or foreign_start(row, head, width))/)/' clear "$RL" "$PR" "$RL" "$SL" "$MR" "● Done."
+v6 's/composer_box(lines, heads, MAX_UNDER)/composer_box(lines, heads)/' no-box \
+  "$RL" "$PR" "$RL" "$SL" "$MR" "  ● main" "  a" "  b" "  c" "  d" "  e"
+# The look over the ends of the rows.
+v6 's/" ".join(unknown\[i:\])/unknown[i]/' clear "$RL" "$PR" "$RL" "$SL" "$MR" "  search" "  prompts: x"
+v6 's/re.sub(r"\\s+", " ", \(" ".join(unknown\[i:\])\))/\1/' clear "$RL" "$PR" "$RL" "$SL" "$MR" "$WRAP"
+# A row glued behind a full row (G24): each marker looked for at the raw row's start
+# only, a doubt that accepts, and no column left empty after a wide sign.
+OTHER=$(fill "  other" 9 220)
+v6 's/^AWAY = re.compile(r"(?:^|\\s)/AWAY = re.compile(r"^\\s*/' clear "$RL" "$PR" "$RL" "$SL" "$MR" "$OTHER  ◯ main"
+v6 's/^        if any(m.end() > begin for m in .*/        if False:/' clear \
+  "$RL" "$PR" "$RL" "$SL" "$MR" "$OTHER   1. Go on"
+v6 's/^            if text\[places\[0\]:places\[0\] + 1\] not in .*/            if False:/' clear \
+  "$RL" "$PR" "$RL" "$SL" "$MR" "${OTHER}later output"
+v6 's/for p in places) if m):/for p in places) if m and len(places) == 1):/' clear \
+  "$RL" "$PR" "$RL" "$SL" "$MR" "$SHORT   1. Go on"
+v6 's/^              or not any(p == len(text) or .*/              ):/' clear \
+  "$RL" "$PR" "$RL" "$SL" "$MR" "${WIDE}later output"
+v6 's/any(p >= begin and PADDED_TEXT.match(text, p) for p in places)$/False/' clear \
+  "$RL" "$PR" "$RL" "$SL" "$MR" "$PADVARY● Done."
+v6 's/(?!◯ |● main.*|\[⏵⏸\])\\S")/\\S")/' status-row \
+  "$RL" "$PR" "$RL" "$SL" "$MR" "$(fill "  👩‍💻👩‍💻 other" 5 220)  ◯ helper  Read"
+v6 's/^                empty += 1$/                pass/' clear "$RL" "$PR" "$RL" "$SL" "$MR" "$SHORT● Done."
+v6 's/^            if (start + empty) % width == 0:$/            if False:/' clear \
+  "$RL" "$PR" "$RL" "$SL" "$MR" "  $(rep x 215)  漢output"
+assert_not_contains "V7: without the start before a wide sign the model terminal finds a miss" \
+  "$(GUARD="$BIN/limit-banner.py" screens terminal)" "missed: 0;"
+v6 's/ or row\[0\] != " " and at_column_0(head, width):/:/' clear \
+  "$RL" "$PR" "$RL" "$SL" "$MR" "${FARDOUBT%later*}● main"
+v6 's/| \[↑↓\] \\d+ more")/")/' status-row "$RL" "$PR" "$RL" "$SL" "$MR" "$SHORT ↓ 3 more"
+# The unknown rows, and so the clock, in the compared region.
+region_of() { seat "$PR" 2 "$1" | python3 "$BIN/limit-banner.py" --composer-clear --region --exact-spaces; }
+cp "$SKILL_DIR/bin/limit-banner.py" "$BIN/limit-banner.py"
+sed -i -e 's/^    last = max(.*/    last = len(lines) - 1/' \
+       -e 's/region += \[part for .*/region.append(segs[i])/' "$BIN/limit-banner.py"
+assert_contains "V7: the region with the unknown rows holds the clock" "$(region_of 6)" "6s · ↓ 7.5k tokens"
+assert_contains "V7: and another one at the second read" "$(region_of 36)" "36s · ↓ 37.5k tokens"
+# The first part of the unknown mode row left out of it.
+cp "$SKILL_DIR/bin/limit-banner.py" "$BIN/limit-banner.py"
+mode_of() { region_of 6 | grep -c 'auto mode on'; }
+assert_eq "V7 control: the region holds the mode of the unknown row" "$(mode_of)" 1
+assert_eq "V7 control: and is the same with another clock" "$(region_of 6)" "$(region_of 36)"
+sed -i 's/region += \[part for .*/pass/' "$BIN/limit-banner.py"
+assert_eq "V7: without that part the mode is not in the region" "$(mode_of)" 0
+# The first two rows in place of the first two unknown rows; the list's rows let in.
+region_three() { three "   0/200k · run /context for categories" auto "$1" |
+  python3 "$BIN/limit-banner.py" --composer-clear --region --exact-spaces; }
+cp "$SKILL_DIR/bin/limit-banner.py" "$BIN/limit-banner.py"
+assert_eq "V7 control: the region holds the mode of the third row" "$(region_three 6 | grep -c 'auto mode on')" 1
+assert_eq "V7 control: and no row of the list" "$(region_three 6 | grep -c '● main')" 0
+sed -i '/^def first_parts/,/^    return found$/s/^        if claude_status_row(row):$/        if k > 1:/' "$BIN/limit-banner.py"
+assert_eq "V7: with the first two rows the mode is not in it" "$(region_three 6 | grep -c 'auto mode on')" 0
+cp "$SKILL_DIR/bin/limit-banner.py" "$BIN/limit-banner.py"
+sed -i 's/^            if AGENT_ROW.match(text, at):$/            if False:/' "$BIN/limit-banner.py"
+assert_eq "V7: without the end at the list its main row is in it" "$(region_three 6 | grep -c '● main')" 1
+# The mode row counted among the first two unknown rows only.
+cp "$SKILL_DIR/bin/limit-banner.py" "$BIN/limit-banner.py"
+region_noticed() { noticed "$UM" 6 | python3 "$BIN/limit-banner.py" --composer-clear --region --exact-spaces; }
+assert_eq "V7 control: the region holds the mode under two notices" "$(region_noticed | grep -c 'auto mode on')" 1
+sed -i 's/^            if unknown < 2 or MODE_START.*/            if unknown < 2:/' "$BIN/limit-banner.py"
+assert_eq "V7: with the count alone the mode is not in it" "$(region_noticed | grep -c 'auto mode on')" 0
 sandbox_rm
 
 finish

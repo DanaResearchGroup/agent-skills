@@ -235,4 +235,137 @@ assert_no_file "the shim fired while the lock was taken" "$SB/flip-on-lock"
 assert_file "reading past the line under the lock keeps busy deferrals" "$STATE/$SID.busy-deferrals"
 sandbox_rm
 
+echo "== a Persona session that works in a repository: the lane registry names it (I-1485) =="
+# Two seats work from a repository, not from the Persona root, so they ran to 35% of 1M.
+# The lane registry's record persona.<name>.json holds the session id of such a seat.
+OTHER=55555555-5555-5555-5555-555555555555
+MK=zebracorn   # stands in each record below; it must reach no output
+REG() { echo "$AUTODEV_HOME/lane/registry"; }
+rec() { # $1 = persona name, $2 = session id
+  mkdir -p "$(REG)"
+  jq -n --arg s "$2" --arg m "$MK" '{v: 1, pane: "w1:p1", session: $s, note: $m}' > "$(REG)/persona.$1.json"
+}
+reading() { # $1 = session, $2 = working folder, $3 = pct, $4 = tok, $5 = win
+  printf '%s\n' "$2" > "$STATE/$1.workdir"
+  printf 'pct=%s tok=%s win=%s ts=1\n' "$3" "$4" "$5" > "$STATE/$1.ctx"
+}
+# "<exit code> <rule> <line>" of a session's reading; what is said on stderr goes to $SB/err.
+# shellcheck disable=SC1090,SC2154  # the library under test, or its mutant; it sets ctx_*
+over() ( . "${LIB:-$BIN/threshold-lib.sh}"; autodev_ctx_over "$STATE" "$1" gt 2>> "$SB/err"
+         echo "$? $ctx_rule $ctx_line" )
+# What the four functions say of session $1 in folder $2.
+# shellcheck disable=SC1090  # the same
+answers() ( . "${LIB:-$BIN/threshold-lib.sh}"
+  echo "$(autodev_persona_name "$2" "$1")|$(autodev_token_line "$2" "$1")|$(
+    autodev_persona_seat "$STATE" "$1" && echo seat)|$(autodev_ctx_lines "$STATE" "$1")" )
+sandbox_new; persona_env; : > "$SB/err"
+REPO="$SB/elsewhere"
+rec archive "$SID"; rec method "44444444-0000-0000-0000-000000000000"
+reading "$SID" "$REPO" 20 200000 1000000
+assert_eq "a recorded session outside the Persona root: over at 200000 tokens" "$(over "$SID")" "0 tokens 200000"
+reading "$SID" "$REPO" 19.99 199999 1000000
+assert_eq "a recorded session outside the Persona root: below at 199999" "$(over "$SID")" "1 tokens 200000"
+assert_eq "the four functions agree on a recorded session" "$(answers "$SID" "$REPO")" \
+  "archive|200000|seat|200000 35"
+reading "$OTHER" "$REPO" 34 340000 1000000
+assert_eq "a second session in the same folder keeps 35%: below at 34%" "$(over "$OTHER")" "1 percent 35"
+reading "$OTHER" "$REPO" 36 360000 1000000
+assert_eq "a second session in the same folder keeps 35%: over at 36%" "$(over "$OTHER")" "0 percent 35"
+assert_eq "the four functions agree on the second session" "$(answers "$OTHER" "$REPO")" "|||- 35"
+reading "$SID" "$REPO" 34 68000 200000
+assert_eq "a recorded session with a window of 200k keeps the percent line" "$(over "$SID")" "1 percent 35"
+reading "$SID" "$REPO" 36 72000 200000
+assert_eq "a recorded session with a window of 200k: over by percent" "$(over "$SID")" "0 percent 35"
+mkdir -p "$AUTODEV_PERSONA_ROOT/archive/PI"
+printf 'compact_at_tokens = 300000\n' > "$AUTODEV_PERSONA_ROOT/archive/PI/model.toml"
+reading "$SID" "$REPO" 25 250000 1000000
+assert_eq "compact_at_tokens of the recorded name overrides" "$(over "$SID")" "1 tokens 300000"
+reading "$SID" "$AUTODEV_PERSONA_ROOT/method" 20 200000 1000000
+assert_eq "the folder rule stays first: the folder's name, not the record's" \
+  "$(answers "$SID" "$AUTODEV_PERSONA_ROOT/method")" "method|200000|seat|200000 35"
+rm "$STATE/$SID.workdir"
+assert_eq "a recorded session with no working folder on file" "$(over "$SID")" "1 tokens 300000"
+rm "$AUTODEV_PERSONA_ROOT/archive/PI/model.toml"
+
+# Each record that does not name this session, as today: the percent line.
+rec archive "$OTHER"
+reading "$SID" "$REPO" 20 200000 1000000
+assert_eq "a record of an old session" "$(over "$SID")" "1 percent 35"
+bad() { # $1 = name; the record is made
+  assert_eq "$1: as with no record" "$(over "$SID")" "1 percent 35"
+  assert_eq "$1: the four functions agree" "$(answers "$SID" "$REPO" 2>> "$SB/err")" "|||- 35"
+}
+R="$(REG)/persona.archive.json"
+text() { printf '%s' "$2" > "$R"; bad "$1"; }
+rm "$R"; bad "no record"
+text "an empty record" ""
+text "a record cut short" "{\"note\": \"$MK\", \"session\": \"$SID\""
+text "a record with a second document" "{\"session\": \"$SID\"} {\"note\": \"$MK\"}"
+text "a record that is a list" "[\"$SID\"]"
+text "a record that is a string" "\"$SID\""
+text "the id under another key" "{\"session\": \"$OTHER\", \"note\": \"$SID\"}"
+text "the id deeper in the record" "{\"session\": null, \"owner\": {\"session\": \"$SID\"}}"
+text "a longer id that holds this one" "{\"session\": \"$SID-2\", \"note\": \"$MK\"}"
+text "the id in a list" "{\"session\": [\"$SID\"]}"
+printf '{"session": "%s"}\0' "$SID" > "$R"; bad "a record with a NUL at its end"
+rec archive "$SID"; mv "$R" "$SB/good.json"
+ln -s "$SB/good.json" "$R"; bad "a symbolic link to a good record"; rm "$R"
+mkdir "$R"; bad "a folder in the record's place"; rmdir "$R"
+cp "$SB/good.json" "$(REG)/persona...json"; bad "a name that is a path"; rm "$(REG)/persona...json"
+cp "$SB/good.json" "$(REG)/owned.archive.json"; bad "a record of another kind"; rm "$(REG)/owned.archive.json"
+cp "$SB/good.json" "$R"; chmod 000 "$R"
+if [ -r "$R" ]; then
+  _pass "an unreadable record (skipped: running as a user who can read mode 000)"
+else
+  bad "an unreadable record"
+fi
+chmod 600 "$R"
+assert_eq "control: the same record, readable" "$(over "$SID")" "0 tokens 200000"
+printf '{"session": "%s", ' "$SID" > "$(REG)/persona.aa.json"
+assert_eq "a bad record before a good one" "$(over "$SID")" "0 tokens 200000"
+rm "$(REG)/persona.aa.json"
+assert_eq "no record says a word on stderr" "$(cat "$SB/err")" ""
+
+# One pass over the records, and no process for each: jq runs once at most.
+mkdir -p "$SB/fakebin"; REAL_JQ=$(command -v jq)
+# shellcheck disable=SC2016  # $SB and $@ are for the fake jq to expand
+printf '#!/usr/bin/env bash\necho x >> "$SB/jq-runs"\nexec "%s" "$@"\n' "$REAL_JQ" > "$SB/fakebin/jq"
+chmod +x "$SB/fakebin/jq"
+for i in $(seq 12); do rec "seat$i" "66666666-0000-0000-0000-0000000000$((i + 10))"; done
+runs() { : > "$SB/jq-runs"; ( PATH="$SB/fakebin:$PATH"; over "$1" ) > /dev/null; grep -c x "$SB/jq-runs"; }
+assert_eq "14 records, a recorded session: jq runs once" "$(runs "$SID")" 1
+assert_eq "14 records, another session: jq does not run" "$(runs "$OTHER")" 0
+
+# Mutant: any session in the folder of a recorded seat counts.
+LIB="$SB/mutant.sh"
+cat > "$SB/any-session" <<'MUTANT'
+  local s
+  for s in "$STATE"/*.workdir; do
+    [ -z "$_ap" ] && [ "$(head -n1 "$s")" = "$1" ] || continue
+    s=${s##*/}; _autodev_recorded_persona "${s%.workdir}"
+  done
+MUTANT
+sed -e "/|| _autodev_recorded_persona /{r $SB/any-session" -e 'd;}' "$BIN/threshold-lib.sh" > "$LIB"
+! cmp -s "$LIB" "$BIN/threshold-lib.sh" || _fail "the mutant's patch did not apply" ""
+reading "$OTHER" "$REPO" 20 200000 1000000
+assert_eq "mutant, any session in a recorded seat's folder: the second session is over" \
+  "$(over "$OTHER")" "0 tokens 200000"
+unset LIB
+assert_eq "control: without the mutant it is not" "$(over "$OTHER")" "1 percent 35"
+sandbox_rm
+
+# Through the watcher, and what it writes to its log.
+setup_watch; rec archive "$SID"
+ctx_set other 20 200000 1000000
+run_watch
+log_contains "watcher: a recorded seat in a repository hands off at 200k of 1M" "TRIGGER (threshold)"
+log_not_contains "watcher: no content of the record in the log" "$MK"
+log_not_contains "watcher: no name of the record in the log" "archive"
+sandbox_rm
+setup_watch; rec archive "$OTHER"
+ctx_set other 20 200000 1000000
+run_watch
+log_not_contains "watcher: a session that the record does not name is left alone" "TRIGGER"
+sandbox_rm
+
 finish
