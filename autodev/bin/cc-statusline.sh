@@ -21,7 +21,71 @@ command -v autodev_limit_wait_active >/dev/null 2>&1 ||
 sid=$(printf '%s' "$input" | jq -r '.session_id // empty')
 tpath=$(printf '%s' "$input" | jq -r '.transcript_path // empty')
 [ -z "$sid" ] && [ -n "$tpath" ] && sid=$(basename "$tpath" .jsonl)
-pct=$(printf '%s' "$input" | jq -r '.context_window.used_percentage // empty')
+# Two things from one call: the first line is the weekly usage reading, "<percentage>
+# <reset time>", or empty when there is no credible one; the rest is the context %.
+# `+ 0` turns a literal such as 9e1 into a plain number; a tiny one becomes 0.
+pct=$(printf '%s' "$input" | jq -r '
+  ((.rate_limits.seven_day
+    | (.used_percentage | numbers | . + 0 | select(. >= 0 and . <= 100) | if . < 0.001 then 0 else . end) as $p
+    | (.resets_at | numbers | . + 0 | select(. == floor and . > 0 and . < 1e12)) as $r
+    | "\($p) \($r)")? // ""),
+  (.context_window.used_percentage // empty)')
+week=${pct%%$'\n'*}
+case "$pct" in *$'\n'*) pct=${pct#*$'\n'} ;; *) pct="" ;; esac
+
+# ---- the weekly usage reading: $STATE/usage-week.<reset time>, "pct=<number> ts=<seconds>" ----
+# The limit belongs to the account, not to a session, so the file is named by the
+# reset time: two accounts, or a new week, never mix. Every step fails silently, and
+# all but the lock and the move are builtins, as this runs at each update.
+
+# Set _uw to a percentage in units of 1e-15 percent; 1 when $1 is not one.
+_uw_units() {
+  case "$1" in ''|*[!0-9.]*|.*|*.|*.*.*) return 1 ;; esac
+  local int=${1%%.*} frac=""
+  [ "${#int}" -le 3 ] || return 1
+  case "$1" in *.*) frac=${1#*.} ;; esac
+  frac="${frac}000000000000000"
+  _uw=$(( 10#$int * 1000000000000000 + 10#${frac:0:15} ))
+  (( _uw <= 100000000000000000 ))
+}
+
+# Is the reading to be written over what the file holds now? A lower figure never
+# is: a session that slept shows an old one. A file that cannot be read as a
+# reading is replaced; anything that is not a file is left alone.
+_uw_wanted() { # $1 = file, $2 = percentage, $3 = now
+  local old="" old_pct old_ts new age
+  [ -e "$1" ] || return 0
+  [ -f "$1" ] || return 1
+  { IFS= read -r -n 128 old < "$1"; } 2>/dev/null
+  case "$old" in pct=*' ts='*) ;; *) return 0 ;; esac
+  old_pct=${old#pct=}; old_pct=${old_pct%% ts=*}; old_ts=${old#* ts=}
+  case "$old_ts" in ''|*[!0-9]*|?????????????*) return 0 ;; esac
+  _uw_units "$2" || return 1
+  new=$_uw
+  _uw_units "$old_pct" || return 0
+  (( new == _uw )) || { (( new > _uw )); return; }
+  age=$(( $3 - 10#$old_ts ))
+  (( age < 0 || age >= 300 ))
+}
+
+_uw_note() { # $1 = "<percentage> <reset time>"
+  local pct=${1% *} reset=${1#* } now=${AUTODEV_USAGE_NOW:-${EPOCHSECONDS:-}} f tmp
+  case "$now" in ''|0*|*[!0-9]*|?????????????*) return 0 ;; esac
+  (( reset >= now &&reset <= now + 8 * 86400 )) || return 0
+  f="$STATE/usage-week.$reset"; tmp="$f.tmp.$$"
+  _uw_wanted "$f" "$pct" "$now" || return 0
+  [ -w "$STATE" ] || return 0
+  # The lock is on the state folder itself, so it leaves no file. Who does not get
+  # it at once goes on: the next update brings the figure again. What the file holds
+  # is looked at again under the lock, else a lower figure could land on a higher.
+  {
+    if command -v flock >/dev/null; then flock -n 9 || return 0; fi
+    _uw_wanted "$f" "$pct" "$now" || return 0
+    printf 'pct=%s ts=%s\n' "$pct" "$now" > "$tmp" && mv -fT "$tmp" "$f" && return 0
+    if [ -e "$tmp" ] || [ -L "$tmp" ]; then rm -f "$tmp"; fi
+  } 2>/dev/null 9< "$STATE"
+}
+[ -n "$week" ] && _uw_note "$week"
 
 if [ -n "$sid" ]; then
   printf 'claude\n' > "$STATE/$sid.runtime.tmp" 2>/dev/null \
