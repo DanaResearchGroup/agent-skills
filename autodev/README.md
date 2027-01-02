@@ -47,6 +47,7 @@ autodev/
     request-handoff.sh         # helper: raise/cancel a voluntary below-threshold handoff-request for this session
     session-resume-watch.sh    # Phoenix engine: usage/session-limit → wait → continue
     fleet-digest.sh            # cron'able: one JSON snapshot of sessions/panes/worktrees/PRs (evidence only)
+    usage-table.py             # table of the Claude weeks for each config folder, from the status line's readings
     pm-nudge-sweep.sh          # LEVEL trigger: PM idle + fleet finished → nudge the PM
     pm-nudge-compose.py        # the nudge's WORDS only: one bare Haiku call, in its own venv
     pm-nudge-requirements.txt  # that venv's single pinned dependency
@@ -70,6 +71,8 @@ autodev/
     test-seat-server.sh        # a seat's named herdr server: its socket rides with the binding, so the timer reaches its own w1:p1
     test-cache-warmth.sh       # the cache badge: countdown in the tab, deadline in the status line
     test-fleet-digest.sh       # forced gh-missing / unreadable-root failures: section isolation, not just happy path
+    test-usage-reading.sh      # the status line's weekly usage reading: which count, the file's name, never a lower figure
+    test-usage-table.sh        # usage-table.py: rows, rates, signs, faults, a kill between two files, two ticks at once
     test-pm-nudge.sh           # PM-nudger: classification, firing gates, and the safety ladder
 ```
 
@@ -395,6 +398,28 @@ Resolution of "this session" is `explicit arg` → the host session environment
 file, and it **hard-fails if identities disagree** rather than
 risk targeting a different live session (herdr recycles pane ids). Call it only from the
 **mother** session — a subagent resolves to its own child id, not the driving session.
+
+## usage-table: how full each Claude week is
+
+When Claude Code gives the status line a weekly limit, `cc-statusline.sh` writes it to
+`$AUTODEV_HOME/state/usage-week.<config folder>.<reset time>`. Two commands work on these files:
+
+```bash
+autodev/bin/usage-table.py tick          # for a timer, each 30 minutes: history + table
+autodev/bin/usage-table.py show          # print the table; the first word is OLD after 2 hours without a tick
+autodev/bin/usage-table.py show --json   # print state/usage-table.json as it is
+```
+
+There is one row for each config folder and open week. An account is never named: a folder whose
+account was changed has two rows, because the reset times differ, and `in_use` is true for the one
+with the newest reading of the last 2 hours. `full_at_85` is when the week reaches 85 percent at
+the rate of the last 24 hours. `sign` is a word for a reader: `stop` from 95, `high` from 85,
+`fast` when the week fills faster than 0.85 of its time passes (until that is under 0.80), else
+`normal`. When two readings lie far apart, the points between them are spread evenly over that
+time. Nothing is sent or stopped. No timer is installed.
+
+`tick` removes a reading file one day after its reset time, and history lines after 15 days. Files
+with the older name `usage-week.<reset time>` are neither read nor removed.
 
 ## fleet-digest: one JSON snapshot instead of 20+ Bash calls
 
