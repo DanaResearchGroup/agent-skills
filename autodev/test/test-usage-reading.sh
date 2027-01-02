@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# The status line leaves the weekly usage reading in state/usage-week.<resets_at>.
+# The status line leaves the weekly usage reading in
+# state/usage-week.<config folder>.<resets_at>.
 #
 # cc-statusline.sh gets `rate_limits.seven_day` on stdin in some sessions. This
 # file pins what it does with it:
 #   - which readings count, and the file's one line `pct=<number> ts=<seconds>`,
-#   - one file for each reset time, never a lower figure, no needless rewrite,
+#   - the config folder's short name, which never holds a dot or a slash,
+#   - one file for each folder and reset time, never a lower figure, no needless rewrite,
 #   - every fault of a step leaves the status line, its exit code and stderr alone,
 #   - no program more is started when nothing is written, two at most when it is.
 #
@@ -22,6 +24,8 @@ WEEK=$((NOW + 3 * DAY))      # the reset time of most cases
 
 sandbox_new
 export AUTODEV_USAGE_NOW=$NOW
+export CLAUDE_CONFIG_DIR="$SB/.seat-1"
+FOLDER=seat-1                # what the file name holds of it
 NEW="$BIN/cc-statusline.sh"
 BASE=""
 if [ -n "${USAGE_BASE:-}" ]; then
@@ -45,13 +49,15 @@ run() { # $1 = name, $2 = script, $3 = input
   printf '%s\n' "$?" > "$SB/$1.rc"
 }
 feed() { run new "$NEW" "$(input "$(week "$1" "${2:-$WEEK}")")"; }
-held() { cat "$STATE/usage-week.${1:-$WEEK}" 2>/dev/null; }
+held() { cat "$STATE/usage-week.$FOLDER.${1:-$WEEK}" 2>/dev/null; }
 files() { local f; for f in "$STATE"/usage-week.*; do if [ -e "$f" ] || [ -L "$f" ]; then printf '%s ' "${f##*/}"; fi; done; }
 clear_week() { rm -f "$STATE"/usage-week.*; }
 
 # The line of an input without the fields: what every other input must show.
 run plain "$NEW" "$(input "")"
 assert_contains "control: the line is drawn with the context percentage" "$(cat "$SB/plain.out")" "(20.5%)"
+# Every later exit code is compared with this one, so this one is pinned to 0.
+assert_eq "control: the exit code without a reading is 0" "$(cat "$SB/plain.rc")" 0
 
 same_line() { # $1 = name; compares the last run of the new script
   if cmp -s "$SB/new.out" "$SB/plain.out" && cmp -s "$SB/new.rc" "$SB/plain.rc" && [ ! -s "$SB/new.err" ]; then
@@ -97,7 +103,7 @@ while IFS='|' read -r name rl want reset; do
   if [ "$want" = - ]; then
     assert_eq "$name: no file" "$(files)" ""
   else
-    assert_eq "$name: one file, named by the reset time" "$(files)" "usage-week.$reset "
+    assert_eq "$name: one file, named by the folder and the reset time" "$(files)" "usage-week.$FOLDER.$reset "
     assert_eq "$name: its line" "$(held "$reset")" "$want"
   fi
   same_as_base "$name" "$i"
@@ -126,6 +132,58 @@ rate_limits is text|"50"|-|
 seven_day is a list|{"seven_day":[50,$WEEK]}|-|
 CASES
 
+# The session's first call has no context percentage yet, and can have a reading.
+clear_week
+rm -f "$STATE/$SID.ctx"
+i=$(printf '{"session_id":"%s","rate_limits":%s,"model":{"display_name":"Claude"}}' "$SID" "$(week 84.9)")
+run new "$NEW" "$i"
+assert_eq "no context percentage: the reading is written" "$(held)" "pct=84.9 ts=$NOW"
+assert_no_file "no context percentage: no context file" "$STATE/$SID.ctx"
+assert_eq "no context percentage: exit code 0" "$(cat "$SB/new.rc")" 0
+assert_eq "no context percentage: nothing on stderr" "$(cat "$SB/new.err")" ""
+assert_contains "no context percentage: the line is drawn" "$(cat "$SB/new.out")" "Claude"
+assert_not_contains "no context percentage: no percentage in the line" "$(cat "$SB/new.out")" "%)"
+same_as_base "no context percentage" "$i"
+
+echo "== the config folder's name in the file name =="
+# $1 = name of the row, $2 = CLAUDE_CONFIG_DIR, or "unset"; $3 = the folder field
+named() {
+  clear_week
+  if [ "$2" = unset ]; then ( unset CLAUDE_CONFIG_DIR; feed 50 ); else CLAUDE_CONFIG_DIR=$2 feed 50; fi
+  assert_eq "folder, $1" "$(files)" "usage-week.$3.$WEEK "
+  same_line "folder, $1"
+}
+long=$(printf 'a%.0s' {1..40})
+named "no variable" unset claude
+named "an empty variable" "" claude
+named "the default folder by name" "$SB/.claude" claude
+named "a plain name" "$SB/seat-7" seat-7
+named "a dot at the start" "$SB/.seat_B-2" seat_B-2
+named "a slash at the end" "$SB/seat-3/" seat-3
+named "three slashes at the end" "$SB/seat-3///" seat-3
+named "a name with no path" seat-4 seat-4
+named "a blank" "$SB/my seat" other
+named "a dot in the middle" "$SB/seat.5" other
+named "two dots at the start" "$SB/..seat" other
+named "a line break" "$SB/seat"$'\n'"6" other
+named "a line break at the end" "$SB/seat"$'\n' other
+named "40 signs" "$SB/$long" "$long"
+named "41 signs" "$SB/${long}a" other
+named "a dot and 40 signs" "$SB/.$long" "$long"
+named "the folder above" "$SB/.." other
+named "this folder" "$SB/." other
+named "the root folder" / other
+named "a letter that is not ASCII" "$SB/séat" other
+named "a star" "$SB/*" other
+named "text that looks like a command" "$SB/\$(touch x)" other
+
+clear_week
+CLAUDE_CONFIG_DIR="$SB/.seat-1" feed 90
+CLAUDE_CONFIG_DIR="$SB/.seat-2" feed 12
+assert_eq "two folders with the same reset time keep two files" "$(files)" "usage-week.seat-1.$WEEK usage-week.seat-2.$WEEK "
+assert_eq "two folders: the first figure stays" "$(cat "$STATE/usage-week.seat-1.$WEEK")" "pct=90 ts=$NOW"
+assert_eq "two folders: the lower second figure is written" "$(cat "$STATE/usage-week.seat-2.$WEEK")" "pct=12 ts=$NOW"
+
 echo "== the real clock, when none is made up =="
 clear_week
 real=$(date +%s)
@@ -144,7 +202,7 @@ esac
 echo "== one file for each reset time =="
 clear_week
 feed 90; feed 12 "$((WEEK + 4 * DAY))"
-assert_eq "a second reset time has its own file" "$(files)" "usage-week.$WEEK usage-week.$((WEEK + 4 * DAY)) "
+assert_eq "a second reset time has its own file" "$(files)" "usage-week.$FOLDER.$WEEK usage-week.$FOLDER.$((WEEK + 4 * DAY)) "
 assert_eq "reset time in the key: the first figure stays" "$(held)" "pct=90 ts=$NOW"
 assert_eq "reset time in the key: the lower second figure is written" "$(held "$((WEEK + 4 * DAY))")" "pct=12 ts=$NOW"
 
@@ -165,7 +223,7 @@ clear_week; feed 9.5; at 1 10
 assert_eq "10 is more than 9.5: compared as numbers, not as text" "$(held)" "pct=10 ts=$((NOW + 1))"
 
 echo "== the faults: the line stays, stderr stays empty =="
-F="$STATE/usage-week.$WEEK"
+F="$STATE/usage-week.$FOLDER.$WEEK"
 # A stand-in for one program: $1 = its name, the body comes on stdin.
 mkdir -p "$SB/fake"
 fake() { { printf '#!/bin/bash\n'; cat; } > "$SB/fake/$1"; chmod +x "$SB/fake/$1"; }
@@ -177,7 +235,7 @@ same_line "fault, fields absent"
 clear_week; mkdir "$F"; feed 86
 same_line "fault, a folder in the file's place"
 assert_eq "fault, a folder in the file's place: nothing is put into it" "$(ls -A "$F")" ""
-assert_eq "fault, a folder in the file's place: no temporary file stays" "$(files)" "usage-week.$WEEK "
+assert_eq "fault, a folder in the file's place: no temporary file stays" "$(files)" "usage-week.$FOLDER.$WEEK "
 rmdir "$F"
 
 # The folder comes after the check: only the move itself can refuse it then.
@@ -190,7 +248,7 @@ FAKE
 clear_week; fake_feed 86
 same_line "fault, a folder that comes just before the move"
 assert_eq "fault, a folder that comes just before the move: nothing is put into it" "$(ls -A "$F")" ""
-assert_eq "fault, a folder that comes just before the move: no temporary file stays" "$(files)" "usage-week.$WEEK "
+assert_eq "fault, a folder that comes just before the move: no temporary file stays" "$(files)" "usage-week.$FOLDER.$WEEK "
 rmdir "$F"
 
 fake mv <<'FAKE'
@@ -201,7 +259,7 @@ clear_week; feed 85; fake_feed 86
 assert_file "control: the move was tried and refused" "$SB/move-refused"
 same_line "fault, full disk at the move"
 assert_eq "fault, full disk at the move: the old file stays" "$(held)" "pct=85 ts=$NOW"
-assert_eq "fault, full disk at the move: no temporary file stays" "$(files)" "usage-week.$WEEK "
+assert_eq "fault, full disk at the move: no temporary file stays" "$(files)" "usage-week.$FOLDER.$WEEK "
 rm "$SB/fake/mv"
 
 # flock is started by the script itself, so its parent's id is in the temporary name.
@@ -214,7 +272,7 @@ clear_week; feed 85; fake_feed 86
 assert_file "control: the full disk was in place" "$SB/full-armed"
 same_line "fault, full disk at the write"
 assert_eq "fault, full disk at the write: the old file stays" "$(held)" "pct=85 ts=$NOW"
-assert_eq "fault, full disk at the write: no temporary file stays" "$(files)" "usage-week.$WEEK "
+assert_eq "fault, full disk at the write: no temporary file stays" "$(files)" "usage-week.$FOLDER.$WEEK "
 rm "$SB/fake/flock"
 
 clear_week
@@ -223,6 +281,16 @@ for junk in 'rubbish' '' 'pct= ts=' 'pct=9..9 ts=5' 'pct=999 ts=1900000000' 'pct
   same_line "fault, an old file with rubbish [$junk]"
   assert_eq "fault, an old file with rubbish [$junk]: replaced by the reading" "$(held)" "pct=86 ts=$NOW"
 done
+
+# A zero in front and an 8 or 9 in it: no octal number, but a time like any other.
+clear_week
+early="0${NOW/19/18}"
+printf 'pct=86 ts=%s\n' "0$((NOW - 1))" > "$F"; feed 86
+same_line "a stored time with a zero in front, 1 s old"
+assert_eq "a stored time with a zero in front, 1 s old: left alone" "$(held)" "pct=86 ts=0$((NOW - 1))"
+printf 'pct=86 ts=%s\n' "$early" > "$F"; feed 86
+same_line "a stored time $early"
+assert_eq "a stored time $early: old, so ts is renewed" "$(held)" "pct=86 ts=$NOW"
 
 clear_week; mkfifo "$F"; feed 86
 same_line "fault, a pipe in the file's place"
@@ -303,7 +371,7 @@ assert_eq "none more when the file holds it" "$(count "$NEW" "$(input "$(week 86
 assert_eq "none more for a lower figure" "$(count "$NEW" "$(input "$(week 50)")")" "$none"
 assert_eq "none more for no reading" "$(count "$NEW" "$(input "$(week 101)")")" "$none"
 if [ -n "$BASE" ]; then
-  base_none=$(count "$BASE" "$(input "$(week 86)")")
+  base_none=$(count "$BASE" "$(input "")")   # an older base names its file in another way, and would write
   assert_eq "the base starts as many when nothing is written" "$none" "$base_none"
 fi
 

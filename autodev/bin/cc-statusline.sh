@@ -33,10 +33,25 @@ pct=$(printf '%s' "$input" | jq -r '
 week=${pct%%$'\n'*}
 case "$pct" in *$'\n'*) pct=${pct#*$'\n'} ;; *) pct="" ;; esac
 
-# ---- the weekly usage reading: $STATE/usage-week.<reset time>, "pct=<number> ts=<seconds>" ----
+# ---- the weekly usage reading: $STATE/usage-week.<folder>.<reset time>, "pct=<number> ts=<seconds>" ----
 # The limit belongs to the account, not to a session, so the file is named by the
-# reset time: two accounts, or a new week, never mix. Every step fails silently, and
-# all but the lock and the move are builtins, as this runs at each update.
+# reset time: two accounts, or a new week, never mix. The config folder's short name
+# stands before it, as each folder has its own account. usage-table.py reads these
+# files. Every step fails silently, and all but the lock and the move are builtins,
+# as this runs at each update.
+
+# Set _uw_dir to the config folder's short name: its last part without a dot at the
+# start, or "other" when that holds anything but letters, digits, _ and -, or more than
+# 40 signs. The letters are written out, as a range takes in more in some locales.
+_uw_folder() {
+  _uw_dir=${CLAUDE_CONFIG_DIR:-.claude}
+  while case "$_uw_dir" in */) ;; *) false ;; esac; do _uw_dir=${_uw_dir%/}; done
+  _uw_dir=${_uw_dir##*/}; _uw_dir=${_uw_dir#.}
+  case "$_uw_dir" in
+    ''|*[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-]*) _uw_dir=other ;;
+  esac
+  [ "${#_uw_dir}" -le 40 ] || _uw_dir=other
+}
 
 # Set _uw to a percentage in units of 1e-15 percent; 1 when $1 is not one.
 _uw_units() {
@@ -72,7 +87,8 @@ _uw_note() { # $1 = "<percentage> <reset time>"
   local pct=${1% *} reset=${1#* } now=${AUTODEV_USAGE_NOW:-${EPOCHSECONDS:-}} f tmp
   case "$now" in ''|0*|*[!0-9]*|?????????????*) return 0 ;; esac
   (( reset >= now &&reset <= now + 8 * 86400 )) || return 0
-  f="$STATE/usage-week.$reset"; tmp="$f.tmp.$$"
+  _uw_folder
+  f="$STATE/usage-week.$_uw_dir.$reset"; tmp="$f.tmp.$$"
   _uw_wanted "$f" "$pct" "$now" || return 0
   [ -w "$STATE" ] || return 0
   # The lock is on the state folder itself, so it leaves no file. Who does not get
