@@ -94,8 +94,11 @@ _uw_note() { # $1 = "<percentage> <reset time>"
   # The lock is on the state folder itself, so it leaves no file. Who does not get
   # it at once goes on: the next update brings the figure again. What the file holds
   # is looked at again under the lock, else a lower figure could land on a higher.
+  # No flock, no reading. It is looked for first, as an exported handler for missing
+  # commands could print to stdout, or return 0 as if the lock were taken.
   {
-    if command -v flock >/dev/null; then flock -n 9 || return 0; fi
+    command -v flock >/dev/null || return 0
+    flock -n 9 || return 0
     _uw_wanted "$f" "$pct" "$now" || return 0
     printf 'pct=%s ts=%s\n' "$pct" "$now" > "$tmp" && mv -fT "$tmp" "$f" && return 0
     if [ -e "$tmp" ] || [ -L "$tmp" ]; then rm -f "$tmp"; fi

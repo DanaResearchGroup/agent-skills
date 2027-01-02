@@ -402,7 +402,9 @@ risk targeting a different live session (herdr recycles pane ids). Call it only 
 ## usage-table: how full each Claude week is
 
 When Claude Code gives the status line a weekly limit, `cc-statusline.sh` writes it to
-`$AUTODEV_HOME/state/usage-week.<config folder>.<reset time>`. Two commands work on these files:
+`$AUTODEV_HOME/state/usage-week.<config folder>.<reset time>`. The weekly reading needs Bash 5, GNU
+`mv` and `flock`; without one of them no reading is written and the status line stays as it is.
+Two commands work on these files:
 
 ```bash
 autodev/bin/usage-table.py tick          # for a timer, each 30 minutes: history + table

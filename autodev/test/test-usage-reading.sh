@@ -375,5 +375,36 @@ if [ -n "$BASE" ]; then
   assert_eq "the base starts as many when nothing is written" "$none" "$base_none"
 fi
 
+echo "== no flock on the machine: no lock, so no reading =="
+# The same PATH as above, with and then without flock.
+limit=$(type -P timeout)   # not on that PATH
+bare() { # $1 = name, $2 = input; like run, for the new script
+  printf '%s' "$2" | PATH="$SB/count" "$limit" 20 /bin/bash "$NEW" > "$SB/$1.out" 2> "$SB/$1.err"
+  printf '%s\n' "$?" > "$SB/$1.rc"
+}
+clear_week; bare new "$(input "$(week 86)")"
+assert_eq "control: this PATH with flock writes the reading" "$(held)" "pct=86 ts=$NOW"
+rm "$SB/count/flock"
+bare plain "$(input "")"
+assert_contains "control: the line is drawn without flock" "$(cat "$SB/plain.out")" "(20.5%)"
+assert_eq "control: the exit code without flock is 0" "$(cat "$SB/plain.rc")" 0
+clear_week; bare new "$(input "$(week 86)")"
+assert_eq "no flock: no reading is written" "$(held)" ""
+assert_eq "no flock: the folder holds no file of the week, no temporary one either" "$(files)" ""
+same_line "no flock"
+clear_week; feed 80; cp "$F" "$SB/lower"
+bare new "$(input "$(week 86)")"
+if cmp -s "$F" "$SB/lower"; then _pass "no flock: a lower figure stays byte for byte"
+else _fail "no flock: a lower figure stays byte for byte" "got [$(held)]"; fi
+assert_eq "no flock, a lower figure is there: no temporary file stays" "$(files)" "usage-week.$FOLDER.$WEEK "
+same_line "no flock, a lower figure is there"
+# Bash calls this function for a missing program: it speaks on stdout and ends with 0.
+clear_week
+( command_not_found_handle() { echo "no $1 here"; }
+  export -f command_not_found_handle
+  bare new "$(input "$(week 86)")" )
+assert_eq "no flock, a handler for missing commands: no reading is written" "$(files)" ""
+same_line "no flock, a handler for missing commands"
+
 sandbox_rm
 finish
